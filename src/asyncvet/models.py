@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -60,10 +61,8 @@ class Location:
         """Return a normalized POSIX relative path string when possible."""
         target = self.file
         if root is not None:
-            try:
+            with contextlib.suppress(ValueError):
                 target = target.resolve().relative_to(root.resolve())
-            except ValueError:
-                pass
         return target.as_posix()
 
 

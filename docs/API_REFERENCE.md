@@ -1,0 +1,87 @@
+# API & CLI Reference
+
+## CLI Reference
+
+### `asyncvet check [PATHS...] [OPTIONS]`
+
+Scans Python files or directories and prints diagnostics.
+
+- `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
+- `--format {text,json,sarif,github}`: Output format (default `text`).
+- `--output PATH`: Write formatted output to a file instead of stdout.
+- `--fail-on {error,warning,info}`: Minimum severity triggering exit code `1`.
+- `--max-depth INT`: Maximum transitive call-graph depth (default `8`, range `0..64`).
+- `--select AV001,AV002`: Comma-separated allowlist of rule IDs.
+- `--ignore AV005`: Comma-separated rule IDs to ignore.
+- `--baseline PATH`: Suppress diagnostics whose fingerprints match a baseline JSON file.
+- `--strict-parse`: Exit with code `2` if any target file fails UTF-8 decoding or AST parsing.
+
+**Exit Codes**:
+- `0`: Clean (no diagnostics at or above `--fail-on`).
+- `1`: One or more diagnostics at or above `--fail-on`.
+- `2`: Invalid CLI arguments, missing path, invalid config/baseline, or parse error with `--strict-parse`.
+
+### `asyncvet baseline [PATHS...] [-o .asyncvet-baseline.json]`
+
+Generates a deterministic, sorted JSON baseline of current findings.
+
+### `asyncvet rules`
+
+Lists all built-in rules (`AV001`–`AV012`) with severity and one-line summary.
+
+### `asyncvet explain <RULE_ID>`
+
+Displays full explanation plus bad and good code examples for any rule ID (`AV001`–`AV012`).
+
+### `asyncvet init [--output asyncvet.toml] [--force]`
+
+Writes a starter configuration file.
+
+---
+
+## Rule Reference (`AV001`–`AV012`)
+
+- **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
+- **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
+- **`AV003` (`sync-lock-in-async`, error)**: `threading.Lock`, `RLock`, `Semaphore`, `BoundedSemaphore`, or `Condition` acquired inside `async def`.
+- **`AV004` (`nested-event-loop-run`, error)**: `asyncio.run`, `loop.run_until_complete`, or `loop.run_forever` called directly or transitively from `async def`.
+- **`AV005` (`dangling-background-task`, warning)**: `create_task()` discarded, overwritten in a loop, or bound to a local variable never awaited or strongly retained.
+- **`AV006` (`unbounded-concurrency-gather`, warning)**: Dynamic `asyncio.gather(*...)` fan-out in a function/class without a `Semaphore` or `CapacityLimiter`.
+- **`AV007` (`cancelled-error-swallowed`, error)**: `CancelledError` or `BaseException` caught in `async def` without unconditionally re-raising.
+- **`AV008` (`recursive-async-retry`, warning)**: Self-recursive `await fn(...)` or `await self.fn(...)` inside an `except` block.
+- **`AV009` (`return-in-async-finally`, error)**: `return`, `break`, or `continue` in `finally` of an `async def`.
+- **`AV010` (`yield-in-async-cancel-or-finally`, error)**: `yield` inside `finally` or `CancelledError` handler of an async generator.
+- **`AV011` (`unawaited-coroutine-call`, error)**: Project-indexed `async def` coroutine called as a bare statement without `await` or task scheduling.
+- **`AV012` (`blocking-iterator-in-async`, warning)**: Synchronous `for` traversal over `os.walk`, `os.scandir`, `glob`, `Path.glob`/`rglob`/`iterdir`, or open file handles inside `async def`.
+
+---
+
+## Python Programmatic API
+
+```python
+from pathlib import Path
+from asyncvet import AsyncVetConfig, analyze_paths, loop_guard
+
+report = analyze_paths([Path("src")], config=AsyncVetConfig(max_depth=8))
+for diag in report.diagnostics:
+    print(diag.rule_id, diag.location.as_posix_rel(report.root), diag.message)
+```
+
+### Runtime Guard API (`asyncvet.guard`)
+
+- `loop_guard(block_io=True, allow_open=False, check_task_leaks=True, max_lag_ms=None, allow_paths=(), mode="raise") -> AsyncLoopGuard`
+- Exceptions:
+  - `AsyncVetRuntimeError` (subclass of `AssertionError`)
+  - `BlockingCallError`
+  - `EventLoopLagError`
+  - `TaskLeakError`
+
+### Pytest Plugin Options & Markers
+
+- `--asyncvet`: Enable guard for all async tests.
+- `--asyncvet-max-lag-ms <float>`: Fail async tests when loop scheduling lag exceeds threshold.
+- `--asyncvet-allow-open`: Allow synchronous `open()` calls.
+- `--asyncvet-no-task-leaks`: Skip task-leak detection on test exit.
+- `@pytest.mark.asyncvet(...)`: Enable or customize guard per test.
+- `@pytest.mark.no_asyncvet`: Opt a test out of global `--asyncvet`.
+- `asyncvet_guard` fixture: Yields `loop_guard` for scoped blocks inside tests.

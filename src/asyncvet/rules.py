@@ -94,10 +94,7 @@ RULES: tuple[RuleSpec, ...] = (
             "async def handler() -> int:\n"
             "    return sync_bridge()"
         ),
-        good_example=(
-            "async def handler() -> int:\n"
-            "    return await compute()"
-        ),
+        good_example=("async def handler() -> int:\n    return await compute()"),
     ),
     RuleSpec(
         id="AV005",
@@ -244,11 +241,7 @@ RULES: tuple[RuleSpec, ...] = (
             "`RuntimeError: async generator ignored GeneratorExit`."
         ),
         bad_example=(
-            "async def stream_items():\n"
-            "    try:\n"
-            "        yield 1\n"
-            "    finally:\n"
-            "        yield 2"
+            "async def stream_items():\n    try:\n        yield 1\n    finally:\n        yield 2"
         ),
         good_example=(
             "async def stream_items():\n"
@@ -270,14 +263,9 @@ RULES: tuple[RuleSpec, ...] = (
             "silently and produces `RuntimeWarning: coroutine '...' was never awaited`."
         ),
         bad_example=(
-            "async def save_audit() -> None: ...\n\n"
-            "async def handle() -> None:\n"
-            "    save_audit()"
+            "async def save_audit() -> None: ...\n\nasync def handle() -> None:\n    save_audit()"
         ),
-        good_example=(
-            "async def handle() -> None:\n"
-            "    await save_audit()"
-        ),
+        good_example=("async def handle() -> None:\n    await save_audit()"),
     ),
     RuleSpec(
         id="AV012",

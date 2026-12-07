@@ -47,7 +47,9 @@ def write_baseline(
             }
         )
 
-    entries.sort(key=lambda item: (item["file"] or "", item["rule_id"] or "", item["fingerprint"] or ""))
+    entries.sort(
+        key=lambda item: (item["file"] or "", item["rule_id"] or "", item["fingerprint"] or "")
+    )
     payload = {
         "schema_version": "1.0",
         "entries": entries,

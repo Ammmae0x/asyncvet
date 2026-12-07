@@ -1,0 +1,20 @@
+name: Feature / Signature Request
+description: Propose a new blocking signature, static rule, or runtime guard capability.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What async bug or missing library signature does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution & Example
+      description: Include bad vs good Python code examples if applicable.
+      render: python
+    validations:
+      required: true

@@ -1,0 +1,105 @@
+"""Verify repository governance files, documentation links, rule docs, and version parity."""
+
+from __future__ import annotations
+
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+from asyncvet import __version__
+from asyncvet.rules import RULES
+
+REQUIRED_FILES: tuple[str, ...] = (
+    "README.md",
+    "LICENSE",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "ROADMAP.md",
+    "SUPPORT.md",
+    ".gitignore",
+    ".pre-commit-hooks.yaml",
+    "action.yml",
+    "pyproject.toml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/dependabot.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/security.yml",
+    ".github/workflows/release.yml",
+    "docs/ARCHITECTURE.md",
+    "docs/API_REFERENCE.md",
+    "docs/TROUBLESHOOTING.md",
+    "docs/RELEASING.md",
+    "docs/GOOD_FIRST_ISSUES.md",
+    "docs/GROWTH_STRATEGY.md",
+    "docs/RESEARCH_AND_COMPETITORS.md",
+    "docs/impact/IMPACT.md",
+    "docs/impact/COMMUNITY_METRICS.md",
+    "docs/impact/ADOPTION_METRICS.md",
+    "docs/impact/ELIGIBILITY_TRACKING.md",
+    "docs/impact/ROADMAP.md",
+)
+
+_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    errors: list[str] = []
+
+    # 1. Required files check
+    for rel in REQUIRED_FILES:
+        if not (root / rel).exists():
+            errors.append(f"Missing required file: {rel}")
+
+    # 2. Version parity across pyproject.toml, __version__, and CHANGELOG.md
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    pkg_version = pyproject["project"]["version"]
+    if pkg_version != __version__:
+        errors.append(
+            f"Version mismatch: pyproject.toml={pkg_version!r}, __version__={__version__!r}"
+        )
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    if f"## [{pkg_version}]" not in changelog:
+        errors.append(f"CHANGELOG.md missing heading '## [{pkg_version}]'")
+
+    # 3. Rule documentation parity across README.md and docs/API_REFERENCE.md
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    api_ref = (root / "docs/API_REFERENCE.md").read_text(encoding="utf-8")
+    for rule in RULES:
+        if rule.id not in readme:
+            errors.append(f"Rule {rule.id} missing from README.md")
+        if rule.id not in api_ref:
+            errors.append(f"Rule {rule.id} missing from docs/API_REFERENCE.md")
+
+    # 4. Local markdown relative link validation
+    for md_file in [root / "README.md", *(root / "docs").rglob("*.md")]:
+        text = md_file.read_text(encoding="utf-8")
+        for match in _LINK_RE.finditer(text):
+            target = match.group(1).strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (md_file.parent / target).resolve()
+            if not resolved.exists():
+                rel_md = md_file.relative_to(root).as_posix()
+                errors.append(f"Broken relative link in {rel_md}: {target}")
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Verified {len(REQUIRED_FILES)} required files, {len(RULES)} rule docs, "
+        f"version {pkg_version}, and all local markdown links."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -291,7 +291,7 @@ def _check_limiter_reference(node: ast.AST, imports: dict[str, str]) -> bool:
 
 
 class _FunctionBodyCollector(ast.NodeVisitor):
-    """Collect calls and local type bindings inside one function scope without crossing nested defs."""
+    """Collect calls and local type bindings inside one function scope."""
 
     def __init__(
         self,
@@ -619,7 +619,8 @@ def index_project(
         _collect_module_symbols(mod, index)
         index.modules[module_name] = mod
 
-    # Resolve package __init__.py re-exports across modules (e.g. `from pkg import fn`).
+    # Resolve sibling imports in non-package subdirectories and __init__.py re-exports.
+    _resolve_sibling_imports(index)
     _resolve_package_reexports(index)
 
     # Collect call sites once all module symbols and classes are known.
@@ -657,9 +658,9 @@ def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:
                 raw = expr_to_dotted(stmt.value.func)
                 if raw:
                     resolved = _resolve_dotted(raw, mod.imports, mod.module_name)
-                    for target in stmt.targets:
-                        if isinstance(target, ast.Name):
-                            mod.module_var_types[target.id] = resolved
+                    for assign_target in stmt.targets:
+                        if isinstance(assign_target, ast.Name):
+                            mod.module_var_types[assign_target.id] = resolved
         elif isinstance(stmt, ast.AnnAssign):
             ann = _annotation_to_dotted(stmt.annotation)
             if ann and isinstance(stmt.target, ast.Name):
@@ -753,6 +754,32 @@ def _register_function(
                 class_qual=None,
             )
     return fn_info
+
+
+def _resolve_sibling_imports(index: ProjectIndex) -> None:
+    """Resolve top-level sibling module imports when scanning from an ancestor directory."""
+    for mod in index.modules.values():
+        if mod.file.name == "__init__.py":
+            pkg_prefix = mod.module_name
+        elif "." in mod.module_name:
+            pkg_prefix = mod.module_name.rsplit(".", maxsplit=1)[0]
+        else:
+            continue
+
+        if not pkg_prefix:
+            continue
+
+        for alias, target in list(mod.imports.items()):
+            if target in index.modules or target in index.functions or target in index.classes:
+                continue
+            candidate = f"{pkg_prefix}.{target}"
+            if (
+                candidate in index.modules
+                or candidate in index.functions
+                or candidate in index.classes
+                or any(m.startswith(f"{candidate}.") for m in index.modules)
+            ):
+                mod.imports[alias] = candidate
 
 
 def _resolve_package_reexports(index: ProjectIndex) -> None:

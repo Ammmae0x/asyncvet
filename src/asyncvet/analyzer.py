@@ -404,7 +404,8 @@ def _check_sync_locks_and_iterators_and_tasks(
             for item in node.items:
                 if (
                     isinstance(item.context_expr, ast.Call)
-                    and expr_to_dotted(item.context_expr.func) in {"open", "io.open", "builtins.open"}
+                    and expr_to_dotted(item.context_expr.func)
+                    in {"open", "io.open", "builtins.open"}
                     and isinstance(item.optional_vars, ast.Name)
                 ):
                     blocking_iter_vars.add(item.optional_vars.id)
@@ -454,9 +455,7 @@ def _check_sync_locks_and_iterators_and_tasks(
                     expression=f"{lock_name}.acquire()",
                     config=config,
                 )
-        elif isinstance(node, ast.For):
-            _check_blocking_for_iter(diagnostics, mod, fn, node.iter, blocking_iter_vars, config)
-        elif isinstance(node, ast.comprehension):
+        elif isinstance(node, (ast.For, ast.comprehension)):
             _check_blocking_for_iter(diagnostics, mod, fn, node.iter, blocking_iter_vars, config)
 
     _check_dangling_tasks(diagnostics, mod, fn, config)
@@ -520,9 +519,7 @@ def _is_create_task_call(node: ast.AST, mod: ModuleInfo) -> bool:
     if raw.endswith(".create_task"):
         # Exclude `TaskGroup.create_task` (`tg.create_task`) when obvious? `TaskGroup` holds refs.
         head = raw.split(".")[0]
-        if head in {"tg", "group", "task_group"}:
-            return False
-        return True
+        return head not in {"tg", "group", "task_group"}
     return False
 
 
@@ -547,38 +544,39 @@ def _check_dangling_tasks(
     def _is_dangling_call(call: ast.Call) -> bool:
         if not _is_create_task_call(call, mod):
             return False
-        if (
+        return not (
             isinstance(call.func, ast.Attribute)
             and isinstance(call.func.value, ast.Name)
             and call.func.value.id in tg_vars
-        ):
-            return False
-        return True
+        )
 
     # 1. Bare `asyncio.create_task(...)` statement.
     for node in _walk_own_scope(fn.node):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            if _is_dangling_call(node.value):
-                _emit(
-                    diagnostics,
-                    rule_id="AV005",
-                    mod=mod,
-                    line=node.value.lineno,
-                    col=node.value.col_offset + 1,
-                    end_line=getattr(node.value, "end_lineno", None),
-                    end_col=getattr(node.value, "end_col_offset", None),
-                    message=(
-                        f"Dangling `create_task` in `{fn.name}`: Task reference is discarded "
-                        "and may be garbage-collected"
-                    ),
-                    symbol="asyncio.create_task",
-                    suggestion=(
-                        "Store tasks in a set (`tasks.add(t); t.add_done_callback(tasks.discard)`), "
-                        "await them, or use `asyncio.TaskGroup`."
-                    ),
-                    expression=ast.get_source_segment(mod.source, node.value) or "create_task(...)",
-                    config=config,
-                )
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and _is_dangling_call(node.value)
+        ):
+            _emit(
+                diagnostics,
+                rule_id="AV005",
+                mod=mod,
+                line=node.value.lineno,
+                col=node.value.col_offset + 1,
+                end_line=getattr(node.value, "end_lineno", None),
+                end_col=getattr(node.value, "end_col_offset", None),
+                message=(
+                    f"Dangling `create_task` in `{fn.name}`: Task reference is discarded "
+                    "and may be garbage-collected"
+                ),
+                symbol="asyncio.create_task",
+                suggestion=(
+                    "Store tasks in a set (`tasks.add(t); t.add_done_callback(tasks.discard)`), "
+                    "await them, or use `asyncio.TaskGroup`."
+                ),
+                expression=ast.get_source_segment(mod.source, node.value) or "create_task(...)",
+                config=config,
+            )
 
     # 2. Assigned to a local variable: check loop overwrite or unretained local.
     assigned_tasks: list[tuple[str, ast.Call, ast.stmt | None]] = []
@@ -768,41 +766,40 @@ def _check_cancellation_and_retries(
                 # AV008: recursive self-await inside except block
                 for h_stmt in handler.body:
                     for inner in [h_stmt, *_walk_own_scope(h_stmt)]:
-                        if isinstance(inner, ast.Await) and isinstance(inner.value, ast.Call):
-                            if _is_self_recursive_call(inner.value, fn):
-                                _emit(
-                                    diagnostics,
-                                    rule_id="AV008",
-                                    mod=mod,
-                                    line=inner.lineno,
-                                    col=inner.col_offset + 1,
-                                    end_line=getattr(inner, "end_lineno", None),
-                                    end_col=getattr(inner, "end_col_offset", None),
-                                    message=(
-                                        f"Recursive `await {fn.name}(...)` retry inside `except` "
-                                        "can exhaust the coroutine stack"
-                                    ),
-                                    symbol=fn.qualname,
-                                    suggestion=(
-                                        "Replace recursive retries with an iterative `while` / "
-                                        "`for attempt in range(max_retries):` loop."
-                                    ),
-                                    expression=(
-                                        ast.get_source_segment(mod.source, inner)
-                                        or f"await {fn.name}(...)"
-                                    ).splitlines()[0],
-                                    config=config,
-                                )
+                        if (
+                            isinstance(inner, ast.Await)
+                            and isinstance(inner.value, ast.Call)
+                            and _is_self_recursive_call(inner.value, fn)
+                        ):
+                            _emit(
+                                diagnostics,
+                                rule_id="AV008",
+                                mod=mod,
+                                line=inner.lineno,
+                                col=inner.col_offset + 1,
+                                end_line=getattr(inner, "end_lineno", None),
+                                end_col=getattr(inner, "end_col_offset", None),
+                                message=(
+                                    f"Recursive `await {fn.name}(...)` retry inside `except` "
+                                    "can exhaust the coroutine stack"
+                                ),
+                                symbol=fn.qualname,
+                                suggestion=(
+                                    "Replace recursive retries with an iterative `while` / "
+                                    "`for attempt in range(max_retries):` loop."
+                                ),
+                                expression=(
+                                    ast.get_source_segment(mod.source, inner)
+                                    or f"await {fn.name}(...)"
+                                ).splitlines()[0],
+                                config=config,
+                            )
 
 
 def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -> bool:
     if handler.type is None:
         return True  # bare `except:` catches BaseException including CancelledError
-    nodes = (
-        list(handler.type.elts)
-        if isinstance(handler.type, ast.Tuple)
-        else [handler.type]
-    )
+    nodes = list(handler.type.elts) if isinstance(handler.type, ast.Tuple) else [handler.type]
     for exc_node in nodes:
         dotted = expr_to_dotted(exc_node)
         if not dotted:
@@ -826,13 +823,13 @@ def _block_always_terminates_by_raise(stmts: list[ast.stmt]) -> bool:
             return True
         if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
             return False
-        if isinstance(stmt, ast.If):
-            if (
-                stmt.orelse
-                and _block_always_terminates_by_raise(stmt.body)
-                and _block_always_terminates_by_raise(stmt.orelse)
-            ):
-                return True
+        if (
+            isinstance(stmt, ast.If)
+            and stmt.orelse
+            and _block_always_terminates_by_raise(stmt.body)
+            and _block_always_terminates_by_raise(stmt.orelse)
+        ):
+            return True
         if isinstance(stmt, ast.Try):
             body_ok = _block_always_terminates_by_raise(stmt.body)
             handlers_ok = all(_block_always_terminates_by_raise(h.body) for h in stmt.handlers)

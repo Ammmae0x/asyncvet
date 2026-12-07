@@ -11,7 +11,9 @@ def _rule_ids(report: AnalysisReport) -> list[str]:
     return [d.rule_id for d in report.diagnostics]
 
 
-def test_av001_direct_blocking_calls_detected(analyze_source: Callable[..., AnalysisReport]) -> None:
+def test_av001_direct_blocking_calls_detected(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
     report = analyze_source(
         """
 import time

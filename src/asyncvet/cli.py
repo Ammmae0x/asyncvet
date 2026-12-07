@@ -251,7 +251,10 @@ def _cmd_rules() -> int:
 def _cmd_explain(rule_id: str) -> int:
     spec = get_rule(rule_id)
     if spec is None:
-        print(f"error: unknown rule '{rule_id}'. Run `asyncvet rules` to list all rules.", file=sys.stderr)
+        print(
+            f"error: unknown rule '{rule_id}'. Run `asyncvet rules` to list all rules.",
+            file=sys.stderr,
+        )
         return 2
     print(f"{spec.id}: {spec.name} [{spec.severity.value}] ({spec.category.value})")
     print(f"\nSummary:\n  {spec.summary}")

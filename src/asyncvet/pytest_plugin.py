@@ -95,7 +95,9 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             continue
 
         @functools.wraps(orig)
-        async def _guarded_coro(*args: Any, __orig: Any = orig, __kw: dict[str, Any] = guard_kwargs, **kwargs: Any) -> Any:
+        async def _guarded_coro(
+            *args: Any, __orig: Any = orig, __kw: dict[str, Any] = guard_kwargs, **kwargs: Any
+        ) -> Any:
             async with loop_guard(**__kw):
                 return await __orig(*args, **kwargs)
 

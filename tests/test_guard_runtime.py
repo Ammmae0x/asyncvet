@@ -16,7 +16,7 @@ from asyncvet.guard import BlockingCallError, EventLoopLagError, TaskLeakError, 
 
 
 async def test_guard_blocks_sync_sleep_on_event_loop() -> None:
-    with pytest.raises(BlockingCallError, match="time.sleep"):
+    with pytest.raises(BlockingCallError, match=r"time\.sleep"):
         async with loop_guard():
             time.sleep(0.01)
 
@@ -38,7 +38,7 @@ async def test_guard_allows_open_when_allow_open_enabled(tmp_path: Path) -> None
 
 
 async def test_guard_blocks_blocking_socket_connect_but_allows_async_socket() -> None:
-    with pytest.raises(BlockingCallError, match="socket.connect"):
+    with pytest.raises(BlockingCallError, match=r"socket\.connect"):
         async with loop_guard():
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
@@ -70,11 +70,11 @@ async def test_guard_blocks_blocking_socket_connect_but_allows_async_socket() ->
 
 
 async def test_guard_blocks_subprocess_run_and_sqlite_on_loop_thread() -> None:
-    with pytest.raises(BlockingCallError, match="subprocess.run"):
+    with pytest.raises(BlockingCallError, match=r"subprocess\.run"):
         async with loop_guard():
             subprocess.run([sys.executable, "-c", "print(1)"], check=True)
 
-    with pytest.raises(BlockingCallError, match="sqlite3.connect"):
+    with pytest.raises(BlockingCallError, match=r"sqlite3\.connect"):
         async with loop_guard():
             sqlite3.connect(":memory:")
 

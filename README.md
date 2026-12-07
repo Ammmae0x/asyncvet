@@ -69,13 +69,13 @@ asyncvet explain AV002
 Example output on a multi-file FastAPI service (`examples/fastapi_service/`):
 
 ```text
-examples/fastapi_service/buggy_app.py:21:12: AV002 [error] Transitive blocking call `requests.post` reachable from `create_order` via `submit_payment`
-  21 |     return submit_payment(order_id, amount_cents)
-     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+examples/fastapi_service/buggy_app.py:9:14: AV002 [error] Transitive blocking call `requests.post` reachable from `create_order` via `submit_payment`
+  9 |     status = submit_payment(order_id, amount_cents)
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   call chain:
-    ├─▶ [async] buggy_app.create_order (examples/fastapi_service/buggy_app.py:21) ──▶ submit_payment(order_id, amount_cents)
-    ├─▶ [sync] legacy_billing.submit_payment (examples/fastapi_service/legacy_billing.py:13) ──▶ _send_gateway_request(payload)
-    └─▶ [blocking] requests.post (examples/fastapi_service/legacy_billing.py:8) ──▶ requests.post(...)
+    ├─▶ [async] examples.fastapi_service.buggy_app.create_order (examples/fastapi_service/buggy_app.py:9) ──▶ submit_payment(order_id, amount_cents)
+    ├─▶ [sync] examples.fastapi_service.legacy_billing.submit_payment (examples/fastapi_service/legacy_billing.py:15) ──▶ _send_gateway_request(payload)
+    └─▶ [blocking] requests.post (examples/fastapi_service/legacy_billing.py:9) ──▶ requests.post("https://billing.example.invalid/charge", json=payload, timeout=5)
   help: Use `httpx.AsyncClient` or `aiohttp.ClientSession` instead.
 ```
 

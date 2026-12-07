@@ -11,12 +11,12 @@ from asyncvet.config import ConfigError, load_config, parse_inline_suppressions
 
 
 def test_inline_suppressions_ignore_comments_inside_strings() -> None:
-    source = '''
+    source = """
 note = "this string mentions # asyncvet: ignore and # noqa: AV001"
 x = 1  # asyncvet: ignore[AV001]
 y = 2  # asyncvet: ignore
 z = 3  # noqa: AV002, AV005
-'''
+"""
     sup = parse_inline_suppressions(source)
     assert not sup.is_suppressed(2, "AV001")
     assert sup.is_suppressed(3, "AV001")

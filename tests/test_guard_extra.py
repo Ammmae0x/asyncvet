@@ -11,12 +11,12 @@ from asyncvet.guard import BlockingCallError, loop_guard
 
 
 async def test_guard_blocks_popen_wait_and_communicate() -> None:
-    with pytest.raises(BlockingCallError, match="subprocess.Popen.wait"):
+    with pytest.raises(BlockingCallError, match=r"subprocess\.Popen\.wait"):
         async with loop_guard():
             proc = subprocess.Popen([sys.executable, "-c", "pass"])
             proc.wait()
 
-    with pytest.raises(BlockingCallError, match="subprocess.Popen.communicate"):
+    with pytest.raises(BlockingCallError, match=r"subprocess\.Popen\.communicate"):
         async with loop_guard():
             proc = subprocess.Popen(
                 [sys.executable, "-c", "pass"],

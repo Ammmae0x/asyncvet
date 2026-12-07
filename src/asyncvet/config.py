@@ -181,7 +181,9 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
 
     fail_on_raw = raw.get("fail-on", Severity.WARNING.value)
     if not isinstance(fail_on_raw, str):
-        raise ConfigError("Configuration key 'fail-on' must be a string ('error', 'warning', 'info').")
+        raise ConfigError(
+            "Configuration key 'fail-on' must be a string ('error', 'warning', 'info')."
+        )
     try:
         fail_on = Severity(fail_on_raw.lower())
     except ValueError as exc:

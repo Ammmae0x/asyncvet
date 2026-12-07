@@ -188,3 +188,20 @@ async def run() -> None:
 
     report = analyze_paths([src], root=tmp_path)
     assert [d.rule_id for d in report.diagnostics] == ["AV011"]
+
+
+def test_sibling_script_imports_from_parent_root(tmp_path: Path) -> None:
+    sub = tmp_path / "examples" / "service"
+    sub.mkdir(parents=True)
+    (sub / "billing.py").write_text(
+        "import requests\ndef charge() -> None:\n    requests.post('https://pay.invalid')\n",
+        encoding="utf-8",
+    )
+    (sub / "app.py").write_text(
+        "from billing import charge\n\nasync def endpoint() -> None:\n    charge()\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_paths([sub / "app.py", sub / "billing.py"], root=tmp_path)
+    assert [d.rule_id for d in report.diagnostics] == ["AV002"]
+    assert report.diagnostics[0].symbol == "requests.post"

@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a crash, false positive, false negative, or runtime guard issue in asyncvet.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug or unexpected diagnostic.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducible Example
+      description: Paste a self-contained Python snippet or pytest test.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual vs Expected Output
+      description: Paste `asyncvet check ...` or `pytest --asyncvet` output.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "asyncvet 0.1.0, Python 3.12.8, Windows/Linux/macOS"
+    validations:
+      required: true

@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -58,7 +57,7 @@ _PATCH_REFCOUNT = 0
 _ACTIVE_GUARDS_BY_THREAD: dict[int, list[AsyncLoopGuard]] = {}
 _IN_HOOK = threading.local()
 
-_ORIG_SLEEP: Callable[[float], None] = time.sleep
+_ORIG_SLEEP: Any = time.sleep
 _ORIG_OPEN: Any = builtins.open
 _ORIG_IO_OPEN: Any = io.open
 _ORIG_SOCKET_CONNECT: Any = socket.socket.connect
@@ -206,19 +205,17 @@ _PATCHED_CHECK_OUTPUT = _guarded_subprocess_factory(
 _PATCHED_POPEN_COMM = _guarded_subprocess_factory(
     "subprocess.Popen.communicate", _ORIG_POPEN_COMMUNICATE
 )
-_PATCHED_POPEN_WAIT = _guarded_subprocess_factory(
-    "subprocess.Popen.wait", _ORIG_POPEN_WAIT
-)
+_PATCHED_POPEN_WAIT = _guarded_subprocess_factory("subprocess.Popen.wait", _ORIG_POPEN_WAIT)
 
 
 def _install_patches() -> None:
     global _PATCH_REFCOUNT
     with _GUARD_LOCK:
         if _PATCH_REFCOUNT == 0:
-            time.sleep = _guarded_sleep
+            time.sleep = _guarded_sleep  # type: ignore[assignment]
             builtins.open = _PATCHED_OPEN
             io.open = _PATCHED_IO_OPEN
-            socket.socket.connect = _guarded_socket_connect  # type: ignore[method-assign]
+            socket.socket.connect = _guarded_socket_connect  # type: ignore[method-assign,assignment]
             subprocess.run = _PATCHED_RUN
             subprocess.call = _PATCHED_CALL
             subprocess.check_call = _PATCHED_CHECK_CALL
@@ -350,7 +347,7 @@ class AsyncLoopGuard:
                     names = ", ".join(task.get_name() for task in leaked)
                     for task in leaked:
                         task.cancel()
-                    await asyncio.gather(*leaked, return_exceptions=True)
+                    await asyncio.gather(*leaked, return_exceptions=True)  # asyncvet: ignore[AV006]
                     msg = f"Detected {len(leaked)} leaked pending task(s) on scope exit: {names}"
                     self.violations.append(GuardViolation(kind="task-leak", message=msg))
                     if self.config.mode == "raise":

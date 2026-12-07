@@ -15,7 +15,9 @@ def test_cli_check_exit_codes_and_output_formats(tmp_path: Path, capsys: object)
     assert main(["check", str(clean_file)]) == 0
 
     bad_file = tmp_path / "bad.py"
-    bad_file.write_text("import time\nasync def slow() -> None:\n    time.sleep(1)\n", encoding="utf-8")
+    bad_file.write_text(
+        "import time\nasync def slow() -> None:\n    time.sleep(1)\n", encoding="utf-8"
+    )
     assert main(["check", str(bad_file)]) == 1
 
     sarif_out = tmp_path / "report.sarif"
@@ -28,7 +30,9 @@ def test_cli_check_exit_codes_and_output_formats(tmp_path: Path, capsys: object)
 
 def test_cli_baseline_init_rules_and_explain(tmp_path: Path, capsys: object) -> None:
     target = tmp_path / "svc.py"
-    target.write_text("import time\nasync def f() -> None:\n    time.sleep(0.1)\n", encoding="utf-8")
+    target.write_text(
+        "import time\nasync def f() -> None:\n    time.sleep(0.1)\n", encoding="utf-8"
+    )
     baseline = tmp_path / "base.json"
 
     assert main(["baseline", str(tmp_path), "-o", str(baseline)]) == 0

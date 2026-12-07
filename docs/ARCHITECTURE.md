@@ -1,0 +1,78 @@
+# Architecture of `asyncvet`
+
+`asyncvet` combines two complementary verification layers in a single zero-dependency Python package:
+
+1. **Inter-Procedural Static Analyzer** (`asyncvet check`, `asyncvet baseline`)
+2. **Runtime Event-Loop & Task-Leak Guard** (`asyncvet.loop_guard`, `pytest --asyncvet`)
+
+---
+
+## High-Level Data Flow
+
+```mermaid
+flowchart LR
+    Targets["Python Files / Dirs"] --> Discover["discover_python_files (symlink & size guarded)"]
+    Discover --> Indexer["AST & Tokenizer Indexer (read-only)"]
+    Indexer --> CallGraph["BFS Call-Graph Engine (max_depth, cycle-safe)"]
+    Indexer --> DirectRules["Intra-Procedural Rules (AV001, AV003, AV005-AV012)"]
+    CallGraph --> TransitiveRules["Inter-Procedural Rules (AV002, AV004)"]
+    DirectRules --> Filter["Config & Baseline Filter"]
+    TransitiveRules --> Filter
+    Filter --> Formatters["Text | JSON | SARIF 2.1.0 | GitHub"]
+```
+
+---
+
+## Package Modules (`src/asyncvet/`)
+
+| Module | Responsibility |
+| :--- | :--- |
+| `models.py` | Immutable `Severity`, `Category`, `Location`, `CallHop`, `Diagnostic`, `RuleSpec`, `AnalysisReport`, and SHA-256 `compute_fingerprint`. |
+| `signatures.py` | Built-in database of blocking I/O/DNS/subprocess/DB/CPU calls, offload wrappers (`asyncio.to_thread`, `run_in_executor`, `run_in_threadpool`, `sync_to_async`), blocking iterators, sync locks, and nested loop runners. |
+| `config.py` | TOML config discovery (`asyncvet.toml`, `.asyncvet.toml`, `pyproject.toml`) and `tokenize`-based inline suppression parser (`# asyncvet: ignore[...]`, `# noqa: AVxxx`). |
+| `indexer.py` | Read-only `ast.parse` indexer supporting `src/` and flat layouts, `__init__.py` re-exports, relative imports, class inheritance, `self` attribute types, local constructor bindings, nested functions, and offload boundaries. |
+| `callgraph.py` | Bounded BFS over project synchronous helper edges starting from each `async def` entry point, tracking `visited` sets for recursion safety and recording shortest `CallHop` chains. |
+| `rules.py` | Canonical registry of `AV001`–`AV012` metadata, explanations, and before/after examples. |
+| `analyzer.py` | Runs all 12 static rules against the `ProjectIndex`, applies suppressions and config filters, and returns sorted diagnostics. |
+| `baseline.py` | Deterministic JSON baseline writer/reader for incremental adoption without line-number churn. |
+| `formatters.py` | Text (with `cp1252`-safe ASCII fallback), JSON, SARIF 2.1.0 (with `codeFlows` / `threadFlows`), and escaped GitHub Actions annotations. |
+| `guard.py` | Thread-safe, reference-counted runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`), task-leak tracker, and periodic lag watchdog. |
+| `pytest_plugin.py` | `pytest11` entry point registering `--asyncvet` CLI options, `asyncvet` / `no_asyncvet` markers, `asyncvet_guard` fixture, and coroutine test wrappers. |
+| `cli.py` | Argument parser and subcommand dispatch (`check`, `baseline`, `rules`, `explain`, `init`). |
+
+---
+
+## Design Principles & Invariants
+
+1. **Read-Only Static Analysis**: Target files are parsed via `ast.parse()` and `tokenize.generate_tokens()`, never imported or executed.
+2. **Thread-Scoped Runtime Guards**: `AsyncLoopGuard` records `threading.get_ident()` on activation so work legitimately offloaded via `asyncio.to_thread()` or worker threads (`aiosqlite`) runs unblocked while accidental calls on the event-loop thread fail fast.
+3. **Guaranteed Unpatching**: `__aexit__` and `__exit__` always restore original stdlib callables in a `finally` block before raising `TaskLeakError` or `EventLoopLagError`.
+4. **Zero Runtime Dependencies**: Pure Python 3.11+ standard library eliminates dependency conflicts in downstream projects.
+
+---
+
+## License Evaluation (MIT vs. Apache-2.0)
+
+`asyncvet` uses the **MIT License** rather than Apache-2.0:
+- `asyncvet` is a pure-Python developer verification CLI, `pytest` plugin, and library. Downstream teams expect to add dev/test dependencies without patent-clause review friction or license-compatibility audits against GPLv2/MIT/BSD ecosystems.
+- MIT is universally recognized as an OSI-approved permissive license accepted by foundations, enterprises, and Anthropic's Claude for Open Source eligibility rules.
+
+---
+
+## Security Architecture & Threat Model
+
+1. **Untrusted Repository Scanning**: `asyncvet` never imports, compiles to bytecode execution, or runs `eval()`/`exec()` on analyzed files. Only `ast.parse()` and `tokenize.generate_tokens()` operate on UTF-8 source text.
+2. **Denial-of-Service & Filesystem Safety**:
+   - `discover_python_files` tracks resolved directory realpaths (`visited_dirs`) to prevent infinite symlink loops.
+   - Files larger than `max_file_size_bytes` (default `2 MiB`) are skipped with a recorded parse warning rather than exhausting memory on generated code.
+   - `find_transitive_blocking_calls` tracks a per-query `visited` set and enforces `max_depth` (default `8`) to bound cyclic call graphs in `O(V + E)` time.
+3. **CI Output Safety**: `format_github` escapes `%`, `\r`, `\n`, `:`, and `,` so source expressions cannot inject unintended GitHub Actions workflow commands.
+4. **Zero Third-Party Runtime Dependencies**: Reduces supply-chain attack surface to zero external packages at runtime.
+
+---
+
+## Versioning, Backward Compatibility & Extensibility
+
+- **Semantic Versioning**: Follows SemVer (`MAJOR.MINOR.PATCH`). Permanent rule IDs (`AV001`–`AV012`) will never be silently reassigned; behavior tightening or deprecations happen across `MINOR` releases with migration notes in `CHANGELOG.md`.
+- **Schema Stability**: JSON (`schema_version = "1.0"`), deterministic `.asyncvet-baseline.json` fingerprints, and SARIF 2.1.0 outputs remain backward compatible across `0.1.x` and `1.x`.
+- **Extensibility**: Users can extend blocking signatures (`extra-blocking-calls`), allowlist vetted functions (`safe-calls`), and register custom thread-offload helpers (`offload-functions`) directly in `pyproject.toml` without modifying source code.

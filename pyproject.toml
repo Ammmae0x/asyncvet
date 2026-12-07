@@ -102,7 +102,7 @@ ignore = ["S101"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S108", "S603", "S607"]
-"examples/**" = ["S101", "S110", "S113", "S603", "S607"]
+"examples/**" = ["S101", "S110", "S113", "S603", "S607", "RUF006"]
 "scripts/**" = ["S603", "S607"]
 
 [tool.mypy]
@@ -112,3 +112,8 @@ warn_unreachable = true
 warn_unused_ignores = true
 disallow_any_generics = true
 files = ["src/asyncvet"]
+
+[tool.asyncvet]
+max-depth = 8
+fail-on = "warning"
+per-file-ignores = { "tests/test_guard_*.py" = ["AV001", "AV005"] }

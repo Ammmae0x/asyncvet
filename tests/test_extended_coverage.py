@@ -20,9 +20,17 @@ from asyncvet.models import AnalysisReport
         ("import time", "time.sleep(0.1)", "time.sleep"),
         ("import builtins", "builtins.open('x.txt', 'r')", "builtins.open"),
         ("import io", "io.open('x.txt', 'r')", "io.open"),
-        ("import urllib.request", "urllib.request.urlopen('https://example.com')", "urllib.request.urlopen"),
+        (
+            "import urllib.request",
+            "urllib.request.urlopen('https://example.com')",
+            "urllib.request.urlopen",
+        ),
         ("import socket", "socket.getaddrinfo('example.com', 80)", "socket.getaddrinfo"),
-        ("import socket", "socket.create_connection(('127.0.0.1', 80))", "socket.create_connection"),
+        (
+            "import socket",
+            "socket.create_connection(('127.0.0.1', 80))",
+            "socket.create_connection",
+        ),
         ("import subprocess", "subprocess.run(['echo', 'hi'])", "subprocess.run"),
         ("import subprocess", "subprocess.check_output(['echo', 'hi'])", "subprocess.check_output"),
         ("import os", "os.system('echo hi')", "os.system"),
@@ -32,7 +40,11 @@ from asyncvet.models import AnalysisReport
         ("import pymongo", "pymongo.MongoClient('mongodb://localhost')", "pymongo.MongoClient"),
         ("import redis", "redis.Redis(host='localhost')", "redis.Redis"),
         ("import boto3", "boto3.client('s3')", "boto3.client"),
-        ("import hashlib", "hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', 1000)", "hashlib.pbkdf2_hmac"),
+        (
+            "import hashlib",
+            "hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', 1000)",
+            "hashlib.pbkdf2_hmac",
+        ),
         ("import bcrypt", "bcrypt.hashpw(b'pw', b'salt')", "bcrypt.hashpw"),
     ],
 )

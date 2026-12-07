@@ -1,0 +1,7 @@
+- id: asyncvet
+  name: asyncvet (static async call-graph & concurrency check)
+  description: Run asyncvet static analysis to catch blocking I/O, sync locks, and task leaks in async Python.
+  entry: asyncvet check
+  language: python
+  types: [python]
+  require_serial: true

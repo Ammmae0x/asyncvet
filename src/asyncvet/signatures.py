@@ -162,7 +162,7 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
         BlockingSignature(
             "os.walk",
             "synchronously traverses directories on the event loop",
-            "Offload directory traversal via `await asyncio.to_thread(lambda: list(os.walk(...)))`.",
+            "Offload via `await asyncio.to_thread(lambda: list(os.walk(...)))`.",
             "filesystem",
         ),
         BlockingSignature(
@@ -378,12 +378,20 @@ BLOCKING_ITERATOR_CALLS: dict[str, str] = {
     "os.scandir": "Scan directories in a worker thread via `await asyncio.to_thread(...)`.",
     "glob.glob": "Collect glob matches in a worker thread via `await asyncio.to_thread(...)`.",
     "glob.iglob": "Collect glob matches in a worker thread via `await asyncio.to_thread(...)`.",
-    "pathlib.Path.glob": "Offload `Path.glob` via `await asyncio.to_thread(lambda: list(p.glob(...)))`.",
-    "pathlib.Path.rglob": "Offload `Path.rglob` via `await asyncio.to_thread(lambda: list(p.rglob(...)))`.",
+    "pathlib.Path.glob": (
+        "Offload `Path.glob` via `await asyncio.to_thread(lambda: list(p.glob(...)))`."
+    ),
+    "pathlib.Path.rglob": (
+        "Offload `Path.rglob` via `await asyncio.to_thread(lambda: list(p.rglob(...)))`."
+    ),
     "pathlib.Path.iterdir": "Offload `Path.iterdir` via `await asyncio.to_thread(...)`.",
     "fileinput.input": "Read files asynchronously or offload via `await asyncio.to_thread(...)`.",
-    "builtins.open": "Iterating a synchronous file handle blocks the event loop; use `aiofiles` or `asyncio.to_thread`.",
-    "io.open": "Iterating a synchronous file handle blocks the event loop; use `aiofiles` or `asyncio.to_thread`.",
+    "builtins.open": (
+        "Iterating a synchronous file handle blocks the loop; use `aiofiles` or `to_thread`."
+    ),
+    "io.open": (
+        "Iterating a synchronous file handle blocks the loop; use `aiofiles` or `to_thread`."
+    ),
 }
 
 # Synchronous lock constructors flagged by AV003 when acquired inside async def.

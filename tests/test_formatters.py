@@ -50,4 +50,6 @@ async def endpoint() -> None:
 
     # GitHub workflow commands
     gh = format_github(report, report.diagnostics)
-    assert gh.startswith("::error file=flow.py,line=8,col=5,title=AV002 (transitive-blocking-call)::")
+    assert gh.startswith(
+        "::error file=flow.py,line=8,col=5,title=AV002 (transitive-blocking-call)::"
+    )

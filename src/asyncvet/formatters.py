@@ -144,9 +144,7 @@ def format_json(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) -> 
             }
             for d in diagnostics
         ],
-        "parse_errors": [
-            {"file": p.as_posix(), "error": err} for p, err in report.parse_errors
-        ],
+        "parse_errors": [{"file": p.as_posix(), "error": err} for p, err in report.parse_errors],
     }
     return json.dumps(payload, indent=2)
 
@@ -161,8 +159,7 @@ def format_sarif(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) ->
             "fullDescription": {"text": rule.explanation},
             "help": {
                 "text": (
-                    f"{rule.explanation}\n\nBad:\n{rule.bad_example}\n\n"
-                    f"Good:\n{rule.good_example}"
+                    f"{rule.explanation}\n\nBad:\n{rule.bad_example}\n\nGood:\n{rule.good_example}"
                 )
             },
             "defaultConfiguration": {"level": rule.severity.sarif_level()},
@@ -223,9 +220,7 @@ def format_sarif(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) ->
                 }
                 for hop in diag.call_chain
             ]
-            result_obj["codeFlows"] = [
-                {"threadFlows": [{"locations": thread_locations}]}
-            ]
+            result_obj["codeFlows"] = [{"threadFlows": [{"locations": thread_locations}]}]
 
         results_payload.append(result_obj)
 
@@ -254,19 +249,17 @@ def _escape_github_data(value: str) -> str:
 
 
 def _escape_github_prop(value: str) -> str:
-    return (
-        _escape_github_data(value)
-        .replace(":", "%3A")
-        .replace(",", "%2C")
-    )
+    return _escape_github_data(value).replace(":", "%3A").replace(",", "%2C")
 
 
 def format_github(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) -> str:
     """Format diagnostics as GitHub Actions workflow annotation commands."""
     lines: list[str] = []
     for diag in diagnostics:
-        level = "error" if diag.severity is Severity.ERROR else (
-            "warning" if diag.severity is Severity.WARNING else "notice"
+        level = (
+            "error"
+            if diag.severity is Severity.ERROR
+            else ("warning" if diag.severity is Severity.WARNING else "notice")
         )
         rel = _escape_github_prop(diag.location.as_posix_rel(report.root))
         title = _escape_github_prop(f"{diag.rule_id} ({diag.rule_name})")
