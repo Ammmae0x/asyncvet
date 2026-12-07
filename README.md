@@ -211,7 +211,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/A
 ## Known Limitations
 
 - **Static AST Boundaries**: `asyncvet` cannot prove arbitrary runtime object lifetimes across heap aliases (`AV005`), resolve unannotated `Protocol`/ABC/metaclass dispatch or computed `getattr()` calls (`AV002`), or parse third-party `site-packages` internals (use `extra-blocking-calls` in config).
-- **Deferred Exception Re-Raise (`AV007`)**: Patterns that bind an exception in `except` and conditionally `raise` after exiting the `try` block trigger `AV007` conservatively; suppress explicitly if intentional.
+- **Deferred Exception Re-Raise (`AV007`)**: The rule recognizes a handler that only saves the exception to a local variable, followed immediately by `if saved is not None: raise saved` after the `try` or a wrapping `async with`. More complex control flow remains conservative.
 - **By-Value Imports Under `loop_guard`**: Functions imported by value before guard entry (for example `from time import sleep`) hold their own reference rather than going through `time.sleep`.
 
 ---

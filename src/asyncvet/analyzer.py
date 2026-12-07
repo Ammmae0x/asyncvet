@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import time
 from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
 
 from asyncvet.callgraph import (
@@ -1019,6 +1020,7 @@ def _check_cancellation_and_retries(
     scope_nodes: list[ast.AST],
 ) -> None:
     try_types = (ast.Try, ast.TryStar)
+    deferred_reraises = _deferred_reraise_handlers(fn.node.body, scope_nodes)
     for node in scope_nodes:
         if isinstance(node, try_types):
             # AV009: return/break/continue inside finally
@@ -1064,7 +1066,11 @@ def _check_cancellation_and_retries(
 
             for handler in node.handlers:
                 catches_cancel = _handler_catches_cancellation(handler, mod)
-                if catches_cancel and not _block_always_terminates_by_raise(handler.body):
+                if (
+                    catches_cancel
+                    and handler not in deferred_reraises
+                    and not _block_always_terminates_by_raise(handler.body)
+                ):
                     exc_label = (
                         extract_snippet(mod.lines, handler.type, "CancelledError")
                         if handler.type
@@ -1158,6 +1164,46 @@ def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -
             if resolved in {"asyncio.CancelledError", "asyncio.exceptions.CancelledError"}:
                 return True
     return False
+
+
+def _deferred_reraise_handlers(
+    statements: list[ast.stmt], scope_nodes: list[ast.AST]
+) -> set[ast.ExceptHandler]:
+    """Recognize a local catch-and-save followed immediately by its guarded re-raise."""
+    external = {
+        name
+        for node in scope_nodes
+        if isinstance(node, (ast.Global, ast.Nonlocal))
+        for name in node.names
+    }
+    proven: set[ast.ExceptHandler] = set()
+    for previous, following in pairwise(statements):
+        # Only a direct try or the sole statement in an async cleanup context.
+        if isinstance(previous, ast.AsyncWith) and len(previous.body) == 1:
+            previous = previous.body[0]
+        if not isinstance(previous, ast.Try) or previous.finalbody:
+            continue
+
+        match following:
+            case ast.If(
+                test=ast.Compare(
+                    left=ast.Name(id=holder),
+                    ops=[ast.IsNot()],
+                    comparators=[ast.Constant(value=None)],
+                ),
+                body=[ast.Raise(exc=ast.Name(id=raised))],
+            ) if holder == raised and holder not in external:
+                pass
+            case _:
+                continue
+
+        for handler in previous.handlers:
+            match handler.body:
+                case [ast.Assign(targets=[ast.Name(id=saved)], value=ast.Name(id=caught))] if (
+                    saved == holder and caught == handler.name and saved != caught
+                ):
+                    proven.add(handler)
+    return proven
 
 
 def _contains_early_exit(node: ast.AST) -> bool:

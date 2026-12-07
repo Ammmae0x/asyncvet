@@ -73,6 +73,7 @@ flowchart LR
 
 ## Explicit Limitations
 
+- **Deferred cancellation (`AV007`)**: Recognition is limited to an exception copied to a local name and checked immediately after a direct `try` or an enclosing `async with`. The analyzer still reports cases with intervening code or more complex branches.
 - **Task Lifetime (`AV005`)**: Static analysis inspects local bindings, loop overwrites, collections, `TaskGroup` managers, and `add_done_callback(discard)` patterns within the enclosing scope; arbitrary cross-module heap aliasing cannot be proven statically.
 - **Dynamic Dispatch**: Unannotated `Protocol` methods, metaclasses, and computed `getattr` targets are outside static call-graph guarantees.
 - **Runtime Guard Pre-Bound References**: `AsyncLoopGuard` dynamically saves and restores active stdlib module attributes; callables imported by value (`from time import sleep`) before guard activation bypass module-attribute patches.

@@ -47,7 +47,7 @@ Writes a starter configuration file.
 - **`AV004` (`nested-event-loop-run`, error)**: `asyncio.run`, `loop.run_until_complete`, or `loop.run_forever` called directly or transitively from `async def`.
 - **`AV005` (`dangling-background-task`, warning)**: `create_task()` discarded, overwritten in a loop, or bound to a local variable never awaited or strongly retained.
 - **`AV006` (`unbounded-concurrency-gather`, warning)**: Dynamic `asyncio.gather(*...)` fan-out in a function/class without a `Semaphore` or `CapacityLimiter`.
-- **`AV007` (`cancelled-error-swallowed`, error)**: `CancelledError` or `BaseException` caught in `async def` without unconditionally re-raising.
+- **`AV007` (`cancelled-error-swallowed`, error)**: `CancelledError` or `BaseException` caught in `async def` without unconditionally re-raising. An immediately guarded re-raise of a saved local exception also counts as propagation.
 - **`AV008` (`recursive-async-retry`, warning)**: Self-recursive `await fn(...)` or `await self.fn(...)` inside an `except` block.
 - **`AV009` (`return-in-async-finally`, error)**: `return`, `break`, or `continue` in `finally` of an `async def`.
 - **`AV010` (`yield-in-async-cancel-or-finally`, error)**: `yield` inside `finally` or `CancelledError` handler of an async generator.

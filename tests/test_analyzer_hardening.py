@@ -6,6 +6,7 @@ import os
 import random
 from collections.abc import Callable
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 
@@ -159,12 +160,84 @@ async def trystar_stream_bad():
     assert [d.rule_id for d in report.diagnostics] == ["AV007", "AV007", "AV010"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_av007_recognizes_immediate_deferred_reraise(
+    analyze_source: Callable[..., AnalysisReport], wrapped: bool
+) -> None:
+    body = """try:
+    await asyncio.sleep(0)
+except asyncio.CancelledError as exc:
+    saved = exc
+"""
+    if wrapped:
+        body = body.replace("await asyncio.sleep(0)", "yield 1")
+        body = body.replace("asyncio.CancelledError", "BaseException")
+        body = "async with asyncio.TaskGroup():\n" + indent(body, "    ")
+    source = (
+        "import asyncio\nasync def work():\n"
+        "    saved = None\n"
+        + indent(body, "    ")
+        + "    if saved is not None:\n        raise saved\n"
+    )
+    report = analyze_source(source)
+    assert "AV007" not in [d.rule_id for d in report.diagnostics]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "if flag:\n    return\nif saved is not None:\n    raise saved",
+        "saved = None\nif saved is not None:\n    raise saved",
+        "if flag and saved is not None:\n    raise saved",
+        "if saved is not None:\n    raise RuntimeError()",
+    ],
+)
+def test_av007_keeps_reporting_unproven_deferred_reraise(
+    analyze_source: Callable[..., AnalysisReport], tail: str
+) -> None:
+    report = analyze_source(
+        """import asyncio
+async def work(flag):
+    saved = None
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        saved = exc
+"""
+        + indent(tail, "    ")
+    )
+    assert [d.rule_id for d in report.diagnostics] == ["AV007"]
+
+
+@pytest.mark.parametrize(
+    ("handler", "cleanup"),
+    [
+        ("if flag:\n    saved = exc", ""),
+        ("saved = exc\nreturn", ""),
+        ("saved = exc", "finally:\n    saved = None\n"),
+    ],
+)
+def test_av007_keeps_reporting_when_exception_can_be_lost(
+    analyze_source: Callable[..., AnalysisReport], handler: str, cleanup: str
+) -> None:
+    body = (
+        "saved = None\ntry:\n    await asyncio.sleep(0)\nexcept BaseException as exc:\n"
+        + indent(handler, "    ")
+        + "\n"
+        + cleanup
+        + "if saved is not None:\n    raise saved\n"
+    )
+    report = analyze_source("import asyncio\nasync def work(flag):\n" + indent(body, "    "))
+    assert "AV007" in [d.rule_id for d in report.diagnostics]
+
+
 def test_with_context_manager_binding_and_path_division_types(
     analyze_source: Callable[..., AnalysisReport],
 ) -> None:
     report = analyze_source(
         """
 from pathlib import Path
+from textwrap import indent
 import httpx
 
 async def io_ops(base_dir: Path) -> str:
