@@ -6,6 +6,7 @@ import asyncio
 import builtins
 import concurrent.futures
 import contextlib
+import contextvars
 import sqlite3
 import threading
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from asyncvet import guard as guard_mod
-from asyncvet.guard import BlockingCallError, loop_guard
+from asyncvet.guard import BlockingCallError, TaskLeakError, loop_guard
 
 
 async def test_concurrent_tasks_isolate_guard_violations_and_settings() -> None:
@@ -412,4 +413,52 @@ def test_multithreaded_concurrent_guard_teardown_vs_worker_open_and_sleep(tmp_pa
     t1.join(timeout=10)
     t2.join(timeout=10)
     assert not errors
+    assert guard_mod._PATCH_REFCOUNT == 0
+
+
+async def test_guard_task_factory_taskgroup_context_kwarg_and_restore() -> None:
+    orig_create_task = asyncio.BaseEventLoop.create_task
+    loop = asyncio.get_running_loop()
+    factory_called = 0
+
+    def custom_factory(
+        target_loop: asyncio.AbstractEventLoop,
+        coro: object,
+        **kwargs: object,
+    ) -> asyncio.Task[object]:
+        nonlocal factory_called
+        factory_called += 1
+        return asyncio.Task(coro, loop=target_loop, **kwargs)  # type: ignore[arg-type]
+
+    loop.set_task_factory(custom_factory)
+    try:
+        async with loop_guard(check_task_leaks=True), asyncio.TaskGroup() as tg:
+            t1 = tg.create_task(asyncio.sleep(0))
+            t2 = asyncio.create_task(
+                asyncio.sleep(0), name="empty-ctx", context=contextvars.Context()
+            )
+            t3 = asyncio.create_task(
+                asyncio.sleep(0), name="copy-ctx", context=contextvars.copy_context()
+            )
+            await asyncio.gather(t1, t2, t3)
+
+        assert factory_called >= 3
+
+        # Leaked task created with an empty Context() must still be caught & cancelled!
+        leaked_holder: list[asyncio.Task[None]] = []
+
+        async def forever() -> None:
+            await asyncio.sleep(10)
+
+        with pytest.raises(TaskLeakError):
+            async with loop_guard(check_task_leaks=True):
+                leaked_holder.append(
+                    asyncio.create_task(forever(), name="leaked-ctx", context=contextvars.Context())
+                )
+
+        assert leaked_holder[0].cancelled() or leaked_holder[0].done()
+    finally:
+        loop.set_task_factory(None)
+
+    assert asyncio.BaseEventLoop.create_task is orig_create_task
     assert guard_mod._PATCH_REFCOUNT == 0

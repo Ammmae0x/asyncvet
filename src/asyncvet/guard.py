@@ -329,7 +329,8 @@ class AsyncLoopGuard:
 
     def _register_spawned_task(self, task: asyncio.Task[Any]) -> None:
         self._spawned_tasks.add(task)
-        task.add_done_callback(self._spawned_tasks.discard)
+        if hasattr(task, "add_done_callback"):
+            task.add_done_callback(self._spawned_tasks.discard)
 
     def _handle_violation(
         self,
@@ -378,10 +379,15 @@ class AsyncLoopGuard:
 
             if self.config.max_lag_ms is not None:
                 self._watchdog_stop = False
-                self._watchdog_task = self._loop.create_task(
-                    self._run_lag_watchdog(self.config.max_lag_ms),
-                    name="asyncvet-lag-watchdog",
-                )
+                prev_hook = getattr(_IN_HOOK, "active", False)
+                _IN_HOOK.active = True
+                try:
+                    self._watchdog_task = self._loop.create_task(
+                        self._run_lag_watchdog(self.config.max_lag_ms),
+                        name="asyncvet-lag-watchdog",
+                    )
+                finally:
+                    _IN_HOOK.active = prev_hook
                 _register_watchdog(self._watchdog_task)
                 # Let the watchdog schedule its first sleep before user code runs.
                 await asyncio.sleep(0)

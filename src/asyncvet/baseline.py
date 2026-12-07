@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +56,7 @@ def write_baseline(
             {
                 "fingerprint": diag.fingerprint,
                 "rule_id": diag.rule_id,
-                "file": diag.location.as_posix_rel(root),
+                "file": diag.location.as_posix_rel(root).replace("\\", "/"),
                 "enclosing_qualname": diag.enclosing_qualname,
                 "symbol": diag.symbol,
                 "occurrence_index": diag.occurrence_index,
@@ -74,7 +77,23 @@ def write_baseline(
         "entries": entries,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    serialized = json.dumps(payload, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp-baseline-",
+            suffix=".json",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
     return len(entries)
 
 
@@ -84,7 +103,7 @@ def load_baseline(path: Path) -> frozenset[str]:
         raise BaselineError(f"Baseline file not found: {path}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise BaselineError(f"Failed to parse baseline {path}: {exc}") from exc
 
     if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
@@ -92,8 +111,9 @@ def load_baseline(path: Path) -> frozenset[str]:
 
     fingerprints: set[str] = set()
     for entry in data["entries"]:
-        if isinstance(entry, dict) and isinstance(entry.get("fingerprint"), str):
-            fingerprints.add(entry["fingerprint"])
+        if not isinstance(entry, dict) or not isinstance(entry.get("fingerprint"), str):
+            raise BaselineError(f"Invalid baseline entry in {path}.")
+        fingerprints.add(entry["fingerprint"])
     return frozenset(fingerprints)
 
 

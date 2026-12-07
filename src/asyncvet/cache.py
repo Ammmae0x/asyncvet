@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = "2.0"
+CACHE_SCHEMA_VERSION = "2.1"
 
 
 def compute_source_sha256(data: bytes) -> str:
@@ -52,9 +52,9 @@ def load_cached_payload(
 ) -> dict[str, Any] | None:
     """Return validated JSON payload for *rel_posix* or `None` on miss/corruption."""
     entry = cache_entry_path(cache_root, rel_posix)
-    if not entry.is_file():
-        return None
     try:
+        if not entry.is_file():
+            return None
         data = json.loads(entry.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None

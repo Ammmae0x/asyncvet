@@ -170,7 +170,7 @@ def compute_fingerprint(
 ) -> str:
     """Compute a stable, line-number-tolerant SHA-256 fingerprint for baselines."""
     parts = [
-        rel_posix_path,
+        rel_posix_path.replace("\\", "/"),
         rule_id,
         symbol or "",
         " ".join(expression.split()),

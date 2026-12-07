@@ -287,31 +287,53 @@ def _git_changed_rel_paths(ref: str, project_root: Path) -> set[str]:
     git_root = Path(top_res.stdout.strip()).resolve()
 
     diff_res = subprocess.run(  # noqa: S603 - fixed git executable & validated ref
-        [git_exe, "diff", "--name-only", safe_ref, "--"],
+        [
+            git_exe,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            safe_ref,
+            "--",
+        ],
         cwd=git_root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         check=False,
     )
     if diff_res.returncode != 0:
         err = diff_res.stderr.strip() or f"exit code {diff_res.returncode}"
-        raise ConfigError(f"git diff failed for {safe_ref!r}: {err}")
+        lowered = err.lower()
+        hint = ""
+        if any(
+            token in lowered for token in ("unknown revision", "bad revision", "ambiguous argument")
+        ):
+            hint = (
+                " (Hint: in shallow CI clones with `fetch-depth: 1`, "
+                "fetch full history or checkout with `fetch-depth: 0`.)"
+            )
+        raise ConfigError(f"git diff failed for {safe_ref!r}: {err}{hint}")
 
     untracked_res = subprocess.run(  # noqa: S603 - fixed git executable
-        [git_exe, "ls-files", "--others", "--exclude-standard"],
+        [git_exe, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"],
         cwd=git_root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         check=False,
     )
-    raw_paths = [*diff_res.stdout.splitlines(), *untracked_res.stdout.splitlines()]
+    raw_paths = [*diff_res.stdout.split("\x00"), *untracked_res.stdout.split("\x00")]
     rel_paths: set[str] = set()
     resolved_root = project_root.resolve()
-    for line in raw_paths:
-        stripped = line.strip()
-        if not stripped or not stripped.endswith(".py"):
+    for raw_entry in raw_paths:
+        if not raw_entry or not raw_entry.endswith(".py"):
             continue
-        candidate = (git_root / stripped).resolve()
+        candidate = (git_root / raw_entry).resolve()
         with contextlib.suppress(ValueError):
             rel_paths.add(candidate.relative_to(resolved_root).as_posix())
     return rel_paths
@@ -348,13 +370,17 @@ def _cmd_check(args: argparse.Namespace) -> int:
     targets, config = resolved
     config = _merge_cli_overrides(config, args, default_use_cache=True)
 
+    if len(targets) == 1:
+        first = targets[0].resolve()
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
     changed_rel_paths: set[str] | None = None
     if getattr(args, "changed_since", None) is not None:
-        first = targets[0].resolve()
-        root_probe = first.parent if first.is_file() else first
-        changed_rel_paths = _git_changed_rel_paths(args.changed_since, root_probe)
+        changed_rel_paths = _git_changed_rel_paths(args.changed_since, project_root)
 
-    report = analyze_paths(targets, config=config)
+    report = analyze_paths(targets, config=config, root=project_root)
     diagnostics = report.diagnostics
 
     if changed_rel_paths is not None and report._index is not None:
