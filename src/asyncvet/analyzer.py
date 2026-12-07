@@ -508,19 +508,193 @@ def _check_blocking_for_iter(
         )
 
 
-def _is_create_task_call(node: ast.AST, mod: ModuleInfo) -> bool:
+_EVENT_LOOP_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "asyncio.get_running_loop",
+        "asyncio.get_event_loop",
+        "asyncio.new_event_loop",
+        "asyncio.AbstractEventLoop",
+        "asyncio.BaseEventLoop",
+        "AbstractEventLoop",
+    }
+)
+
+_ASYNC_TASK_CONSUMERS: frozenset[str] = frozenset(
+    {
+        "asyncio.gather",
+        "asyncio.wait",
+        "asyncio.wait_for",
+        "asyncio.shield",
+        "asyncio.as_completed",
+    }
+)
+
+_COLLECTION_MUTATORS: frozenset[str] = frozenset(
+    {"add", "append", "extend", "insert", "put", "put_nowait", "setdefault", "update"}
+)
+
+
+def _resolve_dotted_in_mod(dotted: str, mod: ModuleInfo) -> str:
+    parts = dotted.split(".")
+    head = parts[0]
+    if head in mod.imports:
+        base = mod.imports[head]
+        return ".".join([base, *parts[1:]]) if len(parts) > 1 else base
+    return dotted
+
+
+def _is_task_group_type(type_name: str | None) -> bool:
+    if not type_name:
+        return False
+    tail = type_name.rsplit(".", maxsplit=1)[-1]
+    return tail == "TaskGroup"
+
+
+def _is_event_loop_type(type_name: str | None) -> bool:
+    if not type_name:
+        return False
+    return type_name in _EVENT_LOOP_CONSTRUCTORS or type_name.endswith("AbstractEventLoop")
+
+
+def _is_create_task_call(
+    node: ast.AST,
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    tg_vars: set[str],
+) -> bool:
     if not isinstance(node, ast.Call):
         return False
-    raw = expr_to_dotted(node.func)
-    if not raw:
+    if isinstance(node.func, ast.Name):
+        resolved = mod.imports.get(node.func.id)
+        return resolved == "asyncio.create_task"
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr == "create_task"):
         return False
-    if raw == "create_task":
-        return "create_task" in mod.imports
-    if raw.endswith(".create_task"):
-        # Exclude `TaskGroup.create_task` (`tg.create_task`) when obvious? `TaskGroup` holds refs.
-        head = raw.split(".")[0]
-        return head not in {"tg", "group", "task_group"}
+
+    recv = node.func.value
+    if isinstance(recv, ast.Name):
+        name = recv.id
+        if name in tg_vars:
+            return False
+        imported = mod.imports.get(name)
+        if imported in {"asyncio", "asyncio.tasks"}:
+            return True
+        var_type = fn.local_types.get(name) or mod.module_var_types.get(name)
+        if var_type is not None:
+            if _is_task_group_type(var_type):
+                return False
+            return _is_event_loop_type(var_type)
+        return name in {"loop", "event_loop", "_loop"}
+
+    if isinstance(recv, ast.Call):
+        dotted = expr_to_dotted(recv.func)
+        if not dotted:
+            return False
+        resolved = _resolve_dotted_in_mod(dotted, mod)
+        return resolved.endswith(("get_running_loop", "get_event_loop", "new_event_loop"))
+
+    if (
+        isinstance(recv, ast.Attribute)
+        and isinstance(recv.value, ast.Name)
+        and recv.value.id == "self"
+    ):
+        cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
+        attr_type = cls_info.attr_types.get(recv.attr) if cls_info else None
+        if attr_type is not None:
+            if _is_task_group_type(attr_type):
+                return False
+            return _is_event_loop_type(attr_type)
+        return recv.attr in {"loop", "event_loop", "_loop"}
+
     return False
+
+
+_LoopNode = ast.For | ast.AsyncFor | ast.While
+
+
+def _collect_scope_events_ordered(
+    root: ast.AST,
+) -> list[tuple[ast.AST, _LoopNode | None]]:
+    """Preorder walk of *root* statements/expressions in source order with enclosing loop."""
+    events: list[tuple[ast.AST, _LoopNode | None]] = []
+
+    def _visit(node: ast.AST, loop: _LoopNode | None) -> None:
+        if node is not root and isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            return
+        events.append((node, loop))
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            for child in ast.iter_child_nodes(node):
+                _visit(child, node if child in node.body else loop)
+        else:
+            for child in ast.iter_child_nodes(node):
+                _visit(child, loop)
+
+    for stmt in getattr(root, "body", ()):
+        _visit(stmt, None)
+    return events
+
+
+def _extract_assigned_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_extract_assigned_names(elt))
+        return names
+    return []
+
+
+def _collect_task_bindings(
+    events: list[tuple[ast.AST, _LoopNode | None]],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    tg_vars: set[str],
+) -> tuple[
+    list[tuple[str, ast.Call, int, _LoopNode | None]],
+    list[tuple[str, ast.Call, int, _LoopNode | None]],
+]:
+    """Return `(var_task_bindings, container_literal_bindings)` in source order."""
+    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None]] = []
+    container_bindings: list[tuple[str, ast.Call, int, _LoopNode | None]] = []
+
+    def _inspect_rhs(
+        target: ast.AST,
+        value: ast.AST | None,
+        idx: int,
+        loop: _LoopNode | None,
+    ) -> None:
+        if value is None:
+            return
+        if isinstance(value, ast.Call) and _is_create_task_call(value, mod, fn, tg_vars):
+            for name in _extract_assigned_names(target):
+                var_bindings.append((name, value, idx, loop))
+            return
+        if isinstance(target, ast.Name) and isinstance(
+            value, (ast.List, ast.Set, ast.Tuple, ast.Dict)
+        ):
+            sub_values = value.values if isinstance(value, ast.Dict) else value.elts
+            for item in sub_values:
+                if isinstance(item, ast.Call) and _is_create_task_call(item, mod, fn, tg_vars):
+                    container_bindings.append((target.id, item, idx, loop))
+            return
+        if (
+            isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(value, (ast.Tuple, ast.List))
+            and len(target.elts) == len(value.elts)
+        ):
+            for sub_t, sub_v in zip(target.elts, value.elts, strict=True):
+                _inspect_rhs(sub_t, sub_v, idx, loop)
+
+    for idx, (node, loop) in enumerate(events):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _inspect_rhs(tgt, node.value, idx, loop)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            _inspect_rhs(node.target, node.value, idx, loop)
+
+    return var_bindings, container_bindings
 
 
 def _check_dangling_tasks(
@@ -529,9 +703,12 @@ def _check_dangling_tasks(
     fn: FunctionInfo,
     config: AsyncVetConfig,
 ) -> None:
-    # Skip functions whose own `TaskGroup` context manages task references.
-    tg_vars: set[str] = set()
-    for node in _walk_own_scope(fn.node):
+    events = _collect_scope_events_ordered(fn.node)
+
+    # Identify TaskGroup contexts and typed TaskGroup variables/parameters.
+    tg_vars: set[str] = {name for name, typ in fn.local_types.items() if _is_task_group_type(typ)}
+    global_nonlocal: set[str] = set()
+    for node, _ in events:
         if isinstance(node, ast.AsyncWith):
             for item in node.items:
                 if (
@@ -540,22 +717,15 @@ def _check_dangling_tasks(
                     and isinstance(item.optional_vars, ast.Name)
                 ):
                     tg_vars.add(item.optional_vars.id)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            global_nonlocal.update(node.names)
 
-    def _is_dangling_call(call: ast.Call) -> bool:
-        if not _is_create_task_call(call, mod):
-            return False
-        return not (
-            isinstance(call.func, ast.Attribute)
-            and isinstance(call.func.value, ast.Name)
-            and call.func.value.id in tg_vars
-        )
-
-    # 1. Bare `asyncio.create_task(...)` statement.
-    for node in _walk_own_scope(fn.node):
+    # 1. Bare `asyncio.create_task(...)` statements.
+    for node, _ in events:
         if (
             isinstance(node, ast.Expr)
             and isinstance(node.value, ast.Call)
-            and _is_dangling_call(node.value)
+            and _is_create_task_call(node.value, mod, fn, tg_vars)
         ):
             _emit(
                 diagnostics,
@@ -578,28 +748,43 @@ def _check_dangling_tasks(
                 config=config,
             )
 
-    # 2. Assigned to a local variable: check loop overwrite or unretained local.
-    assigned_tasks: list[tuple[str, ast.Call, ast.stmt | None]] = []
-    loop_parent_map: dict[int, ast.For | ast.While] = {}
-    for node in _walk_own_scope(fn.node):
-        if isinstance(node, (ast.For, ast.While)):
-            for child in node.body:
-                for inner in _walk_own_scope(child):
-                    loop_parent_map[id(inner)] = node
+    var_bindings, container_bindings = _collect_task_bindings(events, mod, fn, tg_vars)
 
-    for node in _walk_own_scope(fn.node):
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and isinstance(node.value, ast.Call)
-            and _is_dangling_call(node.value)
-        ):
-            assigned_tasks.append((node.targets[0].id, node.value, loop_parent_map.get(id(node))))
+    # Map every loop AST node id -> index range of nodes inside that loop.
+    loop_node_indices: dict[int, set[int]] = {}
+    for idx, (_node, loop) in enumerate(events):
+        if loop is not None:
+            loop_node_indices.setdefault(id(loop), set()).add(idx)
 
-    for var_name, call_node, enclosing_loop in assigned_tasks:
-        search_root: ast.AST = enclosing_loop if enclosing_loop is not None else fn.node
-        if not _is_task_var_retained(var_name, search_root, in_loop=enclosing_loop is not None):
+    # 2. Variable-bound create_task calls (Assign, AnnAssign, NamedExpr, Tuple unpack).
+    for var_name, call_node, bind_idx, enclosing_loop in var_bindings:
+        if var_name in global_nonlocal or var_name in mod.module_var_types:
+            continue
+        if enclosing_loop is not None:
+            allowed_indices = loop_node_indices.get(id(enclosing_loop), set())
+            end_idx = max(allowed_indices) + 1 if allowed_indices else bind_idx + 1
+            retained = _is_task_var_retained(
+                var_name,
+                events,
+                start_idx=bind_idx + 1,
+                end_idx=end_idx,
+                mod=mod,
+                global_nonlocal=global_nonlocal,
+                in_loop=True,
+            )
+        else:
+            next_rebind = _find_next_rebind_idx(var_name, var_bindings, bind_idx)
+            retained = _is_task_var_retained(
+                var_name,
+                events,
+                start_idx=bind_idx + 1,
+                end_idx=next_rebind,
+                mod=mod,
+                global_nonlocal=global_nonlocal,
+                in_loop=False,
+            )
+
+        if not retained:
             detail = (
                 f"Task `{var_name}` overwritten in loop without saving/awaiting"
                 if enclosing_loop is not None
@@ -623,9 +808,119 @@ def _check_dangling_tasks(
                 config=config,
             )
 
+    # 3. Direct container literals holding tasks assigned to a local variable.
+    for container_name, call_node, bind_idx, _enclosing_loop in container_bindings:
+        if not _is_local_container_live(
+            container_name, events, start_idx=bind_idx + 1, mod=mod, global_nonlocal=global_nonlocal
+        ):
+            _emit(
+                diagnostics,
+                rule_id="AV005",
+                mod=mod,
+                line=call_node.lineno,
+                col=call_node.col_offset + 1,
+                end_line=getattr(call_node, "end_lineno", None),
+                end_col=getattr(call_node, "end_col_offset", None),
+                message=(
+                    f"Task inside local container `{container_name}` is never awaited or "
+                    f"retained beyond `{fn.name}`"
+                ),
+                symbol="asyncio.create_task",
+                suggestion="Await the tasks (`await asyncio.gather(*tasks)`) or store on `self`.",
+                expression=f"{container_name} = [create_task(...)]",
+                config=config,
+            )
 
-def _is_task_var_retained(var_name: str, scope: ast.AST, *, in_loop: bool) -> bool:
-    for node in _walk_own_scope(scope):
+
+def _find_next_rebind_idx(
+    var_name: str,
+    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None]],
+    current_bind_idx: int,
+) -> int | None:
+    for name, _call, idx, _loop in var_bindings:
+        if name == var_name and idx > current_bind_idx:
+            return idx
+    return None
+
+
+def _is_asyncio_consumer_call(call: ast.Call, mod: ModuleInfo) -> bool:
+    dotted = expr_to_dotted(call.func)
+    if not dotted:
+        return False
+    resolved = _resolve_dotted_in_mod(dotted, mod)
+    return resolved in _ASYNC_TASK_CONSUMERS
+
+
+def _has_discard_done_callback(
+    container_name: str,
+    events: list[tuple[ast.AST, _LoopNode | None]],
+    start_idx: int,
+) -> bool:
+    for node, _ in events[start_idx:]:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_done_callback"
+            and node.args
+        ):
+            cb = node.args[0]
+            if (
+                isinstance(cb, ast.Attribute)
+                and isinstance(cb.value, ast.Name)
+                and cb.value.id == container_name
+                and cb.attr in {"discard", "remove"}
+            ):
+                return True
+    return False
+
+
+def _is_local_container_live(
+    container_name: str,
+    events: list[tuple[ast.AST, _LoopNode | None]],
+    *,
+    start_idx: int,
+    mod: ModuleInfo,
+    global_nonlocal: set[str],
+) -> bool:
+    if container_name in global_nonlocal or container_name in mod.module_var_types:
+        return True
+    if _has_discard_done_callback(container_name, events, start_idx):
+        return True
+
+    for node, _ in events[start_idx:]:
+        if isinstance(node, (ast.Await, ast.Return, ast.Yield, ast.YieldFrom)):
+            val = node.value
+            if val is not None and _contains_name(val, container_name):
+                return True
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, (ast.Attribute, ast.Subscript)) and _contains_name(
+                    node.value, container_name
+                ):
+                    return True
+        elif isinstance(node, ast.Call) and _is_asyncio_consumer_call(node, mod):
+            if any(_contains_name(a, container_name) for a in node.args):
+                return True
+            if any(_contains_name(kw.value, container_name) for kw in node.keywords):
+                return True
+        elif isinstance(node, ast.For) and _contains_name(node.iter, container_name):
+            # Iterating over the container (e.g. `for t in tasks: await t`)
+            return True
+    return False
+
+
+def _is_task_var_retained(
+    var_name: str,
+    events: list[tuple[ast.AST, _LoopNode | None]],
+    *,
+    start_idx: int,
+    end_idx: int | None,
+    mod: ModuleInfo,
+    global_nonlocal: set[str],
+    in_loop: bool,
+) -> bool:
+    window = events[start_idx:end_idx]
+    for node, _ in window:
         if isinstance(node, ast.Await):
             if _contains_name(node.value, var_name):
                 return True
@@ -638,26 +933,35 @@ def _is_task_var_retained(var_name: str, scope: ast.AST, *, in_loop: bool) -> bo
                     node.value, var_name
                 ):
                     return True
-            if (
-                not in_loop
-                and isinstance(node.value, (ast.List, ast.Set, ast.Tuple, ast.Dict))
-                and _contains_name(node.value, var_name)
-            ):
-                return True
-        elif isinstance(node, ast.Call):
-            # Ignore `task.add_done_callback(...)` itself (does NOT retain a strong reference!).
-            if (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == var_name
-                and node.func.attr == "add_done_callback"
-            ):
-                continue
-            for arg in node.args:
-                if _contains_name(arg, var_name):
+                if (
+                    isinstance(target, ast.Name)
+                    and (target.id in global_nonlocal or target.id in mod.module_var_types)
+                    and _contains_name(node.value, var_name)
+                ):
                     return True
-            for kw in node.keywords:
-                if _contains_name(kw.value, var_name):
+        elif isinstance(node, ast.Call):
+            if _is_asyncio_consumer_call(node, mod):
+                if any(_contains_name(a, var_name) for a in node.args) or any(
+                    _contains_name(kw.value, var_name) for kw in node.keywords
+                ):
+                    return True
+                continue
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _COLLECTION_MUTATORS:
+                passed_var = any(_contains_name(a, var_name) for a in node.args) or any(
+                    _contains_name(kw.value, var_name) for kw in node.keywords
+                )
+                if not passed_var:
+                    continue
+                recv = node.func.value
+                if isinstance(recv, (ast.Attribute, ast.Subscript)):
+                    return True
+                if isinstance(recv, ast.Name) and _is_local_container_live(
+                    recv.id,
+                    events,
+                    start_idx=start_idx,
+                    mod=mod,
+                    global_nonlocal=global_nonlocal,
+                ):
                     return True
     return False
 

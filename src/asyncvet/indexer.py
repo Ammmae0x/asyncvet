@@ -360,6 +360,20 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 self._bind_target_type(node.target, val_type)
         self.generic_visit(node)
 
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        inferred = self._infer_expr_type(node.value)
+        if inferred:
+            self._bind_target_type(node.target, inferred)
+        self.generic_visit(node)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        for item in node.items:
+            if item.optional_vars is not None:
+                inferred = self._infer_expr_type(item.context_expr)
+                if inferred:
+                    self._bind_target_type(item.optional_vars, inferred)
+        self.generic_visit(node)
+
     def _bind_target_type(self, target: ast.AST, type_name: str) -> None:
         if isinstance(target, ast.Name):
             self.fn_info.local_types[target.id] = type_name
@@ -372,18 +386,18 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             self.class_info.attr_types[target.attr] = type_name
 
     def _infer_expr_type(self, expr: ast.AST) -> str | None:
-        if isinstance(expr, ast.Call):
-            raw = expr_to_dotted(expr.func)
-            if not raw:
-                return None
-            resolved = _resolve_dotted(raw, self.module.imports, self.module.module_name)
-            # Treat common constructor calls as instantiating that type.
-            if resolved == f"{self.module.module_name}.Path":
-                return "pathlib.Path"
-            return resolved
-        if isinstance(expr, ast.Name) and expr.id in self.fn_info.local_types:
-            return self.fn_info.local_types[expr.id]
-        return None
+        if not isinstance(expr, ast.Call):
+            if isinstance(expr, ast.Name) and expr.id in self.fn_info.local_types:
+                return self.fn_info.local_types[expr.id]
+            return None
+        raw = expr_to_dotted(expr.func)
+        if not raw:
+            return None
+        resolved = _resolve_dotted(raw, self.module.imports, self.module.module_name)
+        # Treat common constructor calls as instantiating that type.
+        if resolved == f"{self.module.module_name}.Path":
+            return "pathlib.Path"
+        return resolved
 
     def visit_Await(self, node: ast.Await) -> None:
         if isinstance(node.value, ast.Call):
