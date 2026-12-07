@@ -12,7 +12,7 @@ All measurements below were recorded on Python `3.12.8` (Windows 11, x86_64) usi
 
 ---
 
-## 8-Repository Corpus Results (`v0.2.0` @ `db93cda`)
+## 8-Repository Corpus Results (`v0.2.0` @ `db93cda` / `1c163c7`)
 
 | Repository Target | Commit | Files | Functions | Parse Errors | Cold Median (ms) | Warm Median (ms) | Cache Speedup | Peak Memory (MiB) | Diagnostics | Notes |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -21,11 +21,11 @@ All measurements below were recorded on Python `3.12.8` (Windows 11, x86_64) usi
 | [`omnilib/aiosqlite`](https://github.com/omnilib/aiosqlite) (`aiosqlite/`) | `9b127ce` | 10 | 130 | 0 | 61.33 | 17.96 | 3.42x | 2.77 | 1 (`AV001`) | 0 in library code; 1 TP in `aiosqlite/tests/smoke.py:498` |
 | [`modelcontextprotocol/python-sdk`](https://github.com/modelcontextprotocol/python-sdk) (`src/`) | `77001c9` | 136 | 1,107 | 0 | 1,004.89 | 309.75 | 3.24x | 48.34 | 2 (`AV008`) | 2 confirmed `AV008` findings; `test_runner.py` -> 0 (`#11` verified) |
 | [`fastapi/fastapi`](https://github.com/fastapi/fastapi) (`fastapi/`) | `0124309` | 54 | 453 | 0 | 391.38 | 152.66 | 2.56x | 26.20 | 1 (`AV007`) | Conditional `if not ok: raise` after `cm.__exit__` in `fastapi/concurrency.py:40` |
-| [`encode/uvicorn`](https://github.com/encode/uvicorn) (`uvicorn/`) | `f2f6590` | 45 | 341 | 0 | 286.19 | 82.57 | 3.47x | 12.49 | 9 (`1 AV005`, `8 AV007`) | 1 local `create_task` in `lifespan/on.py:51`; 8 ASGI protocol error boundaries |
+| [`encode/uvicorn`](https://github.com/encode/uvicorn) (`uvicorn/`) | `f2f6590` | 45 | 341 | 0 | 300.63 | 85.69 | 3.51x | 12.69 | 9 (`1 AV005`, `8 AV007`) | 1 local `create_task` in `lifespan/on.py:51`; 8 ASGI protocol error boundaries |
 | [`aio-libs/aiohttp`](https://github.com/aio-libs/aiohttp) (`aiohttp/`) | `1f05ba0` | 52 | 1,462 | 0 | 723.30 | 159.75 | 4.53x | 39.34 | 9 (`2 AV006`, `7 AV007`) | `0 AV005` after branch fix; 2 dynamic `*gather`; 7 `.cancelling()`/`CleanupError` guards |
-| [`agronholm/anyio`](https://github.com/agronholm/anyio) (`src/anyio/`) | `ab0a88f` | 46 | 1,030 | 0 | 410.36 | 145.34 | 2.82x | 21.25 | 22 (`AV007`) | `0 AV009` after `finally`-loop fix; 14 `_convert_socket_error` (`NoReturn`) + 8 low-level runtime/nursery boundaries |
+| [`agronholm/anyio`](https://github.com/agronholm/anyio) (`src/anyio/`) | `ab0a88f` | 46 | 1,030 | 0 | 493.87 | 118.47 | 4.17x | 21.49 | 8 (`AV007`) | `0 AV009`; `0` `_convert_socket_error` FPs (14 eliminated via `NoReturn`); 8 low-level runtime/nursery boundaries |
 
-**Totals across the 8 package targets**: **402 files**, **5,471 indexed functions**, **0 parse errors**, **100% cache parity**, and **0 false positives** for `AV001`, `AV002`, `AV003`, `AV004`, `AV005`, `AV008`, `AV009`, `AV010`, `AV011`, and `AV012` on production library modules (`db93cda`).
+**Totals across the 8 package targets**: **402 files**, **5,471 indexed functions**, **0 parse errors**, **100% cache parity**, and **0 false positives** for `AV001`, `AV002`, `AV003`, `AV004`, `AV005`, `AV008`, `AV009`, `AV010`, `AV011`, and `AV012` on production library modules (with `anyio`/`uvicorn` re-benchmarked at `1c163c7`).
 
 *(Supplemental targeted check: `mcp-python-sdk/tests/server/test_runner.py` (1 file, 196 functions) runs in 105.97ms cold / 11.13ms warm (`9.52x`) and reports **0 diagnostics**, confirming `#11` eliminated both `v0.1.0` `AV007` false positives.)*
 
@@ -56,6 +56,6 @@ Running `asyncvet` across `aiohttp` and `anyio` uncovered two genuine intra-proc
    - **ASGI protocol error isolation (`uvicorn` 8x `AV007`)**: `run_asgi` and `LifespanOn.main` catch `BaseException` at the top of connection/lifespan servers to log, emit HTTP 500, and close transports without crashing the server process.
    - **Sync context-manager bridge (`fastapi/concurrency.py:40`, 1x `AV007`)**: `if not ok: raise` delegates suppression decisions to an arbitrary synchronous `cm.__exit__(...)` return value, which static AST analysis conservatively flags.
    - **Sibling vs. outer cancellation guards (`aiohttp` 7x `AV007`)** & **cleanup shutdown gathers (`aiohttp` 2x `AV006`)**: `if (task := asyncio.current_task()) and task.cancelling(): raise` intentionally re-raises only when the outer task is actively cancelling, while `aiohttp/web_app.py:444` collects exceptions into `CleanupError`. `connector.py:520` and `web_server.py:136` fan out dynamically with `asyncio.gather(*...)`.
-   - **Structured concurrency runtime internals & `NoReturn` helpers (`anyio` 22x `AV007`)**:
-     - `14` hits in `anyio/_backends/_trio.py` call `self._convert_socket_error(exc)` (typed `-> NoReturn`), which always re-raises internally; inter-procedural `NoReturn` propagation is an explicit `v0.2.x` roadmap item tracked in [docs/GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md).
-     - The remaining `8` hits (`_asyncio.py`, `_trio.py:995`, `_core/_sockets.py:420`, `from_thread.py:281`, `streams/tls.py:384`) are intentional async runtime/nursery/test-harness cancellation boundaries or `not isinstance(exc, Exception)` / `isinstance(exc, OSError)` discriminators.
+3. **Inter-procedural `NoReturn` / `Never` helper tracking (`AV007`, `anyio` -> 14 FPs eliminated in `1c163c7`)**:
+   - Pattern seen in `anyio/src/anyio/_backends/_trio.py`: `except BaseException as exc: self._convert_socket_error(exc)` where `_convert_socket_error` is annotated `-> NoReturn`.
+   - Fix: Index `is_noreturn` across functions/methods (`NoReturn`, `Never`, `typing.*`, `typing_extensions.*`), store required `noreturn_call_groups` cleanly in cache schema `2.1`, and resolve direct/inherited helpers live against `ProjectIndex` so cached callers react immediately if a helper loses `-> NoReturn`. Remaining `8` `AV007` hits in `anyio` are low-level runtime/nursery/test-harness cancellation boundaries or `isinstance(exc, Exception)`/`isinstance(exc, OSError)` discriminators (`_asyncio.py`, `_trio.py:995`, `_core/_sockets.py:420`, `from_thread.py:281`, `streams/tls.py:384`).

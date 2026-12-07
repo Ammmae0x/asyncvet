@@ -39,9 +39,9 @@ Shared CI VMs can experience brief OS scheduling jitter (5–15ms). When using `
 
 Because `AsyncLoopGuard` patches module attributes (`time.sleep`, `builtins.open`, `socket.socket.connect`, `subprocess`, `sqlite3.connect`), code that captured `from time import sleep` prior to entering `loop_guard()` continues holding the original function object. Prefer importing the module (`import time; time.sleep(...)`) in code under test.
 
-## `NoReturn` Helper Delegates & Intentional Runtime Cancellation Boundaries (`AV007`)
+## Runtime Cancellation Guards & Intentional ASGI Boundaries (`AV007`)
 
-While `AV007` tracks intra-procedural deferred re-raises (`body_exc = e; ... if body_exc is not None: raise body_exc`), it does not currently trace inter-procedural `-> NoReturn` helpers such as `self._convert_socket_error(exc)` in async runtime internals or check `task.cancelling()` invariants dynamically. If a framework-level handler intentionally converts/forwards cancellations via a helper or isolates top-level server crashes, suppress with `# asyncvet: ignore[AV007]` and a brief rationale comment. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) for real-world examples.
+While `AV007` recognizes deferred post-`try` re-raises (`body_exc = e; ... if body_exc is not None: raise body_exc`) and inter-procedural `-> NoReturn` / `typing.Never` helpers (`self._convert_socket_error(exc)`), it conservatively flags conditional `if (t := asyncio.current_task()) and t.cancelling(): raise` guards and top-level server `except BaseException:` isolation loops. If a handler intentionally isolates cancellation or server errors, add `# asyncvet: ignore[AV007]` with a brief rationale comment. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) for real-world examples.
 
 ## Verifying Config, Cache, or `pytest11` Setup
 

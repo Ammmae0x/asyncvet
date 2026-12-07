@@ -26,7 +26,7 @@ uv run python scripts/verify_docs.py
 
 - Check [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) and GitHub Issues labeled `good first issue` or `help wanted`.
 - High-impact areas for first-time contributors:
-  1. Adding well-documented blocking signatures to [src/asyncvet/signatures.py](src/asyncvet/signatures.py) (e.g., `sqlalchemy`, `paramiko`, `pika`, `kafka-python`, `PIL.Image.open`).
+  1. Adding well-documented blocking signatures to [src/asyncvet/signatures.py](src/asyncvet/signatures.py) with async disambiguation (e.g., `grpc` vs. `grpc.aio`, `dns.resolver` vs. `dns.asyncresolver`, `ldap3`, `paramiko.SFTPClient` — see [issue #17](https://github.com/Ammmae0x/asyncvet/issues/17)).
   2. Writing regression tests in [tests/test_rules.py](tests/test_rules.py) or [tests/test_callgraph.py](tests/test_callgraph.py) for false positives / false negatives.
   3. Improving documentation, examples, and rule explanations.
 

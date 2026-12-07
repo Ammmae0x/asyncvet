@@ -31,13 +31,13 @@ flowchart LR
 | `signatures.py` | Built-in database of blocking I/O/DNS/subprocess/DB/CPU calls, offload wrappers (`asyncio.to_thread`, `run_in_executor`, `run_in_threadpool`, `sync_to_async`), blocking iterators, sync locks, and nested loop runners. |
 | `config.py` | TOML config discovery (`asyncvet.toml`, `.asyncvet.toml`, `pyproject.toml`) and `tokenize`-based inline suppression parser (`# asyncvet: ignore[...]`, `# noqa: AVxxx`). |
 | `indexer.py` | Read-only `ast.parse` indexer supporting `src/` and flat layouts, `__init__.py` re-exports, relative imports, inheritance, `Protocol` / `ABC` interface tracking, FastAPI `Depends` / Litestar `Provide` narrowing, cross-file return types, `@property` resolution, `functools.partial`, and offload boundaries. |
-| `cache.py` | Incremental SHA-256-keyed JSON AST/summary cache (`CACHE_SCHEMA_VERSION = "2.0"`) with atomic writes and config-hash invalidation. |
+| `cache.py` | Incremental SHA-256-keyed JSON AST/summary cache (`CACHE_SCHEMA_VERSION = "2.1"`) with atomic writes and config-hash invalidation. |
 | `callgraph.py` | Bounded BFS over direct, inherited, and bounded `Protocol`/`ABC` `[impl]` helper edges starting from each `async def`, plus reverse-call-graph transitive impact discovery for `--changed-since`. |
 | `rules.py` | Canonical registry of `AV001`–`AV012` metadata, explanations, and before/after examples. |
 | `analyzer.py` | Runs all 12 static rules against the `ProjectIndex`, including branch-aware `AV005` retention and CFG-aware `AV007` deferred re-raise analysis, applies suppressions/baselines, and returns sorted diagnostics. |
 | `baseline.py` | Deterministic JSON baseline writer/reader and ratchet helper tracking both suppressed matches and newly resolved baseline entries. |
 | `formatters.py` | Text (with `cp1252`-safe ASCII fallback), JSON, SARIF 2.1.0 (with `codeFlows` / `threadFlows`), and escaped GitHub Actions annotations. |
-| `guard.py` | Thread- and `ContextVar`-scoped runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`) using dynamic `_SAVED_ORIGINALS`, task-leak tracker, and periodic lag watchdog. |
+| `guard.py` | Thread- and `ContextVar`-scoped runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`, `BaseEventLoop.create_task`) using dynamic `_SAVED_ORIGINALS`, context-scoped task-leak tracker, and periodic lag watchdog. |
 | `pytest_plugin.py` | `pytest11` entry point registering `--asyncvet` CLI options, `asyncvet` / `no_asyncvet` markers, `asyncvet_guard` fixture, and coroutine test wrappers. |
 | `cli.py` | Argument parser and subcommand dispatch (`check`, `baseline`, `rules`, `explain`, `init`, `doctor`). |
 

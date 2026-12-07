@@ -211,9 +211,9 @@ Validated across eight production Python async repositories (`Python 3.12.8`, fu
 - **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` true `AV001` in `tests/smoke.py:498` (`61.3 ms` cold / `18.0 ms` warm, `3.42x`).
 - **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings in `src/mcp/client/streamable_http.py:603,607` (`1,004.9 ms` cold / `309.8 ms` warm, `3.24x`), plus `0` diagnostics on `tests/server/test_runner.py`.
 - **`fastapi/fastapi` (`fastapi/`, 54 files)**: `1` `AV007` conditional `cm.__exit__` boundary (`391.4 ms` cold / `152.7 ms` warm, `2.56x`).
-- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`286.2 ms` cold / `82.6 ms` warm, `3.47x`).
+- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`300.6 ms` cold / `85.7 ms` warm, `3.51x`).
 - **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**: `0` `AV005`, `2` `AV006`, `7` `.cancelling()`/`CleanupError` `AV007` guards (`723.3 ms` cold / `159.8 ms` warm, `4.53x`).
-- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `22` `AV007` runtime/socket-error helper boundaries (`410.4 ms` cold / `145.3 ms` warm, `2.82x`).
+- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `0` `_convert_socket_error` FPs, `8` low-level runtime/nursery `AV007` boundaries (`493.9 ms` cold / `118.5 ms` warm, `4.17x`).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -222,7 +222,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/A
 ## Known Limitations
 
 - **Static AST Boundaries**: `asyncvet` cannot prove arbitrary runtime object lifetimes across cross-function heap aliases (`AV005`), resolve unannotated `metaclass`/computed `getattr()` targets (`AV002`, though annotated `Protocol`/ABC/FastAPI `Depends`/Litestar `Provide` interfaces are resolved up to `MAX_DISPATCH_FANOUT = 8`), or parse third-party `site-packages` internals (use `extra-blocking-calls` in config).
-- **Inter-Procedural `NoReturn` Helpers (`AV007`)**: Helpers typed `-> NoReturn` that unconditionally re-raise on behalf of an `except BaseException as exc:` block (such as `_convert_socket_error(exc)` in `anyio`) are flagged conservatively until inter-procedural `NoReturn` tracking is added.
+- **Structured Cancellation Guards (`AV007`)**: Patterns checking dynamic `asyncio.Task.cancelling()` invariants or type discriminators (`not isinstance(exc, Exception)`) before conditionally raising are flagged conservatively; suppress explicitly with `# asyncvet: ignore[AV007]` when intentional.
 - **By-Value Imports Under `loop_guard`**: Functions imported by value before guard entry (for example `from time import sleep`) hold their own reference rather than going through `time.sleep`.
 
 ---
