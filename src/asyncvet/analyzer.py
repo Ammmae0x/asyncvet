@@ -43,6 +43,7 @@ def analyze_paths(
     *,
     config: AsyncVetConfig | None = None,
     root: Path | None = None,
+    source_overrides: dict[Path, str] | None = None,
 ) -> AnalysisReport:
     """Analyze Python files and directories under *targets* and return `AnalysisReport`."""
     started = time.perf_counter()
@@ -58,7 +59,27 @@ def analyze_paths(
 
     active_config = config if config is not None else load_config(project_root)
     files = discover_python_files(resolved_targets, project_root, active_config)
-    index = index_project(files, project_root, active_config)
+    if source_overrides:
+        known = {f.resolve() for f in files}
+        for override_path in sorted(source_overrides, key=lambda p: p.as_posix()):
+            resolved_override = override_path.resolve()
+            if resolved_override.suffix != ".py" or resolved_override in known:
+                continue
+            if not resolved_override.is_relative_to(project_root):
+                continue
+            rel = resolved_override.relative_to(project_root).as_posix()
+            if active_config.is_excluded(rel, resolved_override.name):
+                continue
+            known.add(resolved_override)
+            files.append(override_path)
+        files.sort(key=lambda p: p.as_posix())
+
+    index = index_project(
+        files,
+        project_root,
+        active_config,
+        source_overrides=source_overrides,
+    )
 
     diagnostics = _run_all_rules(index, active_config)
     diagnostics.sort(key=lambda d: d.sort_key())

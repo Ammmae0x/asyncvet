@@ -46,6 +46,7 @@ from asyncvet.graph import (
     render_graph_mermaid,
 )
 from asyncvet.indexer import discover_python_files, index_project
+from asyncvet.lsp import run_lsp_server
 from asyncvet.models import Severity
 from asyncvet.rules import RULES, get_rule
 
@@ -281,6 +282,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help="Disable incremental JSON cache and force fresh AST parsing.",
+    )
+
+    # lsp
+    lsp_p = subparsers.add_parser(
+        "lsp",
+        help="Start the zero-dependency Language Server Protocol server over stdio.",
+    )
+    lsp_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional path to asyncvet.toml or pyproject.toml.",
+    )
+    lsp_p.add_argument(
+        "--debug",
+        action="store_true",
+        help="Log LSP debug diagnostics to stderr (keeps stdout pure JSON-RPC).",
     )
 
     return parser
@@ -748,6 +766,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_doctor(args)
         if args.command == "graph":
             return _cmd_graph(args)
+        if args.command == "lsp":
+            return run_lsp_server(config_path=args.config, debug=bool(args.debug))
     except (ConfigError, BaselineError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

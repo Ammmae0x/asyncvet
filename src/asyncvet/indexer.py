@@ -991,6 +991,8 @@ def index_project(
     files: list[Path],
     root: Path,
     config: AsyncVetConfig,
+    *,
+    source_overrides: dict[Path, str] | None = None,
 ) -> ProjectIndex:
     """Parse and index all *files* safely without executing or importing target code."""
     import asyncvet
@@ -998,6 +1000,9 @@ def index_project(
     index = ProjectIndex(root=root.resolve())
     extra_offloads = frozenset(config.offload_functions)
     resolved_root = root.resolve()
+    resolved_overrides = (
+        {p.resolve(): text for p, text in source_overrides.items()} if source_overrides else {}
+    )
     cache_root = Path(config.cache_dir)
     if not cache_root.is_absolute():
         cache_root = resolved_root / cache_root
@@ -1011,32 +1016,43 @@ def index_project(
     )
 
     for file_path in files:
-        try:
-            size = file_path.stat().st_size
-        except OSError as exc:
-            index.parse_errors.append((file_path, str(exc)))
-            continue
+        resolved_file = file_path.resolve()
+        override_text = resolved_overrides.get(resolved_file)
+        if override_text is not None:
+            raw_bytes = override_text.encode("utf-8")
+            if len(raw_bytes) > config.max_file_size_bytes:
+                index.parse_errors.append(
+                    (file_path, f"Skipped file exceeding {config.max_file_size_bytes} bytes")
+                )
+                continue
+        else:
+            try:
+                size = file_path.stat().st_size
+            except OSError as exc:
+                index.parse_errors.append((file_path, str(exc)))
+                continue
 
-        if size > config.max_file_size_bytes:
-            index.parse_errors.append(
-                (file_path, f"Skipped file exceeding {config.max_file_size_bytes} bytes")
-            )
-            continue
+            if size > config.max_file_size_bytes:
+                index.parse_errors.append(
+                    (file_path, f"Skipped file exceeding {config.max_file_size_bytes} bytes")
+                )
+                continue
+
+            try:
+                raw_bytes = file_path.read_bytes()
+            except OSError as exc:
+                index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
+                continue
 
         try:
-            raw_bytes = file_path.read_bytes()
-        except OSError as exc:
-            index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
-            continue
-
-        try:
-            rel_posix = file_path.resolve().relative_to(resolved_root).as_posix()
+            rel_posix = resolved_file.relative_to(resolved_root).as_posix()
         except ValueError:
             rel_posix = file_path.name
         module_name = _module_name_for_path(file_path, resolved_root)
-        file_sha256 = compute_source_sha256(raw_bytes) if config.use_cache else ""
+        use_file_cache = config.use_cache and override_text is None
+        file_sha256 = compute_source_sha256(raw_bytes) if use_file_cache else ""
 
-        if config.use_cache:
+        if use_file_cache:
             cached_payload = load_cached_payload(cache_root, rel_posix, file_sha256, config_key)
             if cached_payload is not None:
                 cached_mod = _deserialize_cached_module(
