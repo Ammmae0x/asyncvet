@@ -34,6 +34,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "docs/ARCHITECTURE.md",
     "docs/API_REFERENCE.md",
     "docs/TROUBLESHOOTING.md",
+    "docs/REAL_WORLD_VALIDATION.md",
     "docs/RELEASING.md",
     "docs/GOOD_FIRST_ISSUES.md",
     "docs/GROWTH_STRATEGY.md",
