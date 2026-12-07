@@ -78,7 +78,20 @@ def main() -> int:
         if rule.id not in api_ref:
             errors.append(f"Rule {rule.id} missing from docs/API_REFERENCE.md")
 
-    # 4. Local markdown relative link validation
+    # 4. Pre-commit hook definition parity with console entry points
+    hooks_text = (root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8")
+    scripts = pyproject.get("project", {}).get("scripts", {})
+    if "id: asyncvet" not in hooks_text or "pass_filenames: true" not in hooks_text:
+        errors.append(
+            ".pre-commit-hooks.yaml must declare 'id: asyncvet' and 'pass_filenames: true'"
+        )
+    if "minimum_pre_commit_version:" not in hooks_text:
+        errors.append(".pre-commit-hooks.yaml missing 'minimum_pre_commit_version'")
+    entry_match = re.search(r"^\s*entry:\s*(\S+)", hooks_text, flags=re.MULTILINE)
+    if entry_match is None or entry_match.group(1) not in scripts:
+        errors.append(".pre-commit-hooks.yaml 'entry' does not match [project.scripts]")
+
+    # 5. Local markdown relative link validation
     for md_file in [root / "README.md", *(root / "docs").rglob("*.md")]:
         text = md_file.read_text(encoding="utf-8")
         for match in _LINK_RE.finditer(text):

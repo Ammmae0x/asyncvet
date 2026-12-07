@@ -39,6 +39,18 @@ uv run python scripts/verify_docs.py
 - **Testing requirements**:
   - New rules or signature additions must include both positive (flagged) and negative (clean/offloaded) tests.
   - Bug fixes must include a minimal reproducing test case.
+  - Document any static or runtime limitations honestly in [README.md](README.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## How to Add or Extend a Rule or Runtime Guard Check
+
+- **Adding blocking signatures**: Add `BlockingSignature` entries to `BLOCKING_SIGNATURES` in [src/asyncvet/signatures.py](src/asyncvet/signatures.py) and positive + `asyncio.to_thread` negative tests in [tests/test_rules.py](tests/test_rules.py).
+- **Adding or extending a static rule**:
+  1. Register rule metadata and bad/good examples in [src/asyncvet/rules.py](src/asyncvet/rules.py).
+  2. Collect required AST/type facts in [src/asyncvet/indexer.py](src/asyncvet/indexer.py), call-graph propagation in [src/asyncvet/callgraph.py](src/asyncvet/callgraph.py), and diagnostic checks in [src/asyncvet/analyzer.py](src/asyncvet/analyzer.py).
+  3. Add positive, negative, and suppression regression tests under [tests/](tests/), then update [README.md](README.md) and [docs/API_REFERENCE.md](docs/API_REFERENCE.md) so [scripts/verify_docs.py](scripts/verify_docs.py) passes.
+- **Adding a runtime guard check**:
+  1. Extend `LoopGuardConfig`, `_PATCH_TARGETS`, and `_FALLBACK_ORIGINALS` in [src/asyncvet/guard.py](src/asyncvet/guard.py) (preserving worker threads and `_GUARD_LOCK`-safe unpatching), and expose options in [src/asyncvet/pytest_plugin.py](src/asyncvet/pytest_plugin.py) if needed.
+  2. Add concurrent, cancellation, and multi-thread tests in [tests/test_guard_runtime.py](tests/test_guard_runtime.py) and [tests/test_guard_hardening.py](tests/test_guard_hardening.py).
 
 ## Pull Request Process
 

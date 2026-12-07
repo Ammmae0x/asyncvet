@@ -4,4 +4,6 @@
   entry: asyncvet check
   language: python
   types: [python]
+  pass_filenames: true
   require_serial: true
+  minimum_pre_commit_version: "3.0.0"

@@ -48,7 +48,27 @@ pip install asyncvet
 
 ## Quick Start
 
-### 1. Static Analysis CLI
+### 1. Static Analysis CLI (< 30 Seconds)
+
+**Before (`AV002` — hidden synchronous HTTP call reached across modules):**
+
+```python
+# legacy_billing.py
+def submit_payment(order_id: str) -> int:
+    return requests.post("https://billing.example.invalid/charge", json={"id": order_id}, timeout=5).status_code
+
+# routes.py
+async def checkout(order_id: str) -> int:
+    return submit_payment(order_id)  # AV002: stalls the entire event loop thread
+```
+
+**After (use a native async client or offload explicitly):**
+
+```python
+async def checkout(order_id: str, http: httpx.AsyncClient) -> int:
+    resp = await http.post("https://billing.example.invalid/charge", json={"id": order_id})
+    return resp.status_code
+```
 
 ```bash
 # Scan your project
@@ -149,7 +169,21 @@ legacy_call()  # asyncvet: ignore[AV001]
 
 ---
 
-## GitHub Actions Integration
+## CI & `pre-commit` Integration
+
+### `pre-commit`
+
+Add to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/Ammmae0x/asyncvet
+    rev: v0.1.0
+    hooks:
+      - id: asyncvet
+```
+
+### GitHub Actions
 
 ```yaml
 - uses: Ammmae0x/asyncvet@v0.1.0
@@ -158,6 +192,17 @@ legacy_call()  # asyncvet: ignore[AV001]
     format: sarif
     output: asyncvet.sarif
 ```
+
+---
+
+## Real-World Validation
+
+Validated against four public Python `asyncio` repositories (`Python 3.12.8`, full methodology in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+
+- **`encode/starlette` (`starlette/`, 36 files)**: `0` false positives (`236.7 ms`, `152.1 files/s`).
+- **`encode/httpx` (60 files)**: `0` false positives (`444.3 ms`, `135.0 files/s`).
+- **`omnilib/aiosqlite` (11 files)**: `1` true `AV001` in `tests/smoke.py:498` (`69.4 ms`, `158.5 files/s`).
+- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings in `src/mcp/client/streamable_http.py:603,607` (`893.1 ms`, `152.3 files/s`), `0` false positives in library code.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 

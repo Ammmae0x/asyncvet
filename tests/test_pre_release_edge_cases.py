@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -184,3 +186,31 @@ def test_malformed_config_types_empty_utf8_and_cli_flag_edge_cases(tmp_path: Pat
     assert main(["check", str(target), "--max-depth", "99"]) == 2
     assert main(["check", str(target), "--max-depth", "-1"]) == 2
     assert main(["check", str(target), "--select", "AV001", "--ignore", "AV001"]) == 0
+
+
+def test_pre_commit_hooks_yaml_valid_and_matches_console_script() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    hooks_text = (repo_root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8")
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = pyproject["project"]["scripts"]
+
+    entry: dict[str, str] = {}
+    for line in hooks_text.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        if cleaned.startswith("- "):
+            cleaned = cleaned[2:].strip()
+        match = re.match(r"^([A-Za-z0-9_]+):\s*(.+)$", cleaned)
+        assert match is not None, f"Unexpected hook YAML line: {line!r}"
+        key, val = match.groups()
+        entry[key] = val.strip().strip("\"'")
+
+    assert entry.get("id") == "asyncvet"
+    assert entry.get("language") == "python"
+    assert entry.get("types") == "[python]"
+    assert entry.get("pass_filenames") == "true"
+    assert "minimum_pre_commit_version" in entry
+    cmd_parts = entry.get("entry", "").split()
+    assert cmd_parts and cmd_parts[0] in scripts
+    assert scripts[cmd_parts[0]] == "asyncvet.cli:main"

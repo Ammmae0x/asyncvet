@@ -25,12 +25,12 @@ Every task below addresses real functionality, precision, compatibility, or usab
 - **Files**: `src/asyncvet/analyzer.py`, `tests/test_rules.py`
 - **Difficulty**: Easy–Medium | **Background**: Python `ast` & `asyncio`
 
-### 4. Support `walrus` (`ast.NamedExpr`) Assignments in Type & Task Tracking
-- **Problem**: `if (task := asyncio.create_task(work())):` uses `ast.NamedExpr` rather than `ast.Assign`.
-- **Expected Behavior**: `indexer.py` and `analyzer.py` recognize `NamedExpr` targets for both variable type inference and `AV005` task retention tracking.
-- **Acceptance Criteria**: `NamedExpr` handled in `_FunctionBodyCollector` and `_check_dangling_tasks` with unit tests.
-- **Files**: `src/asyncvet/indexer.py`, `src/asyncvet/analyzer.py`, `tests/test_rules.py`
-- **Difficulty**: Medium | **Background**: Python `ast`
+### 4. Recognize Deferred Post-`try` Re-Raises in `AV007` (Issue #11)
+- **Problem**: Teardown helpers that bind `except BaseException as e: body_exc = e` and re-raise `if body_exc is not None: raise body_exc` after exiting an `anyio.create_task_group()` block trigger conservative `AV007` diagnostics (observed in `mcp-python-sdk` `tests/server/test_runner.py`).
+- **Expected Behavior**: Trace simple intra-procedural exception-holder variables without weakening strictness when non-raising early-return paths exist.
+- **Acceptance Criteria**: Update `_check_cancellation_and_retries` / `_block_always_terminates_by_raise` in `src/asyncvet/analyzer.py` and add positive/negative tests in `tests/test_analyzer_hardening.py`.
+- **Files**: `src/asyncvet/analyzer.py`, `tests/test_analyzer_hardening.py`
+- **Difficulty**: Medium | **Background**: Python AST & control-flow analysis
 
 ### 5. Recognize `functools.partial` Arguments Inside `asyncio.to_thread` / `run_in_executor`
 - **Problem**: `await loop.run_in_executor(None, functools.partial(requests.get, url, timeout=5))` is valid offloading; verify nested `partial` keyword/positional call targets are marked offloaded in all patterns.
@@ -39,12 +39,12 @@ Every task below addresses real functionality, precision, compatibility, or usab
 - **Files**: `src/asyncvet/indexer.py`, `tests/test_rules.py`
 - **Difficulty**: Easy–Medium | **Background**: Python `ast`
 
-### 6. Add `AV013` Proposal: `except Exception:` Swallowing `TaskGroup` / `ExceptionGroup` Errors
-- **Problem**: `except*` (`ast.TryStar`) cleanup handlers on Python 3.11+ can swallow `CancelledError` if `except* BaseException:` is used without `raise`.
-- **Expected Behavior**: Extend cancellation-swallowing checks to `ast.TryStar` (`except*` blocks).
-- **Acceptance Criteria**: `TryStar` handled in `analyzer.py` with tests on Python 3.11+.
-- **Files**: `src/asyncvet/analyzer.py`, `tests/test_rules.py`
-- **Difficulty**: Medium | **Background**: Python 3.11 `ExceptionGroup` & `ast.TryStar`
+### 6. Resolve Project `Protocol` and `ABC` Interface Implementations (Issue #12)
+- **Problem**: `resolve_project_callees` resolves concrete class inheritance chains but does not expand calls dispatched through annotated project `typing.Protocol` or `abc.ABC` interfaces to concrete project implementations.
+- **Expected Behavior**: Bounded or opt-in resolution across concrete project implementors with accurate `AV002` call chains and low false-positive noise.
+- **Acceptance Criteria**: Update `src/asyncvet/indexer.py` and `src/asyncvet/callgraph.py` with cross-module tests in `tests/test_callgraph.py`.
+- **Files**: `src/asyncvet/indexer.py`, `src/asyncvet/callgraph.py`, `tests/test_callgraph.py`
+- **Difficulty**: Medium–Hard | **Background**: Python `typing.Protocol`, `abc.ABC`, and call graphs
 
 ### 7. Support `sqlalchemy` Sync `Session` / `create_engine` vs `AsyncSession`
 - **Problem**: Mixing `sqlalchemy.create_engine` / `Session.execute` / `Session.commit` into `async def` FastAPI routes is one of the most common SQLAlchemy async bugs.
