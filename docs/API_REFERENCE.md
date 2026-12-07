@@ -79,9 +79,16 @@ for diag in report.diagnostics:
 ### Pytest Plugin Options & Markers
 
 - `--asyncvet`: Enable guard for all async tests.
-- `--asyncvet-max-lag-ms <float>`: Fail async tests when loop scheduling lag exceeds threshold.
+- `--asyncvet-max-lag-ms <float>`: Fail async tests when loop scheduling lag exceeds threshold (must be `>= 0`; negative values raise `pytest.UsageError`).
 - `--asyncvet-allow-open`: Allow synchronous `open()` calls.
 - `--asyncvet-no-task-leaks`: Skip task-leak detection on test exit.
 - `@pytest.mark.asyncvet(...)`: Enable or customize guard per test.
 - `@pytest.mark.no_asyncvet`: Opt a test out of global `--asyncvet`.
 - `asyncvet_guard` fixture: Yields `loop_guard` for scoped blocks inside tests.
+
+---
+
+## Configuration & Known Limitations
+
+- Both `asyncvet.toml` / `.asyncvet.toml` and `[tool.asyncvet]` validate keys strictly; unknown keys raise `ConfigError` (exit code `2`).
+- Static AST analysis does not trace third-party `site-packages`, unannotated dynamic dispatch (`Protocol` / `getattr`), or arbitrary runtime task aliasing. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for measured precision and explicit boundaries.

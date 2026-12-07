@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 from asyncvet import __version__
@@ -47,4 +48,7 @@ def test_cli_baseline_init_rules_and_explain(tmp_path: Path, capsys: object) -> 
     assert main(["explain", "AV002"]) == 0
     assert main(["explain", "AV999"]) == 2
     assert main(["check", str(tmp_path / "nonexistent")]) == 2
-    assert __version__ == "0.1.0"
+    pyproject_version = tomllib.loads(
+        (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    assert __version__ == pyproject_version

@@ -159,7 +159,15 @@ legacy_call()  # asyncvet: ignore[AV001]
     output: asyncvet.sarif
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Known Limitations
+
+- **Static AST Boundaries**: `asyncvet` cannot prove arbitrary runtime object lifetimes across heap aliases (`AV005`), resolve unannotated `Protocol`/ABC/metaclass dispatch or computed `getattr()` calls (`AV002`), or parse third-party `site-packages` internals (use `extra-blocking-calls` in config).
+- **Deferred Exception Re-Raise (`AV007`)**: Patterns that bind an exception in `except` and conditionally `raise` after exiting the `try` block trigger `AV007` conservatively; suppress explicitly if intentional.
+- **By-Value Imports Under `loop_guard`**: Functions imported by value before guard entry (for example `from time import sleep`) hold their own reference rather than going through `time.sleep`.
 
 ---
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from asyncvet.analyzer import analyze_paths
 from asyncvet.config import AsyncVetConfig, load_config

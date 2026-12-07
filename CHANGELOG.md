@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Added
+- `AV005` task-lifetime analysis support for `ast.NamedExpr` (`:=`), `ast.AnnAssign`, tuple unpacking, `asyncio.TaskGroup`, imported/aliased `create_task` callables, local container escape/retention checking, and CPython's `bg.add(t); t.add_done_callback(bg.discard)` pattern.
+- `ContextVar`-isolated runtime guard stacks in `AsyncLoopGuard` alongside dynamic `_SAVED_ORIGINALS` save/restore so nested guards, concurrent async tasks, and `pytest.monkeypatch` compose cleanly.
+- Path confinement in `discover_python_files` (`is_relative_to(resolved_root)`) and `AsyncLoopGuard._is_allowed_open_target` (`Path.resolve(strict=False).is_relative_to(...)`).
+- Support for `ast.TryStar` (`except*`) in `AV007`–`AV010`, multi-level class inheritance BFS resolution in `callgraph.py`, star-import (`__all__`) resolution, chained `__init__.py` re-exports, `with` context manager bindings, `Path / "..."` binary-division types, and `asyncvet init` standalone TOML generation with strict config key validation.
+- Real-world corpus validation harness (`scripts/benchmark_corpus.py`) and benchmark report (`docs/REAL_WORLD_VALIDATION.md`) covering `starlette`, `httpx`, `aiosqlite`, and `mcp-python-sdk`.
+
+### Fixed
+- Eliminated `AV005` false positives on CPython strong-reference sets and false negatives when tasks were passed to `logger.info` / `print` / `weakref` / arbitrary helpers or overwritten directly inside loops.
+- Fixed `AV006` false positives on non-`asyncio` `.gather(...)` methods, small bounded `range(<=20)` comprehensions, and limiters referenced inside nested functions.
+- Fixed `AV007` false negatives where an early `return` inside an `except BaseException:` block appeared before a trailing `raise`.
+- Fixed `AV004` false positives on user-defined methods named `run_forever` or `run_until_complete` outside `asyncio` event loops.
+- Fixed `cli.py` ignoring `config.include` when positional `paths` are omitted, and reduced static analysis runtime via `O(1)` line slicing (`extract_snippet`) and cached per-function AST scope walks.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

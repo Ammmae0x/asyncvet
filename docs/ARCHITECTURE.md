@@ -36,7 +36,7 @@ flowchart LR
 | `analyzer.py` | Runs all 12 static rules against the `ProjectIndex`, applies suppressions and config filters, and returns sorted diagnostics. |
 | `baseline.py` | Deterministic JSON baseline writer/reader for incremental adoption without line-number churn. |
 | `formatters.py` | Text (with `cp1252`-safe ASCII fallback), JSON, SARIF 2.1.0 (with `codeFlows` / `threadFlows`), and escaped GitHub Actions annotations. |
-| `guard.py` | Thread-safe, reference-counted runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`), task-leak tracker, and periodic lag watchdog. |
+| `guard.py` | Thread- and `ContextVar`-scoped runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`) using dynamic `_SAVED_ORIGINALS`, task-leak tracker, and periodic lag watchdog. |
 | `pytest_plugin.py` | `pytest11` entry point registering `--asyncvet` CLI options, `asyncvet` / `no_asyncvet` markers, `asyncvet_guard` fixture, and coroutine test wrappers. |
 | `cli.py` | Argument parser and subcommand dispatch (`check`, `baseline`, `rules`, `explain`, `init`). |
 
@@ -63,11 +63,19 @@ flowchart LR
 
 1. **Untrusted Repository Scanning**: `asyncvet` never imports, compiles to bytecode execution, or runs `eval()`/`exec()` on analyzed files. Only `ast.parse()` and `tokenize.generate_tokens()` operate on UTF-8 source text.
 2. **Denial-of-Service & Filesystem Safety**:
-   - `discover_python_files` tracks resolved directory realpaths (`visited_dirs`) to prevent infinite symlink loops.
+   - `discover_python_files` enforces `is_relative_to(resolved_root)` so symlinks escaping the scanned project root are skipped, and tracks resolved directory realpaths (`visited_dirs`) to prevent infinite symlink loops.
    - Files larger than `max_file_size_bytes` (default `2 MiB`) are skipped with a recorded parse warning rather than exhausting memory on generated code.
    - `find_transitive_blocking_calls` tracks a per-query `visited` set and enforces `max_depth` (default `8`) to bound cyclic call graphs in `O(V + E)` time.
 3. **CI Output Safety**: `format_github` escapes `%`, `\r`, `\n`, `:`, and `,` so source expressions cannot inject unintended GitHub Actions workflow commands.
 4. **Zero Third-Party Runtime Dependencies**: Reduces supply-chain attack surface to zero external packages at runtime.
+
+---
+
+## Explicit Limitations
+
+- **Task Lifetime (`AV005`)**: Static analysis inspects local bindings, loop overwrites, collections, `TaskGroup` managers, and `add_done_callback(discard)` patterns within the enclosing scope; arbitrary cross-module heap aliasing cannot be proven statically.
+- **Dynamic Dispatch**: Unannotated `Protocol` methods, metaclasses, and computed `getattr` targets are outside static call-graph guarantees.
+- **Runtime Guard Pre-Bound References**: `AsyncLoopGuard` dynamically saves and restores active stdlib module attributes; callables imported by value (`from time import sleep`) before guard activation bypass module-attribute patches.
 
 ---
 
