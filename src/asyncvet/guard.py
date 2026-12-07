@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import io
 import socket
 import sqlite3
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -54,29 +56,24 @@ class GuardViolation:
 
 _GUARD_LOCK = threading.RLock()
 _PATCH_REFCOUNT = 0
-_ACTIVE_GUARDS_BY_THREAD: dict[int, list[AsyncLoopGuard]] = {}
+_SAVED_ORIGINALS: dict[str, Any] = {}
+_CURRENT_GUARDS: ContextVar[tuple[AsyncLoopGuard, ...]] = ContextVar(
+    "asyncvet_current_guards", default=()
+)
 _IN_HOOK = threading.local()
-
-_ORIG_SLEEP: Any = time.sleep
-_ORIG_OPEN: Any = builtins.open
-_ORIG_IO_OPEN: Any = io.open
-_ORIG_SOCKET_CONNECT: Any = socket.socket.connect
-_ORIG_SUBPROCESS_RUN: Any = subprocess.run
-_ORIG_SUBPROCESS_CALL: Any = subprocess.call
-_ORIG_SUBPROCESS_CHECK_CALL: Any = subprocess.check_call
-_ORIG_SUBPROCESS_CHECK_OUTPUT: Any = subprocess.check_output
-_ORIG_POPEN_COMMUNICATE: Any = subprocess.Popen.communicate
-_ORIG_POPEN_WAIT: Any = subprocess.Popen.wait
-_ORIG_SQLITE_CONNECT: Any = sqlite3.connect
 
 
 def _current_guard() -> AsyncLoopGuard | None:
     if getattr(_IN_HOOK, "active", False):
         return None
+    stack = _CURRENT_GUARDS.get()
+    if not stack:
+        return None
     tid = threading.get_ident()
-    with _GUARD_LOCK:
-        stack = _ACTIVE_GUARDS_BY_THREAD.get(tid)
-        return stack[-1] if stack else None
+    for guard in reversed(stack):
+        if guard._active and guard._thread_id == tid:
+            return guard
+    return None
 
 
 def _is_allowed_open_target(file_arg: Any, allow_paths: tuple[str, ...]) -> bool:
@@ -90,27 +87,21 @@ def _is_allowed_open_target(file_arg: Any, allow_paths: tuple[str, ...]) -> bool
     if raw.startswith("<") or raw.endswith((".pyc", ".pyo")):
         return True
 
-    prefixes = [sys.prefix, sys.base_prefix, sys.exec_prefix, *allow_paths]
-    norm_raw = raw.replace("\\", "/").lower()
-    for prefix in prefixes:
+    try:
+        resolved_target = Path(raw).resolve(strict=False)
+    except OSError:
+        return False
+
+    for prefix in (sys.prefix, sys.base_prefix, sys.exec_prefix, *allow_paths):
         if not prefix:
             continue
-        norm_prefix = prefix.replace("\\", "/").rstrip("/").lower()
-        if norm_prefix and norm_raw.startswith(norm_prefix):
+        try:
+            resolved_prefix = Path(prefix).resolve(strict=False)
+        except OSError:
+            continue
+        if resolved_target.is_relative_to(resolved_prefix):
             return True
     return False
-
-
-def _guarded_sleep(secs: float) -> None:
-    guard = _current_guard()
-    if guard is not None and guard.config.block_io and secs > 0:
-        guard._handle_violation(
-            "blocking-io",
-            f"Blocking `time.sleep({secs})` called on the asyncio event-loop thread; "
-            "use `await asyncio.sleep(...)` or `await asyncio.to_thread(...)`.",
-            exc_type=BlockingCallError,
-        )
-    _ORIG_SLEEP(secs)
 
 
 def _is_internal_python_caller() -> bool:
@@ -127,7 +118,20 @@ def _is_internal_python_caller() -> bool:
     return False
 
 
-def _guarded_open_factory(orig_fn: Any) -> Any:
+def _guarded_sleep(secs: float) -> None:
+    guard = _current_guard()
+    if guard is not None and guard.config.block_io and secs > 0:
+        guard._handle_violation(
+            "blocking-io",
+            f"Blocking `time.sleep({secs})` called on the asyncio event-loop thread; "
+            "use `await asyncio.sleep(...)` or `await asyncio.to_thread(...)`.",
+            exc_type=BlockingCallError,
+        )
+    orig = _SAVED_ORIGINALS.get("time.sleep", time.sleep)
+    orig(secs)
+
+
+def _guarded_open_factory(key: str) -> Any:
     def _guarded_open(file: Any, *args: Any, **kwargs: Any) -> Any:
         guard = _current_guard()
         if guard is not None and guard.config.block_io and not guard.config.allow_open:
@@ -145,7 +149,8 @@ def _guarded_open_factory(orig_fn: Any) -> Any:
                     "offload with `await asyncio.to_thread(...)`.",
                     exc_type=BlockingCallError,
                 )
-        return orig_fn(file, *args, **kwargs)
+        orig = _SAVED_ORIGINALS[key]
+        return orig(file, *args, **kwargs)
 
     return _guarded_open
 
@@ -162,20 +167,22 @@ def _guarded_socket_connect(self: socket.socket, address: Any) -> Any:
                 "asyncio event-loop thread.",
                 exc_type=BlockingCallError,
             )
-    return _ORIG_SOCKET_CONNECT(self, address)
+    orig = _SAVED_ORIGINALS["socket.socket.connect"]
+    return orig(self, address)
 
 
-def _guarded_subprocess_factory(name: str, orig_fn: Any) -> Any:
+def _guarded_subprocess_factory(key: str) -> Any:
     def _wrapper(*args: Any, **kwargs: Any) -> Any:
         guard = _current_guard()
         if guard is not None and guard.config.block_io:
             guard._handle_violation(
                 "blocking-io",
-                f"Blocking `{name}(...)` called on the asyncio event-loop thread; "
+                f"Blocking `{key}(...)` called on the asyncio event-loop thread; "
                 "use `await asyncio.create_subprocess_exec(...)`.",
                 exc_type=BlockingCallError,
             )
-        return orig_fn(*args, **kwargs)
+        orig = _SAVED_ORIGINALS[key]
+        return orig(*args, **kwargs)
 
     return _wrapper
 
@@ -189,29 +196,40 @@ def _guarded_sqlite_connect(*args: Any, **kwargs: Any) -> Any:
             "use `aiosqlite` or `await asyncio.to_thread(...)`.",
             exc_type=BlockingCallError,
         )
-    return _ORIG_SQLITE_CONNECT(*args, **kwargs)
+    orig = _SAVED_ORIGINALS["sqlite3.connect"]
+    return orig(*args, **kwargs)
 
 
-_PATCHED_OPEN = _guarded_open_factory(_ORIG_OPEN)
-_PATCHED_IO_OPEN = _guarded_open_factory(_ORIG_IO_OPEN)
-_PATCHED_RUN = _guarded_subprocess_factory("subprocess.run", _ORIG_SUBPROCESS_RUN)
-_PATCHED_CALL = _guarded_subprocess_factory("subprocess.call", _ORIG_SUBPROCESS_CALL)
-_PATCHED_CHECK_CALL = _guarded_subprocess_factory(
-    "subprocess.check_call", _ORIG_SUBPROCESS_CHECK_CALL
-)
-_PATCHED_CHECK_OUTPUT = _guarded_subprocess_factory(
-    "subprocess.check_output", _ORIG_SUBPROCESS_CHECK_OUTPUT
-)
-_PATCHED_POPEN_COMM = _guarded_subprocess_factory(
-    "subprocess.Popen.communicate", _ORIG_POPEN_COMMUNICATE
-)
-_PATCHED_POPEN_WAIT = _guarded_subprocess_factory("subprocess.Popen.wait", _ORIG_POPEN_WAIT)
+_PATCHED_OPEN = _guarded_open_factory("builtins.open")
+_PATCHED_IO_OPEN = _guarded_open_factory("io.open")
+_PATCHED_RUN = _guarded_subprocess_factory("subprocess.run")
+_PATCHED_CALL = _guarded_subprocess_factory("subprocess.call")
+_PATCHED_CHECK_CALL = _guarded_subprocess_factory("subprocess.check_call")
+_PATCHED_CHECK_OUTPUT = _guarded_subprocess_factory("subprocess.check_output")
+_PATCHED_POPEN_COMM = _guarded_subprocess_factory("subprocess.Popen.communicate")
+_PATCHED_POPEN_WAIT = _guarded_subprocess_factory("subprocess.Popen.wait")
 
 
 def _install_patches() -> None:
     global _PATCH_REFCOUNT
     with _GUARD_LOCK:
         if _PATCH_REFCOUNT == 0:
+            _SAVED_ORIGINALS.clear()
+            _SAVED_ORIGINALS.update(
+                {
+                    "time.sleep": time.sleep,
+                    "builtins.open": builtins.open,
+                    "io.open": io.open,
+                    "socket.socket.connect": socket.socket.connect,
+                    "subprocess.run": subprocess.run,
+                    "subprocess.call": subprocess.call,
+                    "subprocess.check_call": subprocess.check_call,
+                    "subprocess.check_output": subprocess.check_output,
+                    "subprocess.Popen.communicate": subprocess.Popen.communicate,
+                    "subprocess.Popen.wait": subprocess.Popen.wait,
+                    "sqlite3.connect": sqlite3.connect,
+                }
+            )
             time.sleep = _guarded_sleep  # type: ignore[assignment]
             builtins.open = _PATCHED_OPEN
             io.open = _PATCHED_IO_OPEN
@@ -231,29 +249,34 @@ def _uninstall_patches() -> None:
     with _GUARD_LOCK:
         if _PATCH_REFCOUNT > 0:
             _PATCH_REFCOUNT -= 1
-        if _PATCH_REFCOUNT == 0:
-            time.sleep = _ORIG_SLEEP
-            builtins.open = _ORIG_OPEN
-            io.open = _ORIG_IO_OPEN
-            socket.socket.connect = _ORIG_SOCKET_CONNECT  # type: ignore[method-assign]
-            subprocess.run = _ORIG_SUBPROCESS_RUN
-            subprocess.call = _ORIG_SUBPROCESS_CALL
-            subprocess.check_call = _ORIG_SUBPROCESS_CHECK_CALL
-            subprocess.check_output = _ORIG_SUBPROCESS_CHECK_OUTPUT
-            subprocess.Popen.communicate = _ORIG_POPEN_COMMUNICATE  # type: ignore[method-assign]
-            subprocess.Popen.wait = _ORIG_POPEN_WAIT  # type: ignore[method-assign]
-            sqlite3.connect = _ORIG_SQLITE_CONNECT
+        if _PATCH_REFCOUNT == 0 and _SAVED_ORIGINALS:
+            time.sleep = _SAVED_ORIGINALS["time.sleep"]
+            builtins.open = _SAVED_ORIGINALS["builtins.open"]
+            io.open = _SAVED_ORIGINALS["io.open"]
+            socket.socket.connect = _SAVED_ORIGINALS["socket.socket.connect"]  # type: ignore[method-assign]
+            subprocess.run = _SAVED_ORIGINALS["subprocess.run"]
+            subprocess.call = _SAVED_ORIGINALS["subprocess.call"]
+            subprocess.check_call = _SAVED_ORIGINALS["subprocess.check_call"]
+            subprocess.check_output = _SAVED_ORIGINALS["subprocess.check_output"]
+            subprocess.Popen.communicate = _SAVED_ORIGINALS["subprocess.Popen.communicate"]  # type: ignore[method-assign]
+            subprocess.Popen.wait = _SAVED_ORIGINALS["subprocess.Popen.wait"]  # type: ignore[method-assign]
+            sqlite3.connect = _SAVED_ORIGINALS["sqlite3.connect"]
+            _SAVED_ORIGINALS.clear()
 
 
 class AsyncLoopGuard:
     """Context manager / async context manager verifying event-loop health at runtime."""
 
     def __init__(self, config: LoopGuardConfig | None = None) -> None:
+        if config is not None and config.max_lag_ms is not None and config.max_lag_ms < 0:
+            raise ValueError("max_lag_ms must be non-negative.")
         self.config = config or LoopGuardConfig()
         self.violations: list[GuardViolation] = []
         self.peak_lag_ms: float = 0.0
+        self._active = False
         self._thread_id: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._ctx_token: Token[tuple[AsyncLoopGuard, ...]] | None = None
         self._initial_tasks: set[asyncio.Task[Any]] = set()
         self._watchdog_task: asyncio.Task[None] | None = None
         self._watchdog_stop = False
@@ -270,20 +293,24 @@ class AsyncLoopGuard:
             raise exc_type(message)
 
     def _activate_sync(self) -> None:
+        if self._active:
+            return
         self._loop = asyncio.get_running_loop()
         self._thread_id = threading.get_ident()
+        self._active = True
         with _GUARD_LOCK:
             _install_patches()
-            _ACTIVE_GUARDS_BY_THREAD.setdefault(self._thread_id, []).append(self)
+        self._ctx_token = _CURRENT_GUARDS.set((*_CURRENT_GUARDS.get(), self))
 
     def _deactivate_sync(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        if self._ctx_token is not None:
+            with contextlib.suppress(ValueError):
+                _CURRENT_GUARDS.reset(self._ctx_token)
+            self._ctx_token = None
         with _GUARD_LOCK:
-            if self._thread_id is not None:
-                stack = _ACTIVE_GUARDS_BY_THREAD.get(self._thread_id)
-                if stack and self in stack:
-                    stack.remove(self)
-                if stack is not None and not stack:
-                    _ACTIVE_GUARDS_BY_THREAD.pop(self._thread_id, None)
             _uninstall_patches()
 
     def __enter__(self) -> AsyncLoopGuard:
@@ -295,18 +322,25 @@ class AsyncLoopGuard:
 
     async def __aenter__(self) -> AsyncLoopGuard:
         self._activate_sync()
-        assert self._loop is not None
-        if self.config.check_task_leaks:
-            self._initial_tasks = set(asyncio.all_tasks(self._loop))
+        try:
+            assert self._loop is not None
+            if self.config.check_task_leaks:
+                self._initial_tasks = set(asyncio.all_tasks(self._loop))
 
-        if self.config.max_lag_ms is not None:
-            self._watchdog_stop = False
-            self._watchdog_task = self._loop.create_task(
-                self._run_lag_watchdog(self.config.max_lag_ms),
-                name="asyncvet-lag-watchdog",
-            )
-            # Let the watchdog schedule its first sleep before user code runs.
-            await asyncio.sleep(0)
+            if self.config.max_lag_ms is not None:
+                self._watchdog_stop = False
+                self._watchdog_task = self._loop.create_task(
+                    self._run_lag_watchdog(self.config.max_lag_ms),
+                    name="asyncvet-lag-watchdog",
+                )
+                # Let the watchdog schedule its first sleep before user code runs.
+                await asyncio.sleep(0)
+        except BaseException:
+            if self._watchdog_task is not None and not self._watchdog_task.done():
+                self._watchdog_stop = True
+                self._watchdog_task.cancel()
+            self._deactivate_sync()
+            raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -315,25 +349,29 @@ class AsyncLoopGuard:
 
         try:
             if self._watchdog_task is not None:
-                # Sleep one watchdog interval so any expired watchdog tick executes first.
-                interval = max(min((self.config.max_lag_ms or 10.0) / 4000.0, 0.01), 0.002)
-                await asyncio.sleep(interval * 1.5)
                 self._watchdog_stop = True
-                self._watchdog_task.cancel()
-                await asyncio.gather(self._watchdog_task, return_exceptions=True)
+                if exc_type is None:
+                    # Sleep one watchdog interval so any expired watchdog tick executes first.
+                    interval = max(min((self.config.max_lag_ms or 10.0) / 4000.0, 0.01), 0.002)
+                    self._watchdog_stop = False
+                    await asyncio.sleep(interval * 1.5)
+                    self._watchdog_stop = True
+                    self._watchdog_task.cancel()
+                    await asyncio.gather(self._watchdog_task, return_exceptions=True)
 
-                if (
-                    exc_type is None
-                    and self.config.max_lag_ms is not None
-                    and self.peak_lag_ms > self.config.max_lag_ms
-                ):
-                    msg = (
-                        f"Event loop lag reached {self.peak_lag_ms:.1f}ms "
-                        f"(limit: {self.config.max_lag_ms:.1f}ms)."
-                    )
-                    self.violations.append(GuardViolation(kind="event-loop-lag", message=msg))
-                    if self.config.mode == "raise":
-                        lag_error = EventLoopLagError(msg)
+                    if (
+                        self.config.max_lag_ms is not None
+                        and self.peak_lag_ms > self.config.max_lag_ms
+                    ):
+                        msg = (
+                            f"Event loop lag reached {self.peak_lag_ms:.1f}ms "
+                            f"(limit: {self.config.max_lag_ms:.1f}ms)."
+                        )
+                        self.violations.append(GuardViolation(kind="event-loop-lag", message=msg))
+                        if self.config.mode == "raise":
+                            lag_error = EventLoopLagError(msg)
+                else:
+                    self._watchdog_task.cancel()
 
             if exc_type is None and self.config.check_task_leaks and self._loop is not None:
                 await asyncio.sleep(0)

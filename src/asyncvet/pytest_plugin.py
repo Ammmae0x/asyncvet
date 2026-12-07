@@ -42,7 +42,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register `asyncvet` and `no_asyncvet` markers."""
+    """Register `asyncvet` and `no_asyncvet` markers and validate CLI options."""
+    max_lag = config.getoption("--asyncvet-max-lag-ms", default=None)
+    if max_lag is not None and max_lag < 0:
+        raise pytest.UsageError("--asyncvet-max-lag-ms must be non-negative.")
     config.addinivalue_line(
         "markers",
         "asyncvet(block_io=True, allow_open=False, check_task_leaks=True, max_lag_ms=None): "
