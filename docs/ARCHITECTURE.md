@@ -34,7 +34,7 @@ flowchart LR
 | `cache.py` | Incremental SHA-256-keyed JSON AST/summary cache (`CACHE_SCHEMA_VERSION = "2.1"`) with atomic writes and config-hash invalidation. |
 | `callgraph.py` | Bounded BFS over direct, inherited, and bounded `Protocol`/`ABC` `[impl]` helper edges starting from each `async def`, plus reverse-call-graph transitive impact discovery for `--changed-since`. |
 | `rules.py` | Canonical registry of `AV001`–`AV012` metadata, explanations, and before/after examples. |
-| `analyzer.py` | Runs all 12 static rules against the `ProjectIndex`, including branch-aware `AV005` retention and CFG-aware `AV007` deferred re-raise analysis, applies suppressions/baselines, and returns sorted diagnostics. |
+| `analyzer.py` | Runs all 12 static rules against the `ProjectIndex`, including branch-aware `AV005` retention and CFG-aware `AV007` deferred re-raise and current-task cancellation guard analysis, applies suppressions/baselines, and returns sorted diagnostics. |
 | `baseline.py` | Deterministic JSON baseline writer/reader and ratchet helper tracking both suppressed matches and newly resolved baseline entries. |
 | `formatters.py` | Text (with `cp1252`-safe ASCII fallback), JSON, SARIF 2.1.0 (with `codeFlows` / `threadFlows`), and escaped GitHub Actions annotations. |
 | `guard.py` | Thread- and `ContextVar`-scoped runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`, `BaseEventLoop.create_task`) using dynamic `_SAVED_ORIGINALS`, context-scoped task-leak tracker, and periodic lag watchdog. |
