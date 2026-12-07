@@ -49,6 +49,10 @@ class FunctionInfo:
     node: ast.FunctionDef | ast.AsyncFunctionDef
     calls: list[CallSite] = field(default_factory=list)
     local_types: dict[str, str] = field(default_factory=dict)
+    local_type_union: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    return_types: tuple[str, ...] = ()
+    param_depends: dict[str, str] = field(default_factory=dict)
+    local_partials: dict[str, tuple[str, ...]] = field(default_factory=dict)
     has_async_limiter: bool = False
 
 
@@ -62,7 +66,13 @@ class ClassInfo:
     bases: tuple[str, ...]
     methods: dict[str, str] = field(default_factory=dict)  # method_name -> func_qualname
     attr_types: dict[str, str] = field(default_factory=dict)  # attr_name -> qualified type
+    attr_type_union: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    properties: dict[str, str] = field(default_factory=dict)  # prop_name -> func_qualname
+    abstract_methods: frozenset[str] = field(default_factory=frozenset)
+    is_protocol: bool = False
+    is_abc: bool = False
     has_async_limiter: bool = False
+    _raw_node: ast.ClassDef | None = None
 
 
 @dataclass(slots=True)
@@ -94,6 +104,8 @@ class ProjectIndex:
     modules: dict[str, ModuleInfo] = field(default_factory=dict)
     functions: dict[str, FunctionInfo] = field(default_factory=dict)
     classes: dict[str, ClassInfo] = field(default_factory=dict)
+    subclasses: dict[str, list[str]] = field(default_factory=dict)
+    protocol_implementors: dict[str, list[str]] = field(default_factory=dict)
     parse_errors: list[tuple[Path, str]] = field(default_factory=list)
     files_scanned: int = 0
 
@@ -231,18 +243,118 @@ def expr_to_dotted(node: ast.AST) -> str | None:
     return None
 
 
-def _annotation_to_dotted(node: ast.AST | None) -> str | None:
-    if node is None:
-        return None
+def _unwrap_type_ast(node: ast.AST | None, depth: int = 0) -> list[str]:
+    """Extract raw dotted type names, unwrapping Optional, Union, Annotated, ClassVar, Final."""
+    if node is None or depth > 8:
+        return []
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.strip()
+        text = node.value.strip()
+        if not text:
+            return []
+        try:
+            parsed = ast.parse(text, mode="eval").body
+        except SyntaxError:
+            return [text]
+        return _unwrap_type_ast(parsed, depth + 1)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left = _annotation_to_dotted(node.left)
-        right = _annotation_to_dotted(node.right)
-        if left and left != "None":
-            return left
-        return right
-    return expr_to_dotted(node)
+        return [
+            *_unwrap_type_ast(node.left, depth + 1),
+            *_unwrap_type_ast(node.right, depth + 1),
+        ]
+    if isinstance(node, ast.Subscript):
+        base = expr_to_dotted(node.value)
+        if base in {
+            "Optional",
+            "typing.Optional",
+            "ClassVar",
+            "typing.ClassVar",
+            "Final",
+            "typing.Final",
+        }:
+            return _unwrap_type_ast(node.slice, depth + 1)
+        if base in {"Union", "typing.Union"}:
+            if isinstance(node.slice, ast.Tuple):
+                out: list[str] = []
+                for elt in node.slice.elts:
+                    out.extend(_unwrap_type_ast(elt, depth + 1))
+                return out
+            return _unwrap_type_ast(node.slice, depth + 1)
+        if base in {"Annotated", "typing.Annotated"}:
+            if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                return _unwrap_type_ast(node.slice.elts[0], depth + 1)
+            return _unwrap_type_ast(node.slice, depth + 1)
+        return [base] if base else []
+    dotted = expr_to_dotted(node)
+    if not dotted or dotted in {"None", "NoneType"}:
+        return []
+    return [dotted]
+
+
+def _annotation_to_types(
+    node: ast.AST | None,
+    imports: dict[str, str],
+    module_name: str,
+) -> tuple[str, ...]:
+    raw_names = _unwrap_type_ast(node)
+    resolved: list[str] = []
+    for raw in raw_names:
+        if raw in {"None", "NoneType"}:
+            continue
+        res = _resolve_dotted(raw, imports, module_name)
+        if res not in resolved:
+            resolved.append(res)
+    return tuple(resolved)
+
+
+def _extract_di_factory_from_call(
+    call: ast.AST | None,
+    imports: dict[str, str],
+    module_name: str,
+) -> str | None:
+    if not isinstance(call, ast.Call):
+        return None
+    fn_raw = expr_to_dotted(call.func)
+    if not fn_raw:
+        return None
+    fn_res = _resolve_dotted(fn_raw, imports, module_name)
+    if not fn_res.endswith((".Depends", ".Provide")) and fn_raw not in {"Depends", "Provide"}:
+        return None
+    target_expr: ast.AST | None = call.args[0] if call.args else None
+    if target_expr is None:
+        for kw in call.keywords:
+            if kw.arg == "dependency":
+                target_expr = kw.value
+                break
+    dep_raw = expr_to_dotted(target_expr) if target_expr is not None else None
+    if not dep_raw:
+        return None
+    return _resolve_dotted(dep_raw, imports, module_name)
+
+
+def _extract_depends_factory(
+    annotation: ast.AST | None,
+    default: ast.AST | None,
+    imports: dict[str, str],
+    module_name: str,
+) -> str | None:
+    dep = _extract_di_factory_from_call(default, imports, module_name)
+    if dep is not None:
+        return dep
+    if (
+        isinstance(annotation, ast.Subscript)
+        and expr_to_dotted(annotation.value) in {"Annotated", "typing.Annotated"}
+        and isinstance(annotation.slice, ast.Tuple)
+    ):
+        for meta in annotation.slice.elts[1:]:
+            dep = _extract_di_factory_from_call(meta, imports, module_name)
+            if dep is not None:
+                return dep
+    return None
+
+
+def _annotation_to_dotted(node: ast.AST | None) -> str | None:
+    raw = _unwrap_type_ast(node)
+    return raw[0] if raw else None
 
 
 def _resolve_dotted(dotted: str, imports: dict[str, str], module_name: str) -> str:
@@ -330,6 +442,18 @@ def _check_limiter_reference(node: ast.AST, imports: dict[str, str]) -> bool:
     return False
 
 
+_KNOWN_FACTORY_RETURN_TYPES: dict[str, str] = {
+    "PIL.Image.open": "PIL.Image.Image",
+    "redis.from_url": "redis.Redis",
+    "redis.StrictRedis.from_url": "redis.StrictRedis",
+    "redis.asyncio.from_url": "redis.asyncio.Redis",
+    "pika.BlockingConnection.channel": "pika.adapters.blocking_connection.BlockingChannel",
+    "kafka.KafkaProducer.send": "kafka.producer.future.FutureRecordMetadata",
+    "sqlalchemy.create_engine": "sqlalchemy.engine.Engine",
+    "sqlalchemy.engine.Engine.connect": "sqlalchemy.engine.Connection",
+}
+
+
 class _FunctionBodyCollector(ast.NodeVisitor):
     """Collect calls and local type bindings inside one function scope."""
 
@@ -339,16 +463,19 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         fn_info: FunctionInfo,
         class_info: ClassInfo | None,
         extra_offloads: frozenset[str],
+        index: ProjectIndex,
     ) -> None:
         self.module = module
         self.fn_info = fn_info
         self.class_info = class_info
         self.extra_offloads = extra_offloads
+        self.index = index
         self._awaited_calls: set[int] = set()
         self._offloaded_nodes: set[int] = set()
         self._for_iter_calls: set[int] = set()
         self._bare_stmt_calls: set[int] = set()
         self._returned_calls: set[int] = set()
+        self._call_func_nodes: set[int] = set()
         self._except_depth = 0
 
     def collect(self) -> None:
@@ -358,17 +485,47 @@ class _FunctionBodyCollector(ast.NodeVisitor):
 
     def _seed_param_types(self) -> None:
         args = self.fn_info.node.args
-        all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        pos_args = [*args.posonlyargs, *args.args]
+        pos_defaults: list[ast.AST | None] = [None] * max(
+            len(pos_args) - len(args.defaults), 0
+        ) + list(args.defaults)
+        kw_pairs = list(zip(args.kwonlyargs, args.kw_defaults, strict=True))
+
+        all_pairs: list[tuple[ast.arg, ast.AST | None]] = [
+            *zip(pos_args, pos_defaults, strict=True),
+            *kw_pairs,
+        ]
         if args.vararg:
-            all_args.append(args.vararg)
+            all_pairs.append((args.vararg, None))
         if args.kwarg:
-            all_args.append(args.kwarg)
-        for arg in all_args:
-            ann = _annotation_to_dotted(arg.annotation)
-            if ann:
-                self.fn_info.local_types[arg.arg] = _resolve_dotted(
-                    ann, self.module.imports, self.module.module_name
-                )
+            all_pairs.append((args.kwarg, None))
+
+        for arg, default_expr in all_pairs:
+            dep_factory = _extract_depends_factory(
+                arg.annotation, default_expr, self.module.imports, self.module.module_name
+            )
+            if dep_factory is not None:
+                self.fn_info.param_depends[arg.arg] = dep_factory
+                dep_fn = self.index.functions.get(dep_factory)
+                if dep_fn is not None and dep_fn.return_types:
+                    self._set_local_types(arg.arg, dep_fn.return_types)
+                    continue
+                if dep_factory in self.index.classes:
+                    self._set_local_types(arg.arg, (dep_factory,))
+                    continue
+
+            types = _annotation_to_types(
+                arg.annotation, self.module.imports, self.module.module_name
+            )
+            if types:
+                self._set_local_types(arg.arg, types)
+
+    def _set_local_types(self, name: str, types: tuple[str, ...]) -> None:
+        cleaned = tuple(dict.fromkeys(t for t in types if t))
+        if not cleaned:
+            return
+        self.fn_info.local_types[name] = cleaned[0]
+        self.fn_info.local_type_union[name] = cleaned
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         return  # Indexed separately as a child function.
@@ -380,27 +537,50 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         return  # Indexed separately.
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        inferred = self._infer_expr_type(node.value)
+        partial_targets = self._extract_partial_targets(node.value)
+        if partial_targets:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self.fn_info.local_partials[target.id] = partial_targets
+        inferred = self._infer_expr_types(node.value)
         if inferred:
             for target in node.targets:
-                self._bind_target_type(target, inferred)
+                self._bind_target_types(target, inferred)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        inferred = _annotation_to_dotted(node.annotation)
-        if inferred:
-            resolved = _resolve_dotted(inferred, self.module.imports, self.module.module_name)
-            self._bind_target_type(node.target, resolved)
-        elif node.value is not None:
-            val_type = self._infer_expr_type(node.value)
-            if val_type:
-                self._bind_target_type(node.target, val_type)
+        dep_factory = _extract_depends_factory(
+            node.annotation, node.value, self.module.imports, self.module.module_name
+        )
+        bound = False
+        if dep_factory is not None:
+            dep_fn = self.index.functions.get(dep_factory)
+            if dep_fn is not None and dep_fn.return_types:
+                self._bind_target_types(node.target, dep_fn.return_types)
+                bound = True
+        if node.value is not None:
+            partial_targets = self._extract_partial_targets(node.value)
+            if partial_targets and isinstance(node.target, ast.Name):
+                self.fn_info.local_partials[node.target.id] = partial_targets
+        if not bound:
+            types = _annotation_to_types(
+                node.annotation, self.module.imports, self.module.module_name
+            )
+            if types:
+                self._bind_target_types(node.target, types)
+            elif node.value is not None:
+                val_types = self._infer_expr_types(node.value)
+                if val_types:
+                    self._bind_target_types(node.target, val_types)
         self.generic_visit(node)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        inferred = self._infer_expr_type(node.value)
+        partial_targets = self._extract_partial_targets(node.value)
+        if partial_targets and isinstance(node.target, ast.Name):
+            self.fn_info.local_partials[node.target.id] = partial_targets
+        inferred = self._infer_expr_types(node.value)
         if inferred:
-            self._bind_target_type(node.target, inferred)
+            self._bind_target_types(node.target, inferred)
         self.generic_visit(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
@@ -409,17 +589,17 @@ class _FunctionBodyCollector(ast.NodeVisitor):
     def visit_With(self, node: ast.With) -> None:
         for item in node.items:
             if item.optional_vars is not None:
-                inferred = self._infer_expr_type(item.context_expr)
+                inferred = self._infer_expr_types(item.context_expr)
                 if inferred:
-                    self._bind_target_type(item.optional_vars, inferred)
+                    self._bind_target_types(item.optional_vars, inferred)
         self.generic_visit(node)
 
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         for item in node.items:
             if item.optional_vars is not None:
-                inferred = self._infer_expr_type(item.context_expr)
+                inferred = self._infer_expr_types(item.context_expr)
                 if inferred:
-                    self._bind_target_type(item.optional_vars, inferred)
+                    self._bind_target_types(item.optional_vars, inferred)
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -439,37 +619,135 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             dotted = expr_to_dotted(node)
             if dotted and _is_async_limiter_name(dotted, self.module.imports):
                 self.fn_info.has_async_limiter = True
+        if (
+            id(node) not in self._call_func_nodes
+            and id(node) not in self._offloaded_nodes
+            and not isinstance(node.ctx, ast.Store)
+        ):
+            prop_cands = self._resolve_property_candidates(node)
+            if prop_cands:
+                raw = expr_to_dotted(node) or node.attr
+                snippet = extract_snippet(self.module.lines, node, raw)
+                self.fn_info.calls.append(
+                    CallSite(
+                        callee_raw=raw,
+                        resolved_candidates=prop_cands,
+                        line=node.lineno,
+                        col=node.col_offset + 1,
+                        end_line=getattr(node, "end_lineno", None),
+                        end_col=getattr(node, "end_col_offset", None),
+                        expression=snippet.splitlines()[0],
+                        in_except_handler=self._except_depth > 0,
+                        receiver_var=node.value.id if isinstance(node.value, ast.Name) else None,
+                        method_name=node.attr,
+                    )
+                )
         self.generic_visit(node)
 
-    def _bind_target_type(self, target: ast.AST, type_name: str) -> None:
+    def _resolve_property_candidates(self, node: ast.Attribute) -> tuple[str, ...]:
+        recv_types = self._infer_expr_types(node.value)
+        if not recv_types and isinstance(node.value, ast.Name):
+            if node.value.id in {"self", "cls"} and self.class_info is not None:
+                recv_types = (self.class_info.qualname,)
+            elif node.value.id in self.fn_info.local_type_union:
+                recv_types = self.fn_info.local_type_union[node.value.id]
+            elif node.value.id in self.fn_info.local_types:
+                recv_types = (self.fn_info.local_types[node.value.id],)
+            elif node.value.id in self.module.module_var_types:
+                recv_types = (self.module.module_var_types[node.value.id],)
+        props: list[str] = []
+        for cls_qual in recv_types:
+            cls_info = self.index.classes.get(cls_qual)
+            if cls_info is not None and node.attr in cls_info.properties:
+                prop_qual = cls_info.properties[node.attr]
+                if prop_qual not in props:
+                    props.append(prop_qual)
+        return tuple(props)
+
+    def _bind_target_types(self, target: ast.AST, types: tuple[str, ...]) -> None:
+        if not types:
+            return
         if isinstance(target, ast.Name):
-            self.fn_info.local_types[target.id] = type_name
+            self._set_local_types(target.id, types)
         elif (
             isinstance(target, ast.Attribute)
             and isinstance(target.value, ast.Name)
             and target.value.id == "self"
             and self.class_info is not None
         ):
-            self.class_info.attr_types[target.attr] = type_name
+            self.class_info.attr_types[target.attr] = types[0]
+            self.class_info.attr_type_union[target.attr] = types
 
-    def _infer_expr_type(self, expr: ast.AST) -> str | None:
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-            left_t = self._infer_expr_type(expr.left)
-            if left_t == "pathlib.Path":
-                return "pathlib.Path"
-            return None
+    def _extract_partial_targets(self, expr: ast.AST | None) -> tuple[str, ...] | None:
         if not isinstance(expr, ast.Call):
-            if isinstance(expr, ast.Name) and expr.id in self.fn_info.local_types:
-                return self.fn_info.local_types[expr.id]
             return None
+        func_cands = self._resolve_call_candidates(expr.func)
+        raw = expr_to_dotted(expr.func)
+        if "functools.partial" not in func_cands and raw != "partial":
+            return None
+        target_arg: ast.AST | None = expr.args[0] if expr.args else None
+        if target_arg is None:
+            for kw in expr.keywords:
+                if kw.arg == "func":
+                    target_arg = kw.value
+                    break
+        if target_arg is None:
+            return None
+        return self._resolve_call_candidates(target_arg)
+
+    def _infer_expr_types(self, expr: ast.AST) -> tuple[str, ...]:
+        if isinstance(expr, ast.Await):
+            return self._infer_expr_types(expr.value)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            left_types = self._infer_expr_types(expr.left)
+            if "pathlib.Path" in left_types:
+                return ("pathlib.Path",)
+            return ()
+        if isinstance(expr, ast.Name):
+            if expr.id in self.fn_info.local_type_union:
+                return self.fn_info.local_type_union[expr.id]
+            if expr.id in self.fn_info.local_types:
+                return (self.fn_info.local_types[expr.id],)
+            if expr.id in self.module.module_var_types:
+                return (self.module.module_var_types[expr.id],)
+            return ()
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in {"self", "cls"}
+            and self.class_info is not None
+        ):
+            if expr.attr in self.class_info.attr_type_union:
+                return self.class_info.attr_type_union[expr.attr]
+            attr_t = self.class_info.attr_types.get(expr.attr)
+            return (attr_t,) if attr_t else ()
+        if not isinstance(expr, ast.Call):
+            return ()
+
+        cands = self._resolve_call_candidates(expr.func)
+        out: list[str] = []
+        for cand in cands:
+            if cand in _KNOWN_FACTORY_RETURN_TYPES:
+                out.append(_KNOWN_FACTORY_RETURN_TYPES[cand])
+            fn_target = self.index.functions.get(cand)
+            if fn_target is not None and fn_target.return_types:
+                for rt in fn_target.return_types:
+                    if rt not in out:
+                        out.append(rt)
+            elif cand in self.index.classes and cand not in out:
+                out.append(cand)
+        if out:
+            return tuple(out)
+
         raw = expr_to_dotted(expr.func)
         if not raw:
-            return None
+            return ()
         resolved = _resolve_dotted(raw, self.module.imports, self.module.module_name)
-        # Treat common constructor calls as instantiating that type.
         if resolved == f"{self.module.module_name}.Path":
-            return "pathlib.Path"
-        return resolved
+            return ("pathlib.Path",)
+        if resolved in _KNOWN_FACTORY_RETURN_TYPES:
+            return (_KNOWN_FACTORY_RETURN_TYPES[resolved],)
+        return (resolved,)
 
     def visit_Await(self, node: ast.Await) -> None:
         if isinstance(node.value, ast.Call):
@@ -504,6 +782,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             self._except_depth -= 1
 
     def visit_Call(self, node: ast.Call) -> None:
+        self._call_func_nodes.add(id(node.func))
         # Handle immediately invoked lambdas `(lambda: ...)()` inline when not offloaded.
         if isinstance(node.func, ast.Lambda) and id(node) not in self._offloaded_nodes:
             self.visit(node.func.body)
@@ -586,6 +865,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 self._offloaded_nodes.add(id(expr))
         elif isinstance(expr, ast.Call):
             # e.g. asyncio.to_thread(functools.partial(fn, ...))
+            self._offloaded_nodes.add(id(expr))
             for arg in expr.args:
                 self._mark_offloaded_expr(arg)
 
@@ -606,10 +886,16 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         candidates: list[str] = []
         raw = expr_to_dotted(func)
         if not raw:
+            if isinstance(func, ast.Call):
+                partial_targets = self._extract_partial_targets(func)
+                if partial_targets:
+                    return partial_targets
             return ()
 
         if isinstance(func, ast.Name):
             name = func.id
+            if name in self.fn_info.local_partials:
+                candidates.extend(self.fn_info.local_partials[name])
             if name in self.module.imports:
                 candidates.append(self.module.imports[name])
             # Nested local function lookup
@@ -620,6 +906,9 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             candidates.append(f"{self.module.module_name}.{name}")
         elif isinstance(func, ast.Attribute):
             attr = func.attr
+            if isinstance(func.value, ast.Call):
+                for recv_t in self._infer_expr_types(func.value):
+                    candidates.append(f"{recv_t}.{attr}")
             parts = raw.split(".")
             head = parts[0]
 
@@ -631,12 +920,20 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                         candidates.append(f"{base}.{attr}")
                 elif len(parts) >= 3:
                     attr_name = parts[1]
-                    attr_type = self.class_info.attr_types.get(attr_name)
-                    if attr_type:
-                        candidates.append(f"{attr_type}.{'.'.join(parts[2:])}")
+                    attr_types = self.class_info.attr_type_union.get(attr_name)
+                    if not attr_types and attr_name in self.class_info.attr_types:
+                        attr_types = (self.class_info.attr_types[attr_name],)
+                    if attr_types:
+                        suffix = ".".join(parts[2:])
+                        for attr_type in attr_types:
+                            candidates.append(f"{attr_type}.{suffix}")
 
             # 2. Local variable typed or bound via constructor (`client = requests.Session()`)
-            if head in self.fn_info.local_types:
+            if head in self.fn_info.local_type_union:
+                suffix = ".".join(parts[1:])
+                for var_type in self.fn_info.local_type_union[head]:
+                    candidates.append(f"{var_type}.{suffix}")
+            elif head in self.fn_info.local_types:
                 var_type = self.fn_info.local_types[head]
                 candidates.append(f"{var_type}.{'.'.join(parts[1:])}")
             elif head in self.module.module_var_types:
@@ -715,11 +1012,18 @@ def index_project(
     _resolve_sibling_imports(index)
     _resolve_package_reexports(index)
 
-    # Collect call sites once all module symbols and classes are known.
+    # Finalize class inheritance, Protocol/ABC flags, properties, return types, and hierarchy.
+    _finalize_class_metadata(index)
+    _resolve_function_return_types(index)
+    _build_class_hierarchy(index)
+
+    # Collect call sites once all module symbols, classes, and return types are known.
+    # Index __init__/sync methods before async methods so self.attr types populate first.
     for mod in index.modules.values():
-        for fn in mod.functions:
+        ordered_fns = sorted(mod.functions, key=lambda f: (f.name != "__init__", f.is_async))
+        for fn in ordered_fns:
             cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
-            _FunctionBodyCollector(mod, fn, cls_info, extra_offloads).collect()
+            _FunctionBodyCollector(mod, fn, cls_info, extra_offloads, index).collect()
 
     return index
 
@@ -786,6 +1090,237 @@ def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:
             _register_class(mod, index, stmt)
 
 
+def _decorator_dotted_names(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    imports: dict[str, str],
+    module_name: str,
+) -> list[str]:
+    out: list[str] = []
+    for dec in fn_node.decorator_list:
+        raw = expr_to_dotted(dec)
+        if raw:
+            out.append(_resolve_dotted(raw, imports, module_name))
+            out.append(raw)
+    return out
+
+
+def _is_property_fn(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    imports: dict[str, str],
+    module_name: str,
+) -> bool:
+    names = _decorator_dotted_names(fn_node, imports, module_name)
+    return any(
+        n in {"property", "builtins.property", "cached_property", "functools.cached_property"}
+        or n.endswith(".cached_property")
+        for n in names
+    )
+
+
+def _is_abstract_fn(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    imports: dict[str, str],
+    module_name: str,
+) -> bool:
+    names = _decorator_dotted_names(fn_node, imports, module_name)
+    return any(
+        n in {"abstractmethod", "abc.abstractmethod"} or n.endswith(".abstractmethod")
+        for n in names
+    )
+
+
+def _finalize_class_metadata(index: ProjectIndex) -> None:
+    """Re-resolve class bases and extract Protocol/ABC/property metadata after imports settle."""
+    for mod in index.modules.values():
+        for cls_info in mod.classes.values():
+            cls_node = cls_info._raw_node
+            if cls_node is None:
+                continue
+            bases: list[str] = []
+            is_proto = False
+            is_abc = False
+            for base in cls_node.bases:
+                raw = expr_to_dotted(base)
+                if not raw:
+                    continue
+                resolved = _resolve_dotted(raw, mod.imports, mod.module_name)
+                bases.append(resolved)
+                if raw in {
+                    "Protocol",
+                    "typing.Protocol",
+                    "typing_extensions.Protocol",
+                } or resolved.endswith(".Protocol"):
+                    is_proto = True
+                if raw in {"ABC", "abc.ABC"} or resolved in {"abc.ABC", "abc.ABCMeta"}:
+                    is_abc = True
+            for kw in cls_node.keywords:
+                if kw.arg == "metaclass":
+                    mraw = expr_to_dotted(kw.value)
+                    if mraw and mraw.endswith("ABCMeta"):
+                        is_abc = True
+
+            abstract_set: set[str] = set()
+            for item in cls_node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    types = _annotation_to_types(item.annotation, mod.imports, mod.module_name)
+                    if types:
+                        cls_info.attr_types[item.target.id] = types[0]
+                        cls_info.attr_type_union[item.target.id] = types
+                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if _is_abstract_fn(item, mod.imports, mod.module_name):
+                        is_abc = True
+                        abstract_set.add(item.name)
+                    elif is_proto and not item.name.startswith("__"):
+                        abstract_set.add(item.name)
+                    if _is_property_fn(item, mod.imports, mod.module_name):
+                        cls_info.properties[item.name] = f"{cls_info.qualname}.{item.name}"
+
+            cls_info.bases = tuple(bases)
+            cls_info.is_protocol = is_proto
+            cls_info.is_abc = is_abc
+            cls_info.abstract_methods = frozenset(abstract_set)
+            cls_info._raw_node = None
+
+
+def _resolve_function_return_types(index: ProjectIndex) -> None:
+    """Populate `FunctionInfo.return_types` from explicit annotations and constructor returns."""
+    # Pass 1: explicit return annotations.
+    for mod in index.modules.values():
+        for fn in mod.functions:
+            if fn.node.returns is not None:
+                fn.return_types = _annotation_to_types(
+                    fn.node.returns, mod.imports, mod.module_name
+                )
+
+    # Pass 2: simple single-type constructor returns for unannotated functions.
+    for mod in index.modules.values():
+        for fn in mod.functions:
+            if fn.return_types:
+                continue
+            returned_sets: list[tuple[str, ...]] = []
+            stack: list[ast.AST] = list(fn.node.body)
+            has_ambiguous = False
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(cur, ast.Return) and cur.value is not None:
+                    val = cur.value.value if isinstance(cur.value, ast.Await) else cur.value
+                    if isinstance(val, ast.Constant) and val.value is None:
+                        continue
+                    if isinstance(val, ast.Call):
+                        raw = expr_to_dotted(val.func)
+                        if not raw:
+                            has_ambiguous = True
+                            break
+                        resolved = _resolve_dotted(raw, mod.imports, mod.module_name)
+                        if resolved in _KNOWN_FACTORY_RETURN_TYPES:
+                            returned_sets.append((_KNOWN_FACTORY_RETURN_TYPES[resolved],))
+                        elif resolved in index.functions and index.functions[resolved].return_types:
+                            returned_sets.append(index.functions[resolved].return_types)
+                        elif resolved in index.classes or "." in resolved:
+                            returned_sets.append((resolved,))
+                        else:
+                            has_ambiguous = True
+                            break
+                    else:
+                        has_ambiguous = True
+                        break
+                    continue
+                stack.extend(ast.iter_child_nodes(cur))
+
+            if not has_ambiguous and returned_sets:
+                first_set = set(returned_sets[0])
+                if all(set(s) == first_set for s in returned_sets):
+                    fn.return_types = returned_sets[0]
+
+
+_MAX_PROTOCOL_FANOUT = 8
+
+
+def _all_class_members(cls_info: ClassInfo, index: ProjectIndex) -> set[str]:
+    members: set[str] = (
+        set(cls_info.methods.keys())
+        | set(cls_info.properties.keys())
+        | set(cls_info.attr_types.keys())
+    )
+    visited: set[str] = {cls_info.qualname}
+    stack = list(cls_info.bases)
+    while stack:
+        base = stack.pop()
+        if base in visited:
+            continue
+        visited.add(base)
+        base_cls = index.classes.get(base)
+        if base_cls is None:
+            continue
+        members |= (
+            set(base_cls.methods.keys())
+            | set(base_cls.properties.keys())
+            | set(base_cls.attr_types.keys())
+        )
+        stack.extend(base_cls.bases)
+    return members
+
+
+def _has_transitive_base(cls_qual: str, target_base: str, index: ProjectIndex) -> bool:
+    visited: set[str] = {cls_qual}
+    stack = list(index.classes[cls_qual].bases) if cls_qual in index.classes else []
+    while stack:
+        base = stack.pop()
+        if base == target_base:
+            return True
+        if base in visited:
+            continue
+        visited.add(base)
+        base_cls = index.classes.get(base)
+        if base_cls is not None:
+            stack.extend(base_cls.bases)
+    return False
+
+
+def _build_class_hierarchy(index: ProjectIndex) -> None:
+    """Populate `index.subclasses` and `index.protocol_implementors` deterministically."""
+    subclasses: dict[str, list[str]] = {}
+    for cls_qual, cls_info in index.classes.items():
+        for base in cls_info.bases:
+            subclasses.setdefault(base, []).append(cls_qual)
+    for children in subclasses.values():
+        children.sort()
+    index.subclasses = subclasses
+
+    proto_impls: dict[str, list[str]] = {}
+    sorted_classes = sorted(index.classes)
+    for cls_qual in sorted_classes:
+        cls_info = index.classes[cls_qual]
+        if not cls_info.is_protocol:
+            continue
+        required = {
+            m
+            for m in _all_class_members(cls_info, index)
+            if not (m.startswith("__") and m.endswith("__")) or m == "__call__"
+        }
+        if not required:
+            proto_impls[cls_qual] = []
+            continue
+
+        impls: list[str] = []
+        for cand_qual in sorted_classes:
+            if cand_qual == cls_qual:
+                continue
+            cand_cls = index.classes[cand_qual]
+            if cand_cls.is_protocol:
+                continue
+            if required.issubset(_all_class_members(cand_cls, index)) and (
+                _has_transitive_base(cand_qual, cls_qual, index) or not cand_cls.is_abc
+            ):
+                impls.append(cand_qual)
+                if len(impls) >= _MAX_PROTOCOL_FANOUT:
+                    break
+        proto_impls[cls_qual] = impls
+    index.protocol_implementors = proto_impls
+
+
 def _register_class(mod: ModuleInfo, index: ProjectIndex, cls_node: ast.ClassDef) -> None:
     cls_qual = f"{mod.module_name}.{cls_node.name}"
     bases: list[str] = []
@@ -800,6 +1335,7 @@ def _register_class(mod: ModuleInfo, index: ProjectIndex, cls_node: ast.ClassDef
         module_name=mod.module_name,
         bases=tuple(bases),
         has_async_limiter=_check_limiter_reference(cls_node, mod.imports),
+        _raw_node=cls_node,
     )
 
     for item in cls_node.body:
