@@ -105,6 +105,7 @@ class RawIntraDiagnostic:
     suggestion: str | None
     expression: str
     enclosing_qualname: str
+    noreturn_call_groups: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

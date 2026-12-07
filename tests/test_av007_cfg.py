@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
+from asyncvet.analyzer import analyze_paths
+from asyncvet.config import AsyncVetConfig
 from asyncvet.models import AnalysisReport
 
 
@@ -221,3 +224,139 @@ async def handler_has_return() -> None:
 """
     )
     assert [d.rule_id for d in report.diagnostics] == ["AV007"] * 6
+
+
+def test_av007_noreturn_and_never_helpers_same_file_and_inherited(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import typing
+from typing import Never, NoReturn as NR
+from typing_extensions import Never as ExtNever
+
+def fail_nr(exc: BaseException) -> NR:
+    raise exc
+
+def fail_never(exc: BaseException) -> Never:
+    raise exc
+
+def fail_ext_never(exc: BaseException) -> ExtNever:
+    raise exc
+
+def log_only(exc: BaseException) -> None:
+    _ = exc
+
+class BaseStream:
+    def _convert_socket_error(self, exc: BaseException) -> typing.NoReturn:
+        raise exc
+
+class SubStream(BaseStream):
+    async def recv(self) -> bytes:
+        try:
+            await asyncio.sleep(0)
+        except BaseException as exc:
+            log_only(exc)
+            self._convert_socket_error(exc)
+        return b""
+
+async def handlers_safe(flag: bool) -> None:
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError as exc:
+        fail_nr(exc)
+
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        if flag:
+            fail_never(exc)
+        else:
+            fail_ext_never(exc)
+
+    saved: BaseException | None = None
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        saved = exc
+    if saved is not None:
+        fail_nr(saved)
+
+async def negative_partial_if(flag: bool) -> None:
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        if flag:
+            fail_nr(exc)
+
+async def negative_non_noreturn() -> None:
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError as exc:
+        log_only(exc)
+
+async def negative_if_else_return(flag: bool) -> None:
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        if flag:
+            fail_nr(exc)
+        else:
+            return
+"""
+    )
+    assert [(d.rule_id, d.location.line) for d in report.diagnostics] == [
+        ("AV007", 57),
+        ("AV007", 64),
+        ("AV007", 70),
+    ]
+
+
+def test_av007_cross_module_noreturn_respects_warm_cache_invalidation(
+    tmp_path: Path,
+) -> None:
+    helpers_py = tmp_path / "helpers.py"
+    api_py = tmp_path / "api.py"
+    cache_dir = tmp_path / ".cache"
+
+    helpers_py.write_text(
+        """
+from typing import NoReturn
+
+def abort_cancel(exc: BaseException) -> NoReturn:
+    raise exc
+""",
+        encoding="utf-8",
+    )
+    api_py.write_text(
+        """
+import asyncio
+from helpers import abort_cancel
+
+async def endpoint() -> None:
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        abort_cancel(exc)
+""",
+        encoding="utf-8",
+    )
+
+    cfg = AsyncVetConfig(cache_dir=str(cache_dir), use_cache=True)
+    cold = analyze_paths([tmp_path], config=cfg, root=tmp_path)
+    assert cold.diagnostics == ()
+
+    warm = analyze_paths([tmp_path], config=cfg, root=tmp_path)
+    assert warm.diagnostics == ()
+
+    # Now edit ONLY helpers.py to drop -> NoReturn; api.py is unchanged & served from cache!
+    helpers_py.write_text(
+        """
+def abort_cancel(exc: BaseException) -> None:
+    _ = exc
+""",
+        encoding="utf-8",
+    )
+    after_edit = analyze_paths([tmp_path], config=cfg, root=tmp_path)
+    assert [(d.rule_id, d.location.line) for d in after_edit.diagnostics] == [("AV007", 8)]

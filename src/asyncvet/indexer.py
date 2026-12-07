@@ -64,6 +64,7 @@ class FunctionInfo:
     local_partials: dict[str, tuple[str, ...]] = field(default_factory=dict)
     var_call_bindings: dict[str, tuple[str, ...]] = field(default_factory=dict)
     has_async_limiter: bool = False
+    is_noreturn: bool = False
 
 
 @dataclass(slots=True)
@@ -1290,12 +1291,30 @@ def _finalize_class_metadata(index: ProjectIndex) -> None:
             index.property_names.update(cls_info.properties.keys())
 
 
+_NORETURN_ANNOTATIONS: frozenset[str] = frozenset(
+    {
+        "NoReturn",
+        "Never",
+        "typing.NoReturn",
+        "typing.Never",
+        "typing_extensions.NoReturn",
+        "typing_extensions.Never",
+    }
+)
+
+
 def _resolve_function_return_types(index: ProjectIndex) -> None:
-    """Populate `FunctionInfo.return_types` from explicit annotations and constructor returns."""
+    """Populate `FunctionInfo.return_types` and `is_noreturn` from annotations and returns."""
     # Pass 1: explicit return annotations.
     for mod in index.modules.values():
         for fn in mod.functions:
             if fn.node is not None and fn.node.returns is not None:
+                raw_returns = _unwrap_type_ast(fn.node.returns)
+                if len(raw_returns) == 1:
+                    raw_ret = raw_returns[0]
+                    res_ret = _resolve_dotted(raw_ret, mod.imports, mod.module_name)
+                    if raw_ret in _NORETURN_ANNOTATIONS or res_ret in _NORETURN_ANNOTATIONS:
+                        fn.is_noreturn = True
                 fn.return_types = _annotation_to_types(
                     fn.node.returns, mod.imports, mod.module_name
                 )
@@ -1693,6 +1712,7 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
             "local_partials": {k: list(v) for k, v in fn.local_partials.items()},
             "var_call_bindings": {k: list(v) for k, v in fn.var_call_bindings.items()},
             "has_async_limiter": fn.has_async_limiter,
+            "is_noreturn": fn.is_noreturn,
             "calls": [
                 {
                     "callee_raw": call.callee_raw,
@@ -1728,6 +1748,7 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
             "suggestion": d.suggestion,
             "expression": d.expression,
             "enclosing_qualname": d.enclosing_qualname,
+            "noreturn_call_groups": [list(g) for g in d.noreturn_call_groups],
         }
         for d in (mod.cached_intra_diagnostics or ())
     ]
@@ -1852,6 +1873,7 @@ def _deserialize_cached_module(
                     for k, v in fdata.get("var_call_bindings", {}).items()
                 },
                 has_async_limiter=bool(fdata["has_async_limiter"]),
+                is_noreturn=bool(fdata.get("is_noreturn", False)),
             )
             functions.append(fn)
 
@@ -1867,6 +1889,9 @@ def _deserialize_cached_module(
                 suggestion=str(item["suggestion"]) if item["suggestion"] is not None else None,
                 expression=str(item["expression"]),
                 enclosing_qualname=str(item["enclosing_qualname"]),
+                noreturn_call_groups=tuple(
+                    tuple(str(x) for x in g) for g in item.get("noreturn_call_groups", ())
+                ),
             )
             for item in mdata["intra_diagnostics"]
         ]

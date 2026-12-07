@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import time
+from collections import deque
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -91,6 +92,7 @@ def _emit(
     config: AsyncVetConfig,
     call_chain: tuple[CallHop, ...] = (),
     enclosing_qualname: str = "",
+    noreturn_call_groups: tuple[tuple[str, ...], ...] = (),
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
@@ -107,6 +109,7 @@ def _emit(
                 suggestion=suggestion,
                 expression=expression,
                 enclosing_qualname=enclosing_qualname,
+                noreturn_call_groups=noreturn_call_groups,
             )
         )
         return
@@ -202,6 +205,12 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
             mod.cached_intra_diagnostics = raw_intra
 
         for raw in mod.cached_intra_diagnostics:
+            if (
+                raw.rule_id == "AV007"
+                and raw.noreturn_call_groups
+                and _all_groups_noreturn(raw.noreturn_call_groups, index)
+            ):
+                continue
             _emit(
                 diagnostics,
                 rule_id=raw.rule_id,
@@ -1292,22 +1301,189 @@ def _collect_store_or_del_names(stmts: list[ast.stmt]) -> set[str]:
     return names
 
 
-def _is_deferred_reraise_guaranteed(
+def _is_candidate_noreturn(cand: str, index: ProjectIndex) -> bool:
+    fn = index.functions.get(cand)
+    if fn is not None:
+        return fn.is_noreturn
+    if "." not in cand:
+        return False
+    cls_qual, method_name = cand.rsplit(".", maxsplit=1)
+    cls_info = index.classes.get(cls_qual)
+    if cls_info is None:
+        return False
+    visited: set[str] = {cls_qual}
+    queue: deque[str] = deque(cls_info.bases)
+    while queue:
+        base_qual = queue.popleft()
+        if base_qual in visited:
+            continue
+        visited.add(base_qual)
+        base_cls = index.classes.get(base_qual)
+        if base_cls is None:
+            continue
+        if method_name in base_cls.methods:
+            base_fn = index.functions.get(base_cls.methods[method_name])
+            if base_fn is not None:
+                return base_fn.is_noreturn
+        queue.extend(base_cls.bases)
+    return False
+
+
+def _all_groups_noreturn(
+    groups: tuple[tuple[str, ...], ...],
+    index: ProjectIndex,
+) -> bool:
+    return bool(groups) and all(
+        any(_is_candidate_noreturn(cand, index) for cand in group) for group in groups
+    )
+
+
+def _call_target_candidates_in_fn(
+    call: ast.Call,
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+) -> tuple[str, ...]:
+    cands: list[str] = []
+    if isinstance(call.func, ast.Name):
+        name = call.func.id
+        resolved = _resolve_dotted_in_mod(name, mod)
+        for cand in (
+            resolved,
+            f"{mod.module_name}.{name}",
+            f"{fn.qualname}.<locals>.{name}",
+        ):
+            if cand not in cands:
+                cands.append(cand)
+        return tuple(cands)
+    if isinstance(call.func, ast.Attribute):
+        attr = call.func.attr
+        if isinstance(call.func.value, ast.Name):
+            recv_name = call.func.value.id
+            if recv_name in {"self", "cls"} and fn.class_qualname is not None:
+                return (f"{fn.class_qualname}.{attr}",)
+            if recv_name in fn.local_type_union:
+                return tuple(f"{t}.{attr}" for t in fn.local_type_union[recv_name])
+        raw = expr_to_dotted(call.func)
+        if raw:
+            res = _resolve_dotted_in_mod(raw, mod)
+            if res != raw:
+                return (res,)
+            return (res, f"{mod.module_name}.{raw}")
+    return ()
+
+
+def _stmt_direct_call(stmt: ast.stmt) -> ast.Call | None:
+    if isinstance(stmt, ast.Expr):
+        if isinstance(stmt.value, ast.Call):
+            return stmt.value
+        if isinstance(stmt.value, ast.Await) and isinstance(stmt.value.value, ast.Call):
+            return stmt.value.value
+    return None
+
+
+def _collect_block_noreturn_groups(
+    stmts: list[ast.stmt],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    *,
+    allow_any_raise: bool = True,
+) -> tuple[bool, tuple[tuple[str, ...], ...]]:
+    """Return `(possible_termination, required_noreturn_call_groups)` for *stmts*."""
+    if not stmts:
+        return False, ()
+
+    seq_cands: list[str] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            if allow_any_raise:
+                return True, ()
+            return (bool(seq_cands), (tuple(dict.fromkeys(seq_cands)),) if seq_cands else ())
+        if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+            if seq_cands:
+                return True, (tuple(dict.fromkeys(seq_cands)),)
+            return False, ()
+
+        direct_call = _stmt_direct_call(stmt)
+        if direct_call is not None:
+            seq_cands.extend(_call_target_candidates_in_fn(direct_call, mod, fn))
+            continue
+
+        if isinstance(stmt, ast.If):
+            if stmt.orelse:
+                body_ok, body_groups = _collect_block_noreturn_groups(
+                    stmt.body, mod, fn, allow_any_raise=allow_any_raise
+                )
+                else_ok, else_groups = _collect_block_noreturn_groups(
+                    stmt.orelse, mod, fn, allow_any_raise=allow_any_raise
+                )
+                if body_ok and else_ok:
+                    return True, (*body_groups, *else_groups)
+            if _contains_early_exit(stmt):
+                if seq_cands:
+                    return True, (tuple(dict.fromkeys(seq_cands)),)
+                return False, ()
+            continue
+
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
+            body_ok, body_groups = _collect_block_noreturn_groups(
+                stmt.body, mod, fn, allow_any_raise=allow_any_raise
+            )
+            handler_res = [
+                _collect_block_noreturn_groups(h.body, mod, fn, allow_any_raise=allow_any_raise)
+                for h in stmt.handlers
+            ]
+            if body_ok and all(ok for ok, _ in handler_res):
+                merged = [*body_groups]
+                for _, hg in handler_res:
+                    merged.extend(hg)
+                return True, tuple(merged)
+            if _contains_early_exit(stmt):
+                if seq_cands:
+                    return True, (tuple(dict.fromkeys(seq_cands)),)
+                return False, ()
+            continue
+
+        if isinstance(stmt, (ast.With, ast.AsyncWith)) and not any(
+            _suppress_cancels_arg(item.context_expr, mod) is not None for item in stmt.items
+        ):
+            with_ok, with_groups = _collect_block_noreturn_groups(
+                stmt.body, mod, fn, allow_any_raise=allow_any_raise
+            )
+            if with_ok:
+                return True, with_groups
+            if _contains_early_exit(stmt):
+                if seq_cands:
+                    return True, (tuple(dict.fromkeys(seq_cands)),)
+                return False, ()
+            continue
+
+        if _contains_early_exit(stmt):
+            if seq_cands:
+                return True, (tuple(dict.fromkeys(seq_cands)),)
+            return False, ()
+
+    if seq_cands:
+        return True, (tuple(dict.fromkeys(seq_cands)),)
+    return False, ()
+
+
+def _deferred_reraise_termination(
     handler: ast.ExceptHandler,
     trailing_slices: tuple[list[ast.stmt], ...],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
     *,
     finalbody: list[ast.stmt] = (),  # type: ignore[assignment]
     external_names: frozenset[str] = frozenset(),
-) -> bool:
-    """Return True if *handler* unconditionally saves its exception and guarantees re-raise."""
+) -> tuple[bool, tuple[tuple[str, ...], ...]]:
+    """Return `(deferred_ok, required_noreturn_groups)` for a catch-and-save handler."""
     if any(_stmt_can_exit_outer_flow(s) for s in handler.body):
-        return False
+        return False, ()
 
     aliases: set[str] = {handler.name} if handler.name else set()
     if not aliases:
-        return False
+        return False, ()
 
-    # Inspect only sequential top-level statements inside the handler body.
     for h_stmt in handler.body:
         if isinstance(h_stmt, ast.Assign) and len(h_stmt.targets) == 1:
             tgt = h_stmt.targets[0]
@@ -1328,14 +1504,14 @@ def _is_deferred_reraise_guaranteed(
 
     outer_holders = aliases - ({handler.name} if handler.name else set()) - external_names
     if not outer_holders:
-        return False
+        return False, ()
 
     if finalbody:
         if any(_stmt_can_exit_outer_flow(s) for s in finalbody):
-            return False
+            return False, ()
         outer_holders -= _collect_store_or_del_names(finalbody)
         if not outer_holders:
-            return False
+            return False, ()
 
     for block in trailing_slices:
         for stmt in block:
@@ -1344,13 +1520,18 @@ def _is_deferred_reraise_guaranteed(
                 and isinstance(stmt.exc, ast.Name)
                 and stmt.exc.id in outer_holders
             ):
-                return True
+                return True, ()
             if (
                 isinstance(stmt, ast.If)
                 and _match_holder_test(stmt.test, outer_holders) is not None
-                and _block_always_raises_holder(stmt.body, outer_holders)
             ):
-                return True
+                if _block_always_raises_holder(stmt.body, outer_holders):
+                    return True, ()
+                nr_ok, nr_groups = _collect_block_noreturn_groups(
+                    stmt.body, mod, fn, allow_any_raise=False
+                )
+                if nr_ok and nr_groups:
+                    return True, nr_groups
             if isinstance(stmt, ast.Assign):
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name) and tgt.id in outer_holders:
@@ -1362,8 +1543,8 @@ def _is_deferred_reraise_guaranteed(
                     if isinstance(tgt, ast.Name):
                         outer_holders.discard(tgt.id)
             if not outer_holders or _stmt_can_exit_outer_flow(stmt):
-                return False
-    return False
+                return False, ()
+    return False, ()
 
 
 def _suppress_cancels_arg(expr: ast.expr, mod: ModuleInfo) -> str | None:
@@ -1593,41 +1774,46 @@ def _check_cancellation_block(
 
             for handler in node.handlers:
                 catches_cancel = _handler_catches_cancellation(handler, mod)
-                if (
-                    catches_cancel
-                    and not _block_always_terminates_by_raise(handler.body)
-                    and not _is_deferred_reraise_guaranteed(
+                if catches_cancel and not _block_always_terminates_by_raise(handler.body):
+                    def_ok, def_groups = _deferred_reraise_termination(
                         handler,
                         next_trailing,
+                        mod,
+                        fn,
                         finalbody=list(node.finalbody),
                         external_names=external_names,
                     )
-                ):
-                    exc_label = (
-                        extract_snippet(mod.lines, handler.type, "CancelledError")
-                        if handler.type
-                        else "BaseException"
-                    )
-                    _emit(
-                        diagnostics,
-                        rule_id="AV007",
-                        mod=mod,
-                        line=handler.lineno,
-                        col=handler.col_offset + 1,
-                        end_line=getattr(handler, "end_lineno", None),
-                        end_col=getattr(handler, "end_col_offset", None),
-                        message=(
-                            f"Async handler `{fn.name}` catches `{exc_label}` without "
-                            "unconditionally re-raising"
-                        ),
-                        symbol=exc_label,
-                        suggestion="Always end cancellation handlers with `raise`.",
-                        expression=f"except {exc_label}",
-                        config=config,
-                        enclosing_qualname=fn.qualname,
-                        occ_tracker=occ_tracker,
-                        raw_sink=raw_sink,
-                    )
+                    if def_ok and not def_groups:
+                        pass
+                    else:
+                        nr_ok, nr_groups = _collect_block_noreturn_groups(handler.body, mod, fn)
+                        req_groups = def_groups if def_ok else (nr_groups if nr_ok else ())
+                        exc_label = (
+                            extract_snippet(mod.lines, handler.type, "CancelledError")
+                            if handler.type
+                            else "BaseException"
+                        )
+                        _emit(
+                            diagnostics,
+                            rule_id="AV007",
+                            mod=mod,
+                            line=handler.lineno,
+                            col=handler.col_offset + 1,
+                            end_line=getattr(handler, "end_lineno", None),
+                            end_col=getattr(handler, "end_col_offset", None),
+                            message=(
+                                f"Async handler `{fn.name}` catches `{exc_label}` without "
+                                "unconditionally re-raising"
+                            ),
+                            symbol=exc_label,
+                            suggestion="Always end cancellation handlers with `raise`.",
+                            expression=f"except {exc_label}",
+                            config=config,
+                            enclosing_qualname=fn.qualname,
+                            noreturn_call_groups=req_groups,
+                            occ_tracker=occ_tracker,
+                            raw_sink=raw_sink,
+                        )
 
                 if catches_cancel and fn.is_async_generator:
                     for h_stmt in handler.body:
