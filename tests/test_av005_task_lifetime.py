@@ -208,3 +208,52 @@ async def outer() -> None:
 """
     )
     assert _av005_lines(report) == [9]
+
+
+def test_av005_mutually_exclusive_if_branches_retained_afterwards(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import sys
+
+async def work() -> None:
+    await asyncio.sleep(0)
+
+class Connection:
+    def __init__(self) -> None:
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._writer: asyncio.Task[None] | None = None
+
+    async def send(self, flag: bool, flag2: bool) -> None:
+        if flag:
+            if flag2:
+                send_task = asyncio.create_task(work())
+            else:
+                send_task = asyncio.Task(work(), loop=asyncio.get_running_loop())
+        elif sys.version_info >= (3, 12):
+            send_task = asyncio.Task(work(), loop=asyncio.get_running_loop())
+        else:
+            send_task = asyncio.create_task(work())
+        self._tasks.add(send_task)
+        send_task.add_done_callback(self._tasks.discard)
+        await asyncio.shield(send_task)
+
+    async def cross_branch_and_rebind(self, cond: bool) -> None:
+        if cond:
+            leak_a = asyncio.create_task(work())  # NOT retained in if-branch or after!
+        else:
+            leak_a = asyncio.create_task(work())
+            self._writer = leak_a  # only else retains it; line above must still flag
+
+        # Sequential overwrite after conditional branch still flags first task:
+        if cond:
+            seq = asyncio.create_task(work())  # overwritten sequentially below before retain
+        else:
+            seq = asyncio.create_task(work())  # overwritten sequentially below before retain
+        seq = asyncio.create_task(work())
+        await seq
+"""
+    )
+    assert _av005_lines(report) == [29, 36, 38]

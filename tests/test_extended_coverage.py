@@ -248,3 +248,31 @@ def test_github_formatter_escapes_special_characters(tmp_path: Path) -> None:
     assert "\r" not in out
     assert out.count("\n") == 0
     assert "::error file=a.py,line=3,col=5," in out
+
+
+def test_av009_nested_loop_in_finally_break_continue_allowed_while_return_flagged(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+
+async def prune(items: list[int], flag: bool) -> int:
+    try:
+        await asyncio.sleep(0)
+    finally:
+        for item in items:
+            if item < 0:
+                continue
+            if item == 0:
+                break
+        while items:
+            if flag:
+                return 1  # STILL suppresses CancelledError -> AV009!
+            break
+    return 0
+"""
+    )
+    assert [(d.rule_id, d.symbol, d.location.line) for d in report.diagnostics] == [
+        ("AV009", "return", 15),
+    ]

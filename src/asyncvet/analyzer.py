@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from asyncvet.callgraph import (
@@ -786,29 +786,51 @@ def _is_create_task_call(
 
 
 _LoopNode = ast.For | ast.AsyncFor | ast.While
+_BranchPath = tuple[tuple[int, int], ...]
+
+
+def _paths_mutually_exclusive(p1: _BranchPath, p2: _BranchPath) -> bool:
+    """Return True if *p1* and *p2* diverge into mutually exclusive `If`/`Match` arms."""
+    for (nid1, br1), (nid2, br2) in zip(p1, p2, strict=False):
+        if nid1 == nid2 and br1 != br2:
+            return True
+    return False
 
 
 def _collect_scope_events_ordered(
     root: ast.AST,
-) -> list[tuple[ast.AST, _LoopNode | None]]:
-    """Preorder walk of *root* statements/expressions in source order with enclosing loop."""
-    events: list[tuple[ast.AST, _LoopNode | None]] = []
+) -> list[tuple[ast.AST, _LoopNode | None, _BranchPath]]:
+    """Preorder walk of *root* statements/expressions with enclosing loop and branch path."""
+    events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]] = []
 
-    def _visit(node: ast.AST, loop: _LoopNode | None) -> None:
+    def _visit(node: ast.AST, loop: _LoopNode | None, branch: _BranchPath) -> None:
         if node is not root and isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
         ):
             return
-        events.append((node, loop))
+        events.append((node, loop, branch))
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
             for child in ast.iter_child_nodes(node):
-                _visit(child, node if child in node.body else loop)
+                _visit(child, node if child in node.body else loop, branch)
+        elif isinstance(node, ast.If):
+            _visit(node.test, loop, branch)
+            for child in node.body:
+                _visit(child, loop, (*branch, (id(node), 0)))
+            for child in node.orelse:
+                _visit(child, loop, (*branch, (id(node), 1)))
+        elif isinstance(node, ast.Match):
+            _visit(node.subject, loop, branch)
+            for case_idx, case in enumerate(node.cases):
+                if case.guard is not None:
+                    _visit(case.guard, loop, (*branch, (id(node), case_idx)))
+                for child in case.body:
+                    _visit(child, loop, (*branch, (id(node), case_idx)))
         else:
             for child in ast.iter_child_nodes(node):
-                _visit(child, loop)
+                _visit(child, loop, branch)
 
     for stmt in getattr(root, "body", ()):
-        _visit(stmt, None)
+        _visit(stmt, None, ())
     return events
 
 
@@ -824,29 +846,30 @@ def _extract_assigned_names(target: ast.AST) -> list[str]:
 
 
 def _collect_task_bindings(
-    events: list[tuple[ast.AST, _LoopNode | None]],
+    events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]],
     mod: ModuleInfo,
     fn: FunctionInfo,
     tg_vars: set[str],
 ) -> tuple[
-    list[tuple[str, ast.Call, int, _LoopNode | None]],
-    list[tuple[str, ast.Call, int, _LoopNode | None]],
+    list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]],
+    list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]],
 ]:
     """Return `(var_task_bindings, container_literal_bindings)` in source order."""
-    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None]] = []
-    container_bindings: list[tuple[str, ast.Call, int, _LoopNode | None]] = []
+    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]] = []
+    container_bindings: list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]] = []
 
     def _inspect_rhs(
         target: ast.AST,
         value: ast.AST | None,
         idx: int,
         loop: _LoopNode | None,
+        branch: _BranchPath,
     ) -> None:
         if value is None:
             return
         if isinstance(value, ast.Call) and _is_create_task_call(value, mod, fn, tg_vars):
             for name in _extract_assigned_names(target):
-                var_bindings.append((name, value, idx, loop))
+                var_bindings.append((name, value, idx, loop, branch))
             return
         if isinstance(target, ast.Name) and isinstance(
             value, (ast.List, ast.Set, ast.Tuple, ast.Dict)
@@ -854,7 +877,7 @@ def _collect_task_bindings(
             sub_values = value.values if isinstance(value, ast.Dict) else value.elts
             for item in sub_values:
                 if isinstance(item, ast.Call) and _is_create_task_call(item, mod, fn, tg_vars):
-                    container_bindings.append((target.id, item, idx, loop))
+                    container_bindings.append((target.id, item, idx, loop, branch))
             return
         if (
             isinstance(target, (ast.Tuple, ast.List))
@@ -862,14 +885,14 @@ def _collect_task_bindings(
             and len(target.elts) == len(value.elts)
         ):
             for sub_t, sub_v in zip(target.elts, value.elts, strict=True):
-                _inspect_rhs(sub_t, sub_v, idx, loop)
+                _inspect_rhs(sub_t, sub_v, idx, loop, branch)
 
-    for idx, (node, loop) in enumerate(events):
+    for idx, (node, loop, branch) in enumerate(events):
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
-                _inspect_rhs(tgt, node.value, idx, loop)
+                _inspect_rhs(tgt, node.value, idx, loop, branch)
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
-            _inspect_rhs(node.target, node.value, idx, loop)
+            _inspect_rhs(node.target, node.value, idx, loop, branch)
 
     return var_bindings, container_bindings
 
@@ -890,7 +913,7 @@ def _check_dangling_tasks(
     # Identify TaskGroup contexts and typed TaskGroup variables/parameters.
     tg_vars: set[str] = {name for name, typ in fn.local_types.items() if _is_task_group_type(typ)}
     global_nonlocal: set[str] = set()
-    for node, _ in events:
+    for node, _, _ in events:
         if isinstance(node, ast.AsyncWith):
             for item in node.items:
                 if (
@@ -903,7 +926,7 @@ def _check_dangling_tasks(
             global_nonlocal.update(node.names)
 
     # 1. Bare `asyncio.create_task(...)` statements.
-    for node, _ in events:
+    for node, _, _ in events:
         if (
             isinstance(node, ast.Expr)
             and isinstance(node.value, ast.Call)
@@ -937,12 +960,12 @@ def _check_dangling_tasks(
 
     # Map every loop AST node id -> index range of nodes inside that loop.
     loop_node_indices: dict[int, set[int]] = {}
-    for idx, (_node, loop) in enumerate(events):
+    for idx, (_node, loop, _branch) in enumerate(events):
         if loop is not None:
             loop_node_indices.setdefault(id(loop), set()).add(idx)
 
     # 2. Variable-bound create_task calls (Assign, AnnAssign, NamedExpr, Tuple unpack).
-    for var_name, call_node, bind_idx, enclosing_loop in var_bindings:
+    for var_name, call_node, bind_idx, enclosing_loop, origin_branch in var_bindings:
         if var_name in global_nonlocal or var_name in mod.module_var_types:
             continue
         if enclosing_loop is not None:
@@ -956,9 +979,10 @@ def _check_dangling_tasks(
                 mod=mod,
                 global_nonlocal=global_nonlocal,
                 in_loop=True,
+                origin_branch=origin_branch,
             )
         else:
-            next_rebind = _find_next_rebind_idx(var_name, var_bindings, bind_idx)
+            next_rebind = _find_next_rebind_idx(var_name, var_bindings, bind_idx, origin_branch)
             retained = _is_task_var_retained(
                 var_name,
                 events,
@@ -967,6 +991,7 @@ def _check_dangling_tasks(
                 mod=mod,
                 global_nonlocal=global_nonlocal,
                 in_loop=False,
+                origin_branch=origin_branch,
             )
 
         if not retained:
@@ -997,9 +1022,14 @@ def _check_dangling_tasks(
             )
 
     # 3. Direct container literals holding tasks assigned to a local variable.
-    for container_name, call_node, bind_idx, _enclosing_loop in container_bindings:
+    for container_name, call_node, bind_idx, _enclosing_loop, origin_branch in container_bindings:
         if not _is_local_container_live(
-            container_name, events, start_idx=bind_idx + 1, mod=mod, global_nonlocal=global_nonlocal
+            container_name,
+            events,
+            start_idx=bind_idx + 1,
+            mod=mod,
+            global_nonlocal=global_nonlocal,
+            origin_branch=origin_branch,
         ):
             _emit(
                 diagnostics,
@@ -1025,11 +1055,16 @@ def _check_dangling_tasks(
 
 def _find_next_rebind_idx(
     var_name: str,
-    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None]],
+    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]],
     current_bind_idx: int,
+    origin_branch: _BranchPath,
 ) -> int | None:
-    for name, _call, idx, _loop in var_bindings:
-        if name == var_name and idx > current_bind_idx:
+    for name, _call, idx, _loop, target_branch in var_bindings:
+        if (
+            name == var_name
+            and idx > current_bind_idx
+            and not _paths_mutually_exclusive(origin_branch, target_branch)
+        ):
             return idx
     return None
 
@@ -1044,10 +1079,13 @@ def _is_asyncio_consumer_call(call: ast.Call, mod: ModuleInfo) -> bool:
 
 def _has_discard_done_callback(
     container_name: str,
-    events: list[tuple[ast.AST, _LoopNode | None]],
+    events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]],
     start_idx: int,
+    origin_branch: _BranchPath,
 ) -> bool:
-    for node, _ in events[start_idx:]:
+    for node, _, node_branch in events[start_idx:]:
+        if _paths_mutually_exclusive(origin_branch, node_branch):
+            continue
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -1067,18 +1105,21 @@ def _has_discard_done_callback(
 
 def _is_local_container_live(
     container_name: str,
-    events: list[tuple[ast.AST, _LoopNode | None]],
+    events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]],
     *,
     start_idx: int,
     mod: ModuleInfo,
     global_nonlocal: set[str],
+    origin_branch: _BranchPath = (),
 ) -> bool:
     if container_name in global_nonlocal or container_name in mod.module_var_types:
         return True
-    if _has_discard_done_callback(container_name, events, start_idx):
+    if _has_discard_done_callback(container_name, events, start_idx, origin_branch):
         return True
 
-    for node, _ in events[start_idx:]:
+    for node, _, node_branch in events[start_idx:]:
+        if _paths_mutually_exclusive(origin_branch, node_branch):
+            continue
         if isinstance(node, (ast.Await, ast.Return, ast.Yield, ast.YieldFrom)):
             val = node.value
             if val is not None and _contains_name(val, container_name):
@@ -1102,16 +1143,19 @@ def _is_local_container_live(
 
 def _is_task_var_retained(
     var_name: str,
-    events: list[tuple[ast.AST, _LoopNode | None]],
+    events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]],
     *,
     start_idx: int,
     end_idx: int | None,
     mod: ModuleInfo,
     global_nonlocal: set[str],
     in_loop: bool,
+    origin_branch: _BranchPath = (),
 ) -> bool:
     window = events[start_idx:end_idx]
-    for node, _ in window:
+    for node, _, node_branch in window:
+        if _paths_mutually_exclusive(origin_branch, node_branch):
+            continue
         if isinstance(node, ast.Await):
             if _contains_name(node.value, var_name):
                 return True
@@ -1152,6 +1196,7 @@ def _is_task_var_retained(
                     start_idx=start_idx,
                     mod=mod,
                     global_nonlocal=global_nonlocal,
+                    origin_branch=origin_branch,
                 ):
                     return True
     return False
@@ -1467,9 +1512,9 @@ def _check_cancellation_block(
             continue
 
         if isinstance(node, try_types):
-            # AV009: return/break/continue inside finally
+            # AV009: return/break/continue inside finally (ignore break/continue for local loops).
             for fin_stmt in node.finalbody:
-                for inner in [fin_stmt, *_walk_own_scope(fin_stmt)]:
+                for inner in _walk_finally_control_flow(fin_stmt):
                     if isinstance(inner, (ast.Return, ast.Break, ast.Continue)):
                         kw = type(inner).__name__.lower()
                         _emit(
@@ -1728,3 +1773,23 @@ def _walk_own_scope(root: ast.AST) -> list[ast.AST]:
             continue
         stack.extend(ast.iter_child_nodes(current))
     return visited
+
+
+def _walk_finally_control_flow(stmt: ast.stmt) -> Iterator[ast.AST]:
+    """Yield Return/Yield and unenclosed Break/Continue nodes inside a `finally:` statement."""
+
+    def _walk(node: ast.AST, in_local_loop: bool) -> Iterator[ast.AST]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)) or (
+            isinstance(node, (ast.Break, ast.Continue)) and not in_local_loop
+        ):
+            yield node
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            for child in ast.iter_child_nodes(node):
+                yield from _walk(child, in_local_loop or child in node.body)
+            return
+        for child in ast.iter_child_nodes(node):
+            yield from _walk(child, in_local_loop)
+
+    yield from _walk(stmt, False)
