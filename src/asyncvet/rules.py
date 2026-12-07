@@ -1,4 +1,4 @@
-"""Static rule registry (`AV001` through `AV012`) and rule lookup helpers."""
+"""Static rule registry (`AV001` through `AV013`) and rule lookup helpers."""
 
 from __future__ import annotations
 
@@ -285,6 +285,35 @@ RULES: tuple[RuleSpec, ...] = (
         good_example=(
             "async def list_logs(root: Path) -> list[Path]:\n"
             "    return await asyncio.to_thread(lambda: list(root.rglob('*.log')))"
+        ),
+    ),
+    RuleSpec(
+        id="AV013",
+        name="sync-lock-held-across-await",
+        severity=Severity.ERROR,
+        category=Category.CONCURRENCY,
+        summary="Synchronous threading lock held across an `await`, `async with`, or `async for`.",
+        explanation=(
+            "Yielding to the event loop at an `await`, `async with`, or `async for` while "
+            "holding a synchronous `threading` lock (`Lock`, `RLock`, `Semaphore`, "
+            "`BoundedSemaphore`, `Condition`) lets another coroutine on the same event-loop "
+            "thread attempt to acquire the same lock and permanently deadlock the thread."
+        ),
+        bad_example=(
+            "class Cache:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._lock = threading.Lock()\n"
+            "    async def update(self) -> None:\n"
+            "        with self._lock:\n"
+            "            await refresh()"
+        ),
+        good_example=(
+            "class Cache:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._lock = asyncio.Lock()\n"
+            "    async def update(self) -> None:\n"
+            "        async with self._lock:\n"
+            "            await refresh()"
         ),
     ),
 )

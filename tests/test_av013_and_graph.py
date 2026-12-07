@@ -1,0 +1,281 @@
+"""Positive and negative TDD tests for AV013 and `asyncvet graph`."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from asyncvet.analyzer import analyze_paths
+from asyncvet.cli import main
+from asyncvet.config import AsyncVetConfig
+from asyncvet.models import AnalysisReport
+
+
+def _av013(report: AnalysisReport) -> list[str]:
+    return [d.symbol or "" for d in report.diagnostics if d.rule_id == "AV013"]
+
+
+def test_av013_positive_cases_with_stmt_and_acquire_release(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import threading
+from contextlib import asynccontextmanager
+
+MOD_RLOCK = threading.RLock()
+MOD_SEM = threading.BoundedSemaphore(2)
+MOD_COND = threading.Condition()
+
+@asynccontextmanager
+async def fake_cm():
+    yield 1
+
+async def fake_stream():
+    yield 1
+
+class Worker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    async def hold_attr_with(self) -> None:
+        with self._lock:
+            await asyncio.sleep(0)
+
+async def hold_local_and_inline_with() -> list[int]:
+    local_lock = threading.Lock()
+    with local_lock:
+        async with fake_cm():
+            pass
+    with threading.Semaphore(1):
+        async for _x in fake_stream():
+            pass
+    with MOD_RLOCK:
+        return [x async for x in fake_stream()]
+
+async def hold_explicit_acquire() -> None:
+    MOD_SEM.acquire()
+    try:
+        await asyncio.sleep(0)
+    finally:
+        MOD_SEM.release()
+
+async def hold_module_cond() -> None:
+    MOD_COND.acquire()
+    await asyncio.sleep(0)
+    MOD_COND.release()
+"""
+    )
+    av13 = _av013(report)
+    assert len(av13) == 6
+    assert "self._lock" in av13
+    assert "local_lock" in av13
+    assert "threading.Semaphore" in av13
+    assert "MOD_RLOCK" in av13
+    assert "MOD_SEM" in av13
+    assert "MOD_COND" in av13
+
+
+def test_av013_fires_even_when_av003_ignored_and_cache_parity(tmp_path: Path) -> None:
+    src = tmp_path / "deadlock.py"
+    src.write_text(
+        """
+import asyncio
+import threading
+
+LOCK = threading.Lock()
+
+async def f() -> None:
+    with LOCK:
+        await asyncio.sleep(0)
+""",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / ".cache"
+    cfg_cold = AsyncVetConfig(ignore=("AV003",), use_cache=False)
+    cfg_warm = AsyncVetConfig(ignore=("AV003",), use_cache=True, cache_dir=str(cache_dir))
+
+    r_cold = analyze_paths([src], config=cfg_cold, root=tmp_path)
+    r_prime = analyze_paths([src], config=cfg_warm, root=tmp_path)
+    r_warm = analyze_paths([src], config=cfg_warm, root=tmp_path)
+
+    assert [d.rule_id for d in r_cold.diagnostics] == ["AV013"]
+    assert [d.rule_id for d in r_prime.diagnostics] == ["AV013"]
+    assert [d.rule_id for d in r_warm.diagnostics] == ["AV013"]
+
+
+def test_av013_zero_false_positive_disambiguation(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import threading
+import anyio
+import trio
+
+MOD_LOCK = threading.Lock()
+
+class SafeWorker:
+    def __init__(self) -> None:
+        self._alock = asyncio.Lock()
+        self._tlock = threading.Lock()
+
+    async def use_asyncio_primitives(self) -> None:
+        async with self._alock:
+            await asyncio.sleep(0)
+        sem = asyncio.Semaphore(3)
+        async with sem:
+            await asyncio.sleep(0)
+        cond = asyncio.Condition()
+        async with cond:
+            await asyncio.sleep(0)
+
+    async def use_anyio_trio_locks(self) -> None:
+        alock = anyio.Lock()
+        async with alock:
+            await asyncio.sleep(0)
+        asem = anyio.Semaphore(2)
+        async with asem:
+            await asyncio.sleep(0)
+        tlock = trio.Lock()
+        async with tlock:
+            await asyncio.sleep(0)
+
+    async def release_strictly_before_await(self) -> int:
+        shared = 0
+        with self._tlock:
+            shared += 1
+        await asyncio.sleep(0)
+
+        MOD_LOCK.acquire()
+        try:
+            shared += 1
+        finally:
+            MOD_LOCK.release()
+        await asyncio.sleep(0)
+
+        MOD_LOCK.acquire()
+        shared += 1
+        MOD_LOCK.release()
+        await asyncio.sleep(0)
+        return shared
+
+    async def local_asyncio_lock_shadows_module_lock(self) -> None:
+        MOD_LOCK = asyncio.Lock()
+        async with MOD_LOCK:
+            await asyncio.sleep(0)
+
+    async def nested_async_def_not_awaited_while_holding(self) -> None:
+        with self._tlock:
+            async def deferred() -> None:
+                await asyncio.sleep(0)
+            _fn = deferred
+
+    async def inline_suppression(self) -> None:
+        with self._tlock:  # asyncvet: ignore[AV003]
+            await asyncio.sleep(0)  # asyncvet: ignore[AV013]
+
+def sync_function_with_lock() -> int:
+    with MOD_LOCK:
+        return 1
+"""
+    )
+    av13_diags = [d for d in report.diagnostics if d.rule_id == "AV013"]
+    assert av13_diags == []
+    # Also ensure local shadowing didn't trigger AV003 on `local_asyncio_lock_shadows_module_lock`.
+    av03_lines = {
+        d.location.line
+        for d in report.diagnostics
+        if d.rule_id == "AV003" and "shadows_module_lock" in d.enclosing_qualname
+    }
+    assert av03_lines == set()
+
+
+def test_cli_graph_ascii_mermaid_dot_all_and_empty(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "gateway.py").write_text(
+        """
+import requests
+
+def post_charge() -> int:
+    return requests.post("https://example.invalid/charge", timeout=5).status_code
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "service.py").write_text(
+        """
+from gateway import post_charge
+
+def charge() -> int:
+    return post_charge()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "api.py").write_text(
+        """
+import time
+from service import charge
+
+async def handle_order() -> int:
+    return charge()
+
+async def sleepy_endpoint() -> None:
+    time.sleep(0.1)
+""",
+        encoding="utf-8",
+    )
+
+    # ascii
+    capsys.readouterr()
+    assert main(["graph", str(tmp_path), "--format", "ascii"]) == 0
+    ascii_out = capsys.readouterr().out
+    assert "api.handle_order" in ascii_out
+    assert "service.charge" in ascii_out
+    assert "gateway.post_charge" in ascii_out
+    assert "requests.post" in ascii_out
+    assert "time.sleep" in ascii_out
+
+    # mermaid
+    capsys.readouterr()
+    assert main(["graph", str(tmp_path), "--format", "mermaid"]) == 0
+    mermaid_out = capsys.readouterr().out
+    assert mermaid_out.startswith("flowchart LR")
+    assert "api.handle_order" in mermaid_out
+    assert "requests.post" in mermaid_out
+    assert "-->" in mermaid_out
+
+    # dot + --output
+    dot_file = tmp_path / "out.dot"
+    assert main(["graph", str(tmp_path), "--format", "dot", "--output", str(dot_file)]) == 0
+    dot_out = dot_file.read_text(encoding="utf-8")
+    assert dot_out.startswith("digraph asyncvet_callgraph")
+    assert "->" in dot_out
+    assert "requests.post" in dot_out
+
+    # empty blocking graph
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "ok.py").write_text(
+        "def end() -> None:\n    pass\n\nasync def run() -> None:\n    end()\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert main(["graph", str(clean_dir), "--format", "ascii"]) == 0
+    assert "No blocking call chains found" in capsys.readouterr().out
+
+    capsys.readouterr()
+    assert main(["graph", str(clean_dir), "--format", "mermaid", "--all"]) == 0
+    all_mermaid = capsys.readouterr().out
+    assert all_mermaid.startswith("flowchart LR")
+    assert "ok.run" in all_mermaid
+    # Reserved Mermaid keyword `end` must never be emitted as a bare node ID `end[...]` or `--> end`
+    for line in all_mermaid.splitlines()[1:]:
+        assert not line.strip().startswith("end[")
+        assert not line.strip().endswith(" end")
+
+    assert main(["graph", str(tmp_path / "missing_dir")]) == 2

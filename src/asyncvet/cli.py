@@ -38,6 +38,14 @@ from asyncvet.formatters import (
     format_statistics_json,
     format_text,
 )
+from asyncvet.graph import (
+    build_blocking_graph,
+    build_full_graph,
+    render_graph_ascii,
+    render_graph_dot,
+    render_graph_mermaid,
+)
+from asyncvet.indexer import discover_python_files, index_project
 from asyncvet.models import Severity
 from asyncvet.rules import RULES, get_rule
 
@@ -220,6 +228,59 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Output diagnostic report as machine-readable JSON.",
+    )
+
+    # graph
+    graph_p = subparsers.add_parser(
+        "graph",
+        help="Visualize inter-procedural blocking chains or project call graphs.",
+    )
+    graph_p.add_argument(
+        "paths",
+        nargs="*",
+        default=None,
+        help="Files or directories to scan (default: config `include` or current directory).",
+    )
+    graph_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to asyncvet.toml or pyproject.toml.",
+    )
+    graph_p.add_argument(
+        "--format",
+        choices=("ascii", "mermaid", "dot"),
+        default="ascii",
+        help="Graph output format (default: ascii).",
+    )
+    graph_p.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_edges",
+        help="Render the full indexed project call graph (bounded) instead of blocking chains.",
+    )
+    graph_p.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        help="Maximum call-graph depth when tracing blocking chains.",
+    )
+    graph_p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write rendered graph to a file instead of stdout.",
+    )
+    graph_p.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help="Directory for incremental JSON index cache (default: .asyncvet_cache).",
+    )
+    graph_p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental JSON cache and force fresh AST parsing.",
     )
 
     return parser
@@ -631,6 +692,43 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if config_valid else 1
 
 
+def _cmd_graph(args: argparse.Namespace) -> int:
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
+        return 2
+    targets, config = resolved
+    config = _merge_cli_overrides(config, args, default_use_cache=True)
+
+    if len(targets) == 1:
+        first = targets[0].resolve()
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    resolved_targets = tuple(t.resolve() for t in targets)
+    files = discover_python_files(resolved_targets, project_root, config)
+    index = index_project(files, project_root, config)
+
+    graph = (
+        build_full_graph(index, config)
+        if getattr(args, "all_edges", False)
+        else build_blocking_graph(index, config)
+    )
+    if args.format == "mermaid":
+        rendered = render_graph_mermaid(graph)
+    elif args.format == "dot":
+        rendered = render_graph_dot(graph)
+    else:
+        rendered = render_graph_ascii(graph)
+
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    elif rendered:
+        print(rendered)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning POSIX exit code."""
     parser = _build_parser()
@@ -648,6 +746,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_init(args)
         if args.command == "doctor":
             return _cmd_doctor(args)
+        if args.command == "graph":
+            return _cmd_graph(args)
     except (ConfigError, BaselineError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

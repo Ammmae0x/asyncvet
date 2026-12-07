@@ -1,11 +1,11 @@
-"""Main static analysis pipeline running rules `AV001` through `AV012`."""
+"""Main static analysis pipeline running rules `AV001` through `AV013`."""
 
 from __future__ import annotations
 
 import ast
 import time
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from asyncvet.callgraph import (
@@ -518,12 +518,27 @@ def _check_sync_locks_and_iterators_and_tasks(
     for name, typ in fn.local_types.items():
         if typ in SYNC_LOCK_TYPES:
             sync_lock_vars.add(name)
-        elif typ in {"builtins.open", "io.open"}:
-            blocking_iter_vars.add(name)
+        else:
+            sync_lock_vars.discard(name)
     if cls_info is not None:
-        for attr, typ in cls_info.attr_types.items():
-            if typ in SYNC_LOCK_TYPES:
-                sync_lock_attrs.add(attr)
+        visited_cls: set[str] = set()
+        cls_queue: deque[str] = deque([cls_info.qualname])
+        while cls_queue:
+            cqual = cls_queue.popleft()
+            if cqual in visited_cls:
+                continue
+            visited_cls.add(cqual)
+            cobj = mod.classes.get(cqual)
+            if cobj is None:
+                continue
+            for attr, typ in cobj.attr_types.items():
+                if typ in SYNC_LOCK_TYPES:
+                    sync_lock_attrs.add(attr)
+            cls_queue.extend(cobj.bases)
+
+    for name, typ in fn.local_types.items():
+        if typ in {"builtins.open", "io.open"}:
+            blocking_iter_vars.add(name)
 
     def _is_sync_lock_expr(expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name) and expr.id in sync_lock_vars:
@@ -628,6 +643,15 @@ def _check_sync_locks_and_iterators_and_tasks(
                 raw_sink=raw_sink,
             )
 
+    _check_sync_lock_held_across_await(
+        diagnostics,
+        mod,
+        fn,
+        config,
+        is_sync_lock_expr=_is_sync_lock_expr,
+        occ_tracker=occ_tracker,
+        raw_sink=raw_sink,
+    )
     _check_dangling_tasks(
         diagnostics,
         mod,
@@ -636,6 +660,261 @@ def _check_sync_locks_and_iterators_and_tasks(
         occ_tracker=occ_tracker,
         raw_sink=raw_sink,
     )
+
+
+def _check_sync_lock_held_across_await(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+    *,
+    is_sync_lock_expr: Callable[[ast.AST], str | None],
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
+) -> None:
+    """Detect `await`, `async with`, or `async for` executed while holding a threading lock."""
+    if fn.node is None:
+        return
+    resolve_lock = is_sync_lock_expr
+    emitted: set[tuple[str, int, int]] = set()
+
+    def _emit_suspension(node: ast.AST, lock_name: str, action: str) -> None:
+        line = getattr(node, "lineno", fn.line)
+        col = getattr(node, "col_offset", 0) + 1
+        key = (lock_name, line, col)
+        if key in emitted:
+            return
+        emitted.add(key)
+        expr = extract_snippet(mod.lines, node, action)
+        _emit(
+            diagnostics,
+            rule_id="AV013",
+            mod=mod,
+            line=line,
+            col=col,
+            end_line=getattr(node, "end_lineno", None),
+            end_col=getattr(node, "end_col_offset", None),
+            message=(
+                f"Synchronous lock `{lock_name}` held across `{action}` in "
+                f"async function `{fn.name}` (deadlock risk)"
+            ),
+            symbol=lock_name,
+            suggestion=(
+                "Release the threading lock strictly before awaiting, or switch to `asyncio.Lock`."
+            ),
+            expression=expr,
+            config=config,
+            enclosing_qualname=fn.qualname,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
+        )
+
+    def _match_lock_method(expr: ast.AST, method: str) -> str | None:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == method
+        ):
+            res = resolve_lock(expr.func.value)
+            return str(res) if isinstance(res, str) else None
+        return None
+
+    def _scan_expr(
+        node: ast.AST,
+        with_locks: tuple[str, ...],
+        acquired: set[str],
+    ) -> set[str]:
+        """Inspect *node* for suspension points & explicit acquire/release, returning new state."""
+        cur_acquired = set(acquired)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return cur_acquired
+
+        if isinstance(node, ast.Await):
+            cur_acquired = _scan_expr(node.value, with_locks, cur_acquired)
+            for lock_name in dict.fromkeys([*with_locks, *sorted(cur_acquired)]):
+                _emit_suspension(node, lock_name, "await")
+            return cur_acquired
+
+        if isinstance(node, ast.comprehension):
+            cur_acquired = _scan_expr(node.iter, with_locks, cur_acquired)
+            if node.is_async:
+                for lock_name in dict.fromkeys([*with_locks, *sorted(cur_acquired)]):
+                    _emit_suspension(node.target, lock_name, "async for")
+            for elt in (node.target, *node.ifs):
+                cur_acquired = _scan_expr(elt, with_locks, cur_acquired)
+            return cur_acquired
+
+        if isinstance(node, ast.Call):
+            for child in node.args:
+                cur_acquired = _scan_expr(child, with_locks, cur_acquired)
+            for kw in node.keywords:
+                cur_acquired = _scan_expr(kw.value, with_locks, cur_acquired)
+            if isinstance(node.func, ast.Attribute) and not isinstance(node.func.value, ast.Name):
+                cur_acquired = _scan_expr(node.func.value, with_locks, cur_acquired)
+            acq = _match_lock_method(node, "acquire")
+            if acq is not None:
+                cur_acquired.add(acq)
+            rel = _match_lock_method(node, "release")
+            if rel is not None:
+                cur_acquired.discard(rel)
+            return cur_acquired
+
+        for sub_node in ast.iter_child_nodes(node):
+            cur_acquired = _scan_expr(sub_node, with_locks, cur_acquired)
+        return cur_acquired
+
+    def _scan_stmts(
+        stmts: Sequence[ast.stmt],
+        with_locks: tuple[str, ...],
+        acquired: set[str],
+    ) -> tuple[set[str], bool]:
+        """Walk *stmts*, returning `(exit_acquired_locks, terminates_always)`."""
+        cur = set(acquired)
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                if isinstance(stmt, ast.Return) and stmt.value is not None:
+                    cur = _scan_expr(stmt.value, with_locks, cur)
+                elif isinstance(stmt, ast.Raise):
+                    if stmt.exc is not None:
+                        cur = _scan_expr(stmt.exc, with_locks, cur)
+                    if stmt.cause is not None:
+                        cur = _scan_expr(stmt.cause, with_locks, cur)
+                return cur, True
+
+            if isinstance(stmt, ast.With):
+                inner_with = list(with_locks)
+                for item in stmt.items:
+                    cur = _scan_expr(item.context_expr, with_locks, cur)
+                    lock_name = resolve_lock(item.context_expr)
+                    if isinstance(lock_name, str):
+                        inner_with.append(lock_name)
+                cur, body_term = _scan_stmts(stmt.body, tuple(inner_with), cur)
+                if body_term:
+                    return cur, True
+                continue
+
+            if isinstance(stmt, ast.AsyncWith):
+                active_locks = list(dict.fromkeys([*with_locks, *sorted(cur)]))
+                for item in stmt.items:
+                    cur = _scan_expr(item.context_expr, with_locks, cur)
+                for lock_name in active_locks:
+                    _emit_suspension(stmt, lock_name, "async with")
+                cur, body_term = _scan_stmts(stmt.body, with_locks, cur)
+                if body_term:
+                    return cur, True
+                continue
+
+            if isinstance(stmt, ast.AsyncFor):
+                cur = _scan_expr(stmt.iter, with_locks, cur)
+                for lock_name in dict.fromkeys([*with_locks, *sorted(cur)]):
+                    _emit_suspension(stmt, lock_name, "async for")
+                body_after, _ = _scan_stmts(stmt.body, with_locks, cur)
+                else_after, _ = _scan_stmts(stmt.orelse, with_locks, body_after)
+                cur &= body_after
+                if stmt.orelse:
+                    cur &= else_after
+                continue
+
+            if isinstance(stmt, ast.If):
+                acq_test = _match_lock_method(stmt.test, "acquire")
+                if acq_test is None:
+                    cur = _scan_expr(stmt.test, with_locks, cur)
+                    body_start = set(cur)
+                else:
+                    body_start = set(cur)
+                    body_start.add(acq_test)
+                body_after, body_term = _scan_stmts(stmt.body, with_locks, body_start)
+                else_after, else_term = _scan_stmts(stmt.orelse, with_locks, set(cur))
+                if body_term and else_term:
+                    return set(), True
+                if body_term:
+                    cur = else_after
+                elif else_term:
+                    cur = body_after
+                else:
+                    cur = body_after & else_after
+                continue
+
+            if isinstance(stmt, (ast.For, ast.While)):
+                cur = _scan_expr(
+                    stmt.iter if isinstance(stmt, ast.For) else stmt.test,
+                    with_locks,
+                    cur,
+                )
+                body_after, _ = _scan_stmts(stmt.body, with_locks, set(cur))
+                else_after, _ = _scan_stmts(stmt.orelse, with_locks, set(cur))
+                cur = (cur & body_after) if stmt.body else cur
+                if stmt.orelse:
+                    cur &= else_after
+                continue
+
+            if isinstance(stmt, (ast.Try, ast.TryStar)):
+                body_after, body_term = _scan_stmts(stmt.body, with_locks, set(cur))
+                else_after, else_term = _scan_stmts(stmt.orelse, with_locks, set(body_after))
+                handler_results: list[tuple[set[str], bool]] = []
+                for handler in stmt.handlers:
+                    handler_results.append(_scan_stmts(handler.body, with_locks, set(cur)))
+
+                normal_exits: list[set[str]] = []
+                if not body_term:
+                    if stmt.orelse:
+                        if not else_term:
+                            normal_exits.append(else_after)
+                    else:
+                        normal_exits.append(body_after)
+                for h_after, h_term in handler_results:
+                    if not h_term:
+                        normal_exits.append(h_after)
+
+                if normal_exits:
+                    post_try = set(normal_exits[0])
+                    for branch_set in normal_exits[1:]:
+                        post_try &= branch_set
+                    all_term = False
+                else:
+                    # Run finally cleanup using locks held entering/exiting body for diagnostics.
+                    post_try = cur | body_after
+                    all_term = True
+
+                if stmt.finalbody:
+                    fin_start = set(post_try)
+                    if not all_term:
+                        # Include locks acquired before `finally:` if released inside `finally:`.
+                        fin_start |= body_after & cur
+                    fin_after, fin_term = _scan_stmts(stmt.finalbody, with_locks, fin_start)
+                    if fin_term or all_term:
+                        return fin_after, True
+                    cur = fin_after
+                elif all_term:
+                    return set(), True
+                else:
+                    cur = post_try
+                continue
+
+            if isinstance(stmt, ast.Match):
+                cur = _scan_expr(stmt.subject, with_locks, cur)
+                fallthroughs: list[set[str]] = []
+                for case in stmt.cases:
+                    c_after, c_term = _scan_stmts(case.body, with_locks, set(cur))
+                    if not c_term:
+                        fallthroughs.append(c_after)
+                if fallthroughs and len(fallthroughs) == len(stmt.cases):
+                    merged = set(fallthroughs[0])
+                    for branch_set in fallthroughs[1:]:
+                        merged &= branch_set
+                    cur = merged
+                elif not fallthroughs and stmt.cases:
+                    return set(), True
+                continue
+
+            # Leaf / simple statement (Expr, Assign, AnnAssign, AugAssign, Delete, Assert, ...)
+            for child in ast.iter_child_nodes(stmt):
+                cur = _scan_expr(child, with_locks, cur)
+        return cur, False
+
+    _scan_stmts(fn.node.body, (), set())
 
 
 def _check_blocking_for_iter(

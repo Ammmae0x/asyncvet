@@ -113,8 +113,9 @@ class GoodCache:
             await asyncio.sleep(0)
 """
     )
-    assert _rule_ids(report) == ["AV003"]
+    assert _rule_ids(report) == ["AV003", "AV013"]
     assert report.diagnostics[0].symbol == "self._lock"
+    assert report.diagnostics[1].symbol == "self._lock"
 
 
 def test_av003_module_level_rlock_acquire(
