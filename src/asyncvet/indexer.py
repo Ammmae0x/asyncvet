@@ -219,19 +219,24 @@ def _resolve_dotted(dotted: str, imports: dict[str, str], module_name: str) -> s
         return imports[dotted]
     if head in {"builtins", "time", "os", "io", "socket", "subprocess", "asyncio"}:
         return dotted
+    if dotted in {"open", "input"}:
+        return f"builtins.{dotted}"
     return f"{module_name}.{dotted}"
 
 
-def _resolve_relative_import(current_module: str, target: str | None, level: int) -> str:
+def _resolve_relative_import(
+    current_module: str,
+    target: str | None,
+    level: int,
+    *,
+    is_package_init: bool = False,
+) -> str:
     if level == 0:
         return target or ""
     parts = current_module.split(".") if current_module else []
-    # For a normal module `pkg.sub.mod`, level=1 drops `mod` -> `pkg.sub`.
-    drop = level
-    if len(parts) >= drop:
-        prefix = parts[:-drop]
-    else:
-        prefix = []
+    # In __init__.py, `from .foo import bar` (level=1) resolves relative to the package itself.
+    drop = max(level - 1, 0) if is_package_init else level
+    prefix = parts[: len(parts) - drop] if len(parts) >= drop else []
     if target:
         return ".".join([*prefix, target]) if prefix else target
     return ".".join(prefix)
@@ -633,7 +638,12 @@ def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:
                 bound = alias.asname or alias.name.split(".")[0]
                 mod.imports[bound] = alias.name if alias.asname else alias.name.split(".")[0]
         elif isinstance(stmt, ast.ImportFrom):
-            base_mod = _resolve_relative_import(mod.module_name, stmt.module, stmt.level)
+            base_mod = _resolve_relative_import(
+                mod.module_name,
+                stmt.module,
+                stmt.level,
+                is_package_init=(mod.file.name == "__init__.py"),
+            )
             for alias in stmt.names:
                 if alias.name == "*":
                     continue

@@ -318,8 +318,9 @@ class AsyncLoopGuard:
 
         try:
             if self._watchdog_task is not None:
-                # Allow the watchdog one loop turn to measure lag from the final sync block.
-                await asyncio.sleep(0)
+                # Sleep one watchdog interval so any expired watchdog tick executes first.
+                interval = max(min((self.config.max_lag_ms or 10.0) / 4000.0, 0.01), 0.002)
+                await asyncio.sleep(interval * 1.5)
                 self._watchdog_stop = True
                 self._watchdog_task.cancel()
                 await asyncio.gather(self._watchdog_task, return_exceptions=True)

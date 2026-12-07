@@ -394,14 +394,23 @@ def _check_sync_locks_and_iterators_and_tasks(
         return None
 
     for node in _walk_own_scope(fn.node):
-        # Track open() variables for AV012
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
             raw = expr_to_dotted(node.value.func)
-            if raw in {"open", "io.open"}:
+            if raw in {"open", "io.open", "builtins.open"}:
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         blocking_iter_vars.add(target.id)
         elif isinstance(node, ast.With):
+            for item in node.items:
+                if (
+                    isinstance(item.context_expr, ast.Call)
+                    and expr_to_dotted(item.context_expr.func) in {"open", "io.open", "builtins.open"}
+                    and isinstance(item.optional_vars, ast.Name)
+                ):
+                    blocking_iter_vars.add(item.optional_vars.id)
+
+    for node in _walk_own_scope(fn.node):
+        if isinstance(node, ast.With):
             for item in node.items:
                 lock_name = _is_sync_lock_expr(item.context_expr)
                 if lock_name is not None:
@@ -422,12 +431,6 @@ def _check_sync_locks_and_iterators_and_tasks(
                         expression=f"with {lock_name}",
                         config=config,
                     )
-                if (
-                    isinstance(item.context_expr, ast.Call)
-                    and expr_to_dotted(item.context_expr.func) in {"open", "io.open"}
-                    and isinstance(item.optional_vars, ast.Name)
-                ):
-                    blocking_iter_vars.add(item.optional_vars.id)
         elif isinstance(node, ast.Call):
             if (
                 isinstance(node.func, ast.Attribute)
@@ -675,7 +678,7 @@ def _check_cancellation_and_retries(
         if isinstance(node, ast.Try):
             # AV009: return/break/continue inside finally
             for fin_stmt in node.finalbody:
-                for inner in _walk_own_scope(fin_stmt):
+                for inner in [fin_stmt, *_walk_own_scope(fin_stmt)]:
                     if isinstance(inner, (ast.Return, ast.Break, ast.Continue)):
                         kw = type(inner).__name__.lower()
                         _emit(
@@ -742,7 +745,7 @@ def _check_cancellation_and_retries(
 
                 if catches_cancel and fn.is_async_generator:
                     for h_stmt in handler.body:
-                        for inner in _walk_own_scope(h_stmt):
+                        for inner in [h_stmt, *_walk_own_scope(h_stmt)]:
                             if isinstance(inner, (ast.Yield, ast.YieldFrom)):
                                 _emit(
                                     diagnostics,
@@ -764,7 +767,7 @@ def _check_cancellation_and_retries(
 
                 # AV008: recursive self-await inside except block
                 for h_stmt in handler.body:
-                    for inner in _walk_own_scope(h_stmt):
+                    for inner in [h_stmt, *_walk_own_scope(h_stmt)]:
                         if isinstance(inner, ast.Await) and isinstance(inner.value, ast.Call):
                             if _is_self_recursive_call(inner.value, fn):
                                 _emit(

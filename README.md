@@ -1,0 +1,168 @@
+# asyncvet
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](pyproject.toml)
+
+**Inter-procedural static call-graph analyzer and zero-config `pytest` runtime event-loop guard for async Python.**
+
+`asyncvet` catches the async production bugs that intra-procedural linters (`ruff`, `flake8-async`) and type checkers (`mypy`, `pyright`) miss:
+
+- **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains (`async def endpoint()` → `service.process()` → `gateway.charge()` → `requests.post(...)`), with exact hop-by-hop call paths.
+- **Sync locks in async code (`AV003`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file unawaited coroutines (`AV011`)**, and **blocking filesystem iterators (`AV012`)**.
+- **Runtime `pytest` event-loop guard (`pytest --asyncvet`)** that fails tests immediately when `time.sleep`, synchronous `open()`, blocking `socket.connect()`, `subprocess.run`, `sqlite3.connect()`, leaked background `Task`s, or excessive event-loop lag occur on the event-loop thread—while allowing `asyncio.to_thread()` and non-blocking `asyncio` I/O.
+
+---
+
+## Why `asyncvet`?
+
+| Capability | `ruff` (`ASYNC`) / `flake8-async` | `mypy` / `pyright` | `blockbuster` / `pyleak` | **`asyncvet`** |
+| :--- | :---: | :---: | :---: | :---: |
+| Direct blocking call (`AV001`) | Yes | No | Runtime only | **Yes (Static + Runtime)** |
+| **Multi-file transitive call graph (`AV002`)** | **No** | **No** | Runtime only | **Yes (with full call chain)** |
+| Thread locks in `async def` (`AV003`) | No | No | No | **Yes** |
+| Dangling / overwritten `create_task` (`AV005`) | Partial (`RUF006`) | No | `pyleak` (runtime) | **Yes (Static + Runtime)** |
+| Unbounded `asyncio.gather(*...)` (`AV006`) | No | No | No | **Yes** |
+| `CancelledError` / `finally` hazards (`AV007`, `AV009`, `AV010`) | Partial | No | No | **Yes** |
+| Recursive async retry stack growth (`AV008`) | No | No | No | **Yes** |
+| SARIF 2.1.0 `codeFlows` + deterministic baselines | No | No | No | **Yes** |
+| Runtime `pytest` plugin (0 dependencies) | No | No | Separate libs | **Yes (`pytest --asyncvet`)** |
+
+---
+
+## Installation
+
+`asyncvet` supports **Python 3.11+** with **zero runtime dependencies**.
+
+```bash
+# With uv
+uv add --dev asyncvet
+
+# Or with pip
+pip install asyncvet
+```
+
+*(Note: until the first PyPI release is published by the maintainer, install directly from source or GitHub release wheel: `pip install git+https://github.com/Ammmae0x/asyncvet.git`.)*
+
+---
+
+## Quick Start
+
+### 1. Static Analysis CLI
+
+```bash
+# Scan your project
+asyncvet check src/
+
+# Generate SARIF 2.1.0 with multi-hop codeFlows for GitHub Code Scanning
+asyncvet check src/ --format sarif --output asyncvet.sarif
+
+# Adopt incrementally on legacy codebases via a deterministic baseline
+asyncvet baseline src/ -o .asyncvet-baseline.json
+asyncvet check src/ --baseline .asyncvet-baseline.json
+
+# Inspect built-in rules
+asyncvet rules
+asyncvet explain AV002
+```
+
+Example output on a multi-file FastAPI service (`examples/fastapi_service/`):
+
+```text
+examples/fastapi_service/buggy_app.py:21:12: AV002 [error] Transitive blocking call `requests.post` reachable from `create_order` via `submit_payment`
+  21 |     return submit_payment(order_id, amount_cents)
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  call chain:
+    ├─▶ [async] buggy_app.create_order (examples/fastapi_service/buggy_app.py:21) ──▶ submit_payment(order_id, amount_cents)
+    ├─▶ [sync] legacy_billing.submit_payment (examples/fastapi_service/legacy_billing.py:13) ──▶ _send_gateway_request(payload)
+    └─▶ [blocking] requests.post (examples/fastapi_service/legacy_billing.py:8) ──▶ requests.post(...)
+  help: Use `httpx.AsyncClient` or `aiohttp.ClientSession` instead.
+```
+
+### 2. Zero-Config Runtime Guard in `pytest`
+
+`asyncvet` registers as a `pytest11` plugin automatically:
+
+```bash
+# Guard all async tests against blocking I/O and leaked background tasks
+pytest --asyncvet
+
+# Also enforce an event-loop scheduling lag budget of 25ms
+pytest --asyncvet --asyncvet-max-lag-ms=25
+```
+
+Or guard specific tests / scopes explicitly:
+
+```python
+import pytest
+from asyncvet import loop_guard
+
+@pytest.mark.asyncvet(max_lag_ms=20.0)
+async def test_webhook_handler() -> None:
+    ...
+
+async def test_targeted_scope() -> None:
+    async with loop_guard(check_task_leaks=True, max_lag_ms=15.0):
+        ...
+```
+
+---
+
+## Built-in Rules (`AV001`–`AV012`)
+
+| Rule ID | Name | Severity | Summary |
+| :--- | :--- | :--- | :--- |
+| `AV001` | `direct-blocking-call` | `error` | Blocking I/O, DNS, subprocess, sleep, or CPU call directly in `async def`. |
+| `AV002` | `transitive-blocking-call` | `error` | `async def` calls sync project helper(s) reaching a blocking operation. |
+| `AV003` | `sync-lock-in-async` | `error` | `threading.Lock`/`RLock`/`Semaphore`/`Condition` used in `async def`. |
+| `AV004` | `nested-event-loop-run` | `error` | `asyncio.run` / `run_until_complete` called directly or transitively from `async def`. |
+| `AV005` | `dangling-background-task` | `warning` | `create_task()` discarded, overwritten in loop, or unretained local reference. |
+| `AV006` | `unbounded-concurrency-gather` | `warning` | Dynamic `asyncio.gather(*...)` fan-out without a `Semaphore` or `CapacityLimiter`. |
+| `AV007` | `cancelled-error-swallowed` | `error` | `CancelledError` or `BaseException` caught in `async def` without re-raising. |
+| `AV008` | `recursive-async-retry` | `warning` | Self-recursive `await fn(...)` inside an `except` block (stack exhaustion risk). |
+| `AV009` | `return-in-async-finally` | `error` | `return`, `break`, or `continue` in async `finally` suppresses `CancelledError`. |
+| `AV010` | `yield-in-async-cancel-or-finally` | `error` | `yield` inside `finally` or `CancelledError` handler of an async generator. |
+| `AV011` | `unawaited-coroutine-call` | `error` | Project `async def` coroutine called without `await` or scheduling. |
+| `AV012` | `blocking-iterator-in-async` | `warning` | Synchronous `for` traversal over `os.walk`, `Path.rglob`, `glob`, or open files. |
+
+---
+
+## Configuration (`pyproject.toml` / `asyncvet.toml`)
+
+```toml
+[tool.asyncvet]
+max-depth = 8
+fail-on = "warning"
+extend-exclude = ["migrations", "scripts/one_off.py"]
+ignore = []
+extra-blocking-calls = ["legacy_sdk.sync_request"]
+safe-calls = ["custom_fast_helper"]
+offload-functions = ["my_app.concurrency.run_blocking"]
+per-file-ignores = { "tests/*" = ["AV001", "AV005"] }
+```
+
+Inline suppressions use tokenizer-aware comments (comments inside strings never suppress):
+
+```python
+legacy_call()  # asyncvet: ignore[AV001]
+```
+
+---
+
+## GitHub Actions Integration
+
+```yaml
+- uses: Ammmae0x/asyncvet@v0.1.0
+  with:
+    paths: src
+    format: sarif
+    output: asyncvet.sarif
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 Ammar Abdelfattah
