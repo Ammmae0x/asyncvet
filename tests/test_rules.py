@@ -189,6 +189,27 @@ async def good_cases() -> None:
     assert _rule_ids(report) == ["AV005", "AV005", "AV005"]
 
 
+def test_av001_resolves_client_bound_by_assignment_expression(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import httpx
+
+async def bad(url: str) -> None:
+    if (client := httpx.Client()):
+        client.get(url)
+
+async def good(url: str) -> None:
+    client = httpx.AsyncClient()
+    _factory = lambda: (client := httpx.Client())
+    await client.get(url)
+"""
+    )
+    assert _rule_ids(report) == ["AV001"]
+    assert report.diagnostics[0].symbol == "httpx.Client.get"
+
+
 def test_av006_unbounded_gather_vs_semaphore_and_fixed(
     analyze_source: Callable[..., AnalysisReport],
 ) -> None:
