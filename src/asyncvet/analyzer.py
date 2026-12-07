@@ -587,15 +587,20 @@ def _check_dangling_tasks(
                 for inner in _walk_own_scope(child):
                     loop_parent_map[id(inner)] = node
 
-    for node in _walk_own_scope(fn.node):
+    target: ast.expr
+    for node in _walk_own_scope(fn.node, skip_lambda_body=True):
+        if isinstance(node, ast.NamedExpr):
+            target = node.target
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        else:
+            continue
         if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
+            isinstance(target, ast.Name)
             and isinstance(node.value, ast.Call)
             and _is_dangling_call(node.value)
         ):
-            assigned_tasks.append((node.targets[0].id, node.value, loop_parent_map.get(id(node))))
+            assigned_tasks.append((target.id, node.value, loop_parent_map.get(id(node))))
 
     for var_name, call_node, enclosing_loop in assigned_tasks:
         search_root: ast.AST = enclosing_loop if enclosing_loop is not None else fn.node
@@ -849,7 +854,7 @@ def _is_self_recursive_call(call: ast.Call, fn: FunctionInfo) -> bool:
     )
 
 
-def _walk_own_scope(root: ast.AST) -> list[ast.AST]:
+def _walk_own_scope(root: ast.AST, *, skip_lambda_body: bool = False) -> list[ast.AST]:
     """Yield AST nodes within the current function scope without entering nested defs/classes."""
     visited: list[ast.AST] = []
     stack: list[ast.AST] = list(ast.iter_child_nodes(root))
@@ -857,6 +862,9 @@ def _walk_own_scope(root: ast.AST) -> list[ast.AST]:
         current = stack.pop()
         visited.append(current)
         if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if skip_lambda_body and isinstance(current, ast.Lambda):
+            stack.append(current.args)
             continue
         stack.extend(ast.iter_child_nodes(current))
     return visited

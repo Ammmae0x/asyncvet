@@ -349,6 +349,18 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 self._bind_target_type(target, inferred)
         self.generic_visit(node)
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self.visit(node.args)
+        outer_types = self.fn_info.local_types.copy()
+        self.visit(node.body)
+        self.fn_info.local_types = outer_types
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        inferred = self._infer_expr_type(node.value)
+        if inferred:
+            self._bind_target_type(node.target, inferred)
+        self.generic_visit(node)
+
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         inferred = _annotation_to_dotted(node.annotation)
         if inferred:

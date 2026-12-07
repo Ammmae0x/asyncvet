@@ -189,6 +189,54 @@ async def good_cases() -> None:
     assert _rule_ids(report) == ["AV005", "AV005", "AV005"]
 
 
+def test_av001_resolves_client_bound_by_assignment_expression(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import httpx
+
+async def bad(url: str) -> None:
+    if (client := httpx.Client()):
+        client.get(url)
+
+async def good(url: str) -> None:
+    client = httpx.AsyncClient()
+    factory = lambda: (client := httpx.Client())
+    await client.get(url)
+"""
+    )
+    assert _rule_ids(report) == ["AV001"]
+    assert report.diagnostics[0].symbol == "httpx.Client.get"
+
+
+def test_av005_checks_task_bound_by_assignment_expression(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+
+async def work() -> None:
+    await asyncio.sleep(0)
+
+async def discarded() -> None:
+    if (task := asyncio.create_task(work())):
+        task.add_done_callback(lambda _t: None)
+
+async def retained() -> None:
+    if (task := asyncio.create_task(work())):
+        await task
+
+async def separate_scope() -> None:
+    factory = lambda: (task := asyncio.create_task(work()))
+"""
+    )
+    assert _rule_ids(report) == ["AV005"]
+    assert "Task `task` is never awaited or retained" in report.diagnostics[0].message
+    assert report.diagnostics[0].message.endswith("in `discarded`")
+
+
 def test_av006_unbounded_gather_vs_semaphore_and_fixed(
     analyze_source: Callable[..., AnalysisReport],
 ) -> None:
