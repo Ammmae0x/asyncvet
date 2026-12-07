@@ -1,5 +1,6 @@
 # asyncvet
 
+[![PyPI version](https://img.shields.io/pypi/v/asyncvet.svg)](https://pypi.org/project/asyncvet/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](pyproject.toml)
@@ -35,14 +36,15 @@
 `asyncvet` supports **Python 3.11+** with **zero runtime dependencies**.
 
 ```bash
+# Run directly without installing
+uvx asyncvet check src/
+
 # With uv
 uv add --dev asyncvet
 
 # Or with pip
 pip install asyncvet
 ```
-
-*(Note: until the first PyPI release is published by the maintainer, install directly from source or GitHub release wheel: `pip install git+https://github.com/Ammmae0x/asyncvet.git`.)*
 
 ---
 
@@ -185,7 +187,7 @@ Add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/Ammmae0x/asyncvet
-    rev: v0.1.0
+    rev: v0.2.0
     hooks:
       - id: asyncvet
 ```
@@ -193,7 +195,7 @@ repos:
 ### GitHub Actions
 
 ```yaml
-- uses: Ammmae0x/asyncvet@v0.1.0
+- uses: Ammmae0x/asyncvet@v0.2.0
   with:
     paths: src
     format: sarif
@@ -229,4 +231,4 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/A
 
 ## License
 
-[MIT](LICENSE) © 2026 Ammar Abdelfattah
+Released under the [MIT License](LICENSE).
