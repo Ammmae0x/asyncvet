@@ -88,6 +88,49 @@ async def fetch(url: str) -> int:
     assert report.diagnostics == ()
 
 
+def test_av001_av002_pil_yaml_zipfile_and_tarfile_blocking_signatures(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import tarfile
+import zipfile
+import yaml
+from PIL import Image
+
+def parse_payload(raw: str) -> object:
+    return yaml.safe_load(raw)
+
+def extract_tar(path: str) -> None:
+    with tarfile.open(path) as tf:
+        tf.extractall("/tmp/out")
+
+async def bad_upload(archive_path: str, img_path: str, raw: str) -> object:
+    with zipfile.ZipFile(archive_path) as zf:
+        zf.extractall("/tmp/out")
+    _img = Image.open(img_path)
+    _unsafe = yaml.load(raw, Loader=yaml.SafeLoader)
+    extract_tar(archive_path)
+    return parse_payload(raw)
+
+async def good_upload(archive_path: str, img_path: str, raw: str) -> object:
+    await asyncio.to_thread(extract_tar, archive_path)
+    await asyncio.to_thread(zipfile.ZipFile, archive_path)
+    await asyncio.to_thread(Image.open, img_path)
+    return await asyncio.to_thread(yaml.safe_load, raw)
+"""
+    )
+    assert [(d.rule_id, d.symbol) for d in report.diagnostics] == [
+        ("AV001", "zipfile.ZipFile"),
+        ("AV001", "PIL.Image.open"),
+        ("AV001", "yaml.load"),
+        ("AV002", "tarfile.open"),
+        ("AV002", "yaml.safe_load"),
+    ]
+    assert all(d.suggestion and "asyncio.to_thread" in d.suggestion for d in report.diagnostics)
+
+
 def test_av003_sync_lock_in_async_and_asyncio_lock_clean(
     analyze_source: Callable[..., AnalysisReport],
 ) -> None:

@@ -298,6 +298,43 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "Offload via `await asyncio.to_thread(bcrypt.checkpw, ...)`.",
             "cpu",
         ),
+        # Media / Archives / Serialization
+        BlockingSignature(
+            "PIL.Image.open",
+            "performs synchronous disk I/O and image header decoding on the event loop",
+            "Offload image decoding via `await asyncio.to_thread(Image.open, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "zipfile.ZipFile",
+            "performs synchronous ZIP archive I/O on the event loop",
+            "Offload ZIP archive operations via `await asyncio.to_thread(...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "tarfile.open",
+            "performs synchronous tar archive I/O on the event loop",
+            "Offload tar archive operations via `await asyncio.to_thread(tarfile.open, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "tarfile.TarFile",
+            "performs synchronous tar archive I/O on the event loop",
+            "Offload tar archive operations via `await asyncio.to_thread(...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "yaml.safe_load",
+            "performs synchronous YAML parsing that can stall the event loop on large payloads",
+            "Offload YAML parsing via `await asyncio.to_thread(yaml.safe_load, ...)`.",
+            "cpu",
+        ),
+        BlockingSignature(
+            "yaml.load",
+            "performs synchronous YAML parsing that can stall the event loop on large payloads",
+            "Offload YAML parsing via `await asyncio.to_thread(yaml.safe_load, ...)`.",
+            "cpu",
+        ),
     ]
 
     for method in ("get", "post", "put", "patch", "delete", "head", "options", "request"):
