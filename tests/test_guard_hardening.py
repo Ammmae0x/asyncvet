@@ -118,7 +118,7 @@ async def test_cancellation_during_aenter_and_body_restores_patches() -> None:
     t = asyncio.create_task(body_cancel())
     await asyncio.sleep(0.01)
     t.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError):
         await t
 
     assert guard_mod._PATCH_REFCOUNT == 0
@@ -129,7 +129,7 @@ async def test_cancellation_during_aenter_and_body_restores_patches() -> None:
     g = loop_guard(max_lag_ms=50.0)
     enter_task = asyncio.create_task(g.__aenter__())
     enter_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError):
         await enter_task
 
     assert guard_mod._PATCH_REFCOUNT == 0
@@ -323,7 +323,7 @@ async def test_cancellation_under_overlapping_guards() -> None:
     t_b = asyncio.create_task(task_b())
     await asyncio.gather(a_entered.wait(), b_entered.wait())
     t_a.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError):
         await t_a
     await t_b
     assert guard_mod._PATCH_REFCOUNT == 0

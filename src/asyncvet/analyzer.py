@@ -1010,6 +1010,174 @@ def _contains_name(node: ast.AST, target: str) -> bool:
     return any(isinstance(n, ast.Name) and n.id == target for n in ast.walk(node))
 
 
+def _match_holder_test(test: ast.expr, holders: set[str]) -> str | None:
+    if isinstance(test, ast.Name) and test.id in holders:
+        return test.id
+    if (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id in holders
+        and len(test.ops) == 1
+        and len(test.comparators) == 1
+        and isinstance(test.ops[0], ast.IsNot)
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    ):
+        return test.left.id
+    if (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Constant)
+        and test.left.value is None
+        and len(test.ops) == 1
+        and len(test.comparators) == 1
+        and isinstance(test.ops[0], ast.IsNot)
+        and isinstance(test.comparators[0], ast.Name)
+        and test.comparators[0].id in holders
+    ):
+        return test.comparators[0].id
+    return None
+
+
+def _block_always_raises_holder(stmts: list[ast.stmt], holders: set[str]) -> bool:
+    """Return True if every execution path through *stmts* raises one of *holders*."""
+    if not stmts:
+        return False
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            return stmt.exc is None or (isinstance(stmt.exc, ast.Name) and stmt.exc.id in holders)
+        if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+            return False
+        if isinstance(stmt, ast.If):
+            if (
+                stmt.orelse
+                and _block_always_raises_holder(stmt.body, holders)
+                and _block_always_raises_holder(stmt.orelse, holders)
+            ):
+                return True
+            if _contains_early_exit(stmt):
+                return False
+            continue
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
+            body_ok = _block_always_raises_holder(stmt.body, holders)
+            handlers_ok = all(_block_always_raises_holder(h.body, holders) for h in stmt.handlers)
+            if body_ok and handlers_ok:
+                return True
+            if _contains_early_exit(stmt):
+                return False
+            continue
+        if _contains_early_exit(stmt):
+            return False
+    return False
+
+
+def _stmt_can_exit_outer_flow(stmt: ast.stmt) -> bool:
+    """Return True if *stmt* may execute Return, or Break/Continue targeting an enclosing block."""
+    stack: list[tuple[ast.AST, bool]] = [(stmt, False)]
+    while stack:
+        cur, in_inner_loop = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.Return):
+            return True
+        if not in_inner_loop and isinstance(cur, (ast.Break, ast.Continue)):
+            return True
+        next_in_loop = in_inner_loop or isinstance(cur, (ast.For, ast.AsyncFor, ast.While))
+        for child in ast.iter_child_nodes(cur):
+            stack.append((child, next_in_loop))
+    return False
+
+
+def _is_deferred_reraise_guaranteed(
+    handler: ast.ExceptHandler,
+    trailing_slices: tuple[list[ast.stmt], ...],
+) -> bool:
+    """Return True if *handler* unconditionally saves its exception and guarantees re-raise."""
+    if any(_stmt_can_exit_outer_flow(s) for s in handler.body):
+        return False
+
+    aliases: set[str] = {handler.name} if handler.name else set()
+    if not aliases:
+        return False
+
+    # Inspect only sequential top-level statements inside the handler body.
+    for h_stmt in handler.body:
+        if isinstance(h_stmt, ast.Assign) and len(h_stmt.targets) == 1:
+            tgt = h_stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                if isinstance(h_stmt.value, ast.Name) and h_stmt.value.id in aliases:
+                    aliases.add(tgt.id)
+                elif tgt.id in aliases:
+                    aliases.discard(tgt.id)
+        elif isinstance(h_stmt, ast.AnnAssign) and isinstance(h_stmt.target, ast.Name):
+            if (
+                h_stmt.value is not None
+                and isinstance(h_stmt.value, ast.Name)
+                and h_stmt.value.id in aliases
+            ):
+                aliases.add(h_stmt.target.id)
+            elif h_stmt.target.id in aliases:
+                aliases.discard(h_stmt.target.id)
+
+    outer_holders = aliases - ({handler.name} if handler.name else set())
+    if not outer_holders:
+        return False
+
+    for block in trailing_slices:
+        for stmt in block:
+            if (
+                isinstance(stmt, ast.Raise)
+                and isinstance(stmt.exc, ast.Name)
+                and stmt.exc.id in outer_holders
+            ):
+                return True
+            if (
+                isinstance(stmt, ast.If)
+                and _match_holder_test(stmt.test, outer_holders) is not None
+                and _block_always_raises_holder(stmt.body, outer_holders)
+            ):
+                return True
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id in outer_holders:
+                        outer_holders.discard(tgt.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                outer_holders.discard(stmt.target.id)
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        outer_holders.discard(tgt.id)
+            if not outer_holders or _stmt_can_exit_outer_flow(stmt):
+                return False
+    return False
+
+
+def _suppress_cancels_arg(expr: ast.expr, mod: ModuleInfo) -> str | None:
+    if not isinstance(expr, ast.Call):
+        return None
+    raw = expr_to_dotted(expr.func)
+    if not raw:
+        return None
+    resolved = _resolve_dotted_in_mod(raw, mod)
+    if resolved != "contextlib.suppress":
+        return None
+    for arg in expr.args:
+        arg_dotted = expr_to_dotted(arg)
+        if not arg_dotted:
+            continue
+        arg_res = _resolve_dotted_in_mod(arg_dotted, mod)
+        if arg_dotted in {
+            "BaseException",
+            "CancelledError",
+            "asyncio.CancelledError",
+        } or arg_res in {
+            "BaseException",
+            "asyncio.CancelledError",
+            "asyncio.exceptions.CancelledError",
+        }:
+            return arg_dotted
+    return None
+
+
 def _check_cancellation_and_retries(
     diagnostics: list[Diagnostic],
     mod: ModuleInfo,
@@ -1018,8 +1186,73 @@ def _check_cancellation_and_retries(
     *,
     scope_nodes: list[ast.AST],
 ) -> None:
+    _ = scope_nodes
+    _check_cancellation_block(diagnostics, list(fn.node.body), mod, fn, config, trailing_slices=())
+
+
+def _check_cancellation_block(
+    diagnostics: list[Diagnostic],
+    stmts: list[ast.stmt],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+    *,
+    trailing_slices: tuple[list[ast.stmt], ...],
+) -> None:
     try_types = (ast.Try, ast.TryStar)
-    for node in scope_nodes:
+    for idx, node in enumerate(stmts):
+        after = stmts[idx + 1 :]
+        next_trailing = (after, *trailing_slices) if after else trailing_slices
+
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                bad_exc = _suppress_cancels_arg(item.context_expr, mod)
+                if bad_exc is not None:
+                    _emit(
+                        diagnostics,
+                        rule_id="AV007",
+                        mod=mod,
+                        line=item.context_expr.lineno,
+                        col=item.context_expr.col_offset + 1,
+                        end_line=getattr(item.context_expr, "end_lineno", None),
+                        end_col=getattr(item.context_expr, "end_col_offset", None),
+                        message=(
+                            f"Async handler `{fn.name}` suppresses `{bad_exc}` via "
+                            "`contextlib.suppress`, breaking task cancellation"
+                        ),
+                        symbol=bad_exc,
+                        suggestion="Do not suppress `CancelledError` or `BaseException`.",
+                        expression=extract_snippet(mod.lines, item.context_expr, "suppress(...)"),
+                        config=config,
+                    )
+            _check_cancellation_block(
+                diagnostics, node.body, mod, fn, config, trailing_slices=next_trailing
+            )
+            continue
+
+        if isinstance(node, ast.If):
+            _check_cancellation_block(
+                diagnostics, node.body, mod, fn, config, trailing_slices=next_trailing
+            )
+            _check_cancellation_block(
+                diagnostics, node.orelse, mod, fn, config, trailing_slices=next_trailing
+            )
+            continue
+
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            _check_cancellation_block(diagnostics, node.body, mod, fn, config, trailing_slices=())
+            _check_cancellation_block(
+                diagnostics, node.orelse, mod, fn, config, trailing_slices=next_trailing
+            )
+            continue
+
+        if isinstance(node, ast.Match):
+            for case in node.cases:
+                _check_cancellation_block(
+                    diagnostics, case.body, mod, fn, config, trailing_slices=next_trailing
+                )
+            continue
+
         if isinstance(node, try_types):
             # AV009: return/break/continue inside finally
             for fin_stmt in node.finalbody:
@@ -1064,7 +1297,11 @@ def _check_cancellation_and_retries(
 
             for handler in node.handlers:
                 catches_cancel = _handler_catches_cancellation(handler, mod)
-                if catches_cancel and not _block_always_terminates_by_raise(handler.body):
+                if (
+                    catches_cancel
+                    and not _block_always_terminates_by_raise(handler.body)
+                    and not _is_deferred_reraise_guaranteed(handler, next_trailing)
+                ):
                     exc_label = (
                         extract_snippet(mod.lines, handler.type, "CancelledError")
                         if handler.type
@@ -1140,6 +1377,20 @@ def _check_cancellation_and_retries(
                                 ),
                                 config=config,
                             )
+
+                _check_cancellation_block(
+                    diagnostics, handler.body, mod, fn, config, trailing_slices=next_trailing
+                )
+
+            _check_cancellation_block(
+                diagnostics, node.body, mod, fn, config, trailing_slices=next_trailing
+            )
+            _check_cancellation_block(
+                diagnostics, node.orelse, mod, fn, config, trailing_slices=next_trailing
+            )
+            _check_cancellation_block(
+                diagnostics, node.finalbody, mod, fn, config, trailing_slices=()
+            )
 
 
 def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -> bool:
