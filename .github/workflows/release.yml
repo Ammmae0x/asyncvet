@@ -92,4 +92,6 @@ jobs:
         with:
           name: release-dist
           path: dist/
+      - name: Remove non-distribution checksum file before PyPI upload
+        run: rm -f dist/SHA256SUMS.txt
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
