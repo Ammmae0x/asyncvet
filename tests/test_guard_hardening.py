@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import concurrent.futures
 import contextlib
 import sqlite3
@@ -215,3 +216,200 @@ def test_pytest_plugin_class_methods_parametrize_and_negative_lag(
     bad_flag = pytester.runpytest("--asyncvet", "--asyncvet-max-lag-ms=-5")
     assert bad_flag.ret == pytest.ExitCode.USAGE_ERROR
     assert "--asyncvet-max-lag-ms must be non-negative" in bad_flag.stderr.str()
+
+
+async def test_out_of_order_concurrent_and_same_context_guard_exit(tmp_path: Path) -> None:
+    orig_sleep = time.sleep
+    orig_open = builtins.open
+    f = tmp_path / "probe.txt"
+
+    a_entered = asyncio.Event()
+    b_entered = asyncio.Event()
+    a_exited = asyncio.Event()
+
+    async def task_a() -> None:
+        async with loop_guard(block_io=True):
+            a_entered.set()
+            await b_entered.wait()
+        a_exited.set()
+
+    async def task_b() -> None:
+        await a_entered.wait()
+        async with loop_guard(block_io=True):
+            b_entered.set()
+            await a_exited.wait()
+            assert guard_mod._PATCH_REFCOUNT == 1
+            with pytest.raises(BlockingCallError):
+                time.sleep(0.001)
+            with pytest.raises(BlockingCallError), open(f, "w", encoding="utf-8") as fh:
+                fh.write("blocked")
+
+    await asyncio.gather(task_a(), task_b())
+    assert guard_mod._PATCH_REFCOUNT == 0
+    assert time.sleep is orig_sleep
+    assert builtins.open is orig_open
+
+    # Same-context out-of-order manual exit must keep the remaining active guard in _CURRENT_GUARDS!
+    g1 = loop_guard(block_io=True)
+    g2 = loop_guard(block_io=True)
+    g1.__enter__()
+    g2.__enter__()
+    try:
+        g1.__exit__(None, None, None)
+        with pytest.raises(BlockingCallError):
+            time.sleep(0.001)
+    finally:
+        g2.__exit__(None, None, None)
+
+    assert guard_mod._PATCH_REFCOUNT == 0
+    assert time.sleep is orig_sleep
+
+
+async def test_overlapping_guards_distinct_configs_and_watchdog_isolation(tmp_path: Path) -> None:
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    b_entered = asyncio.Event()
+    a_exited = asyncio.Event()
+
+    async def task_a() -> None:
+        async with loop_guard(check_task_leaks=True, allow_paths=(str(dir_a),)):
+            await b_entered.wait()
+            with open(dir_a / "a.txt", "w", encoding="utf-8") as fh:
+                fh.write("a")
+            with (
+                pytest.raises(BlockingCallError),
+                open(dir_b / "x.txt", "w", encoding="utf-8") as fh,
+            ):
+                fh.write("nope")
+        # Exiting task_a must NOT treat task_b's asyncvet-lag-watchdog as a leaked task!
+        a_exited.set()
+
+    async def task_b() -> None:
+        async with loop_guard(check_task_leaks=True, max_lag_ms=200.0, allow_paths=(str(dir_b),)):
+            b_entered.set()
+            await a_exited.wait()
+            with open(dir_b / "b.txt", "w", encoding="utf-8") as fh:
+                fh.write("b")
+            with (
+                pytest.raises(BlockingCallError),
+                open(dir_a / "y.txt", "w", encoding="utf-8") as fh,
+            ):
+                fh.write("nope")
+
+    await asyncio.gather(task_a(), task_b())
+    assert guard_mod._PATCH_REFCOUNT == 0
+
+
+async def test_cancellation_under_overlapping_guards() -> None:
+    orig_sleep = time.sleep
+    b_entered = asyncio.Event()
+    a_entered = asyncio.Event()
+
+    async def task_a() -> None:
+        async with loop_guard(max_lag_ms=50.0, check_task_leaks=True):
+            a_entered.set()
+            await asyncio.sleep(1.0)
+
+    async def task_b() -> None:
+        async with loop_guard(block_io=True):
+            b_entered.set()
+            await asyncio.sleep(0.03)
+            with pytest.raises(BlockingCallError):
+                time.sleep(0.001)
+
+    t_a = asyncio.create_task(task_a())
+    t_b = asyncio.create_task(task_b())
+    await asyncio.gather(a_entered.wait(), b_entered.wait())
+    t_a.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await t_a
+    await t_b
+    assert guard_mod._PATCH_REFCOUNT == 0
+    assert time.sleep is orig_sleep
+
+
+async def test_monkeypatch_installed_during_active_guard_restores_cleanly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    orig_sleep = time.sleep
+    orig_open = builtins.open
+    called: list[str] = []
+
+    def fake_sleep(_secs: float) -> None:
+        called.append("sleep")
+
+    def fake_open(*_args: object, **_kwargs: object) -> object:
+        called.append("open")
+        return contextlib.nullcontext()
+
+    # Simulates fixture setup inside --asyncvet test wrapper where teardown runs AFTER guard exit.
+    async with loop_guard(block_io=True):
+        monkeypatch.setattr(time, "sleep", fake_sleep)
+        monkeypatch.setattr(builtins, "open", fake_open)
+        time.sleep(0.0)
+        with open(tmp_path / "ignored.txt", encoding="utf-8"):
+            pass
+
+    assert called == ["sleep", "open"]
+    # Fixture teardown runs monkeypatch.undo() AFTER __aexit__.
+    monkeypatch.undo()
+
+    # Unguarded calls and a subsequent guarded block must NOT RecursionError or KeyError!
+    time.sleep(0.0)
+    probe = tmp_path / "after.txt"
+    with open(probe, "w", encoding="utf-8") as fh:
+        fh.write("ok")
+    assert probe.read_text(encoding="utf-8") == "ok"
+
+    async with loop_guard(block_io=True):
+        with pytest.raises(BlockingCallError):
+            time.sleep(0.001)
+
+    assert guard_mod._PATCH_REFCOUNT == 0
+    assert time.sleep is orig_sleep
+    assert builtins.open is orig_open
+
+
+def test_multithreaded_concurrent_guard_teardown_vs_worker_open_and_sleep(tmp_path: Path) -> None:
+    errors: list[BaseException] = []
+    stop = threading.Event()
+    worker_file = tmp_path / "worker_stress.txt"
+
+    def guard_churner() -> None:
+        async def _main() -> None:
+            for _ in range(50):
+                async with loop_guard(block_io=True, check_task_leaks=False):
+                    await asyncio.sleep(0)
+
+        try:
+            asyncio.run(_main())
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def offload_runner() -> None:
+        def _blocking() -> None:
+            time.sleep(0.0005)
+            with open(worker_file, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+
+        async def _main() -> None:
+            while not stop.is_set():
+                await asyncio.to_thread(_blocking)
+
+        try:
+            asyncio.run(_main())
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=guard_churner)
+    t2 = threading.Thread(target=offload_runner)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert not errors
+    assert guard_mod._PATCH_REFCOUNT == 0

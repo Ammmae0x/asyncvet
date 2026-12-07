@@ -16,7 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Real-world corpus validation harness (`scripts/benchmark_corpus.py`) and benchmark report (`docs/REAL_WORLD_VALIDATION.md`) covering `starlette`, `httpx`, `aiosqlite`, and `mcp-python-sdk`.
 
 ### Fixed
-- Eliminated `AV005` false positives on CPython strong-reference sets and false negatives when tasks were passed to `logger.info` / `print` / `weakref` / arbitrary helpers or overwritten directly inside loops.
+- Eliminated `AV005` false positives on CPython strong-reference sets and deferred `lambda` walrus (`:=`) scopes, and fixed false negatives when tasks were passed to `logger.info` / `print` / `weakref` / arbitrary helpers or overwritten directly inside loops.
+- Hardened `AsyncLoopGuard` against out-of-order same-context exits, concurrent `asyncvet-lag-watchdog` false `TaskLeakError` triggers, inner `pytest.monkeypatch` teardown recursion, and multi-threaded patch teardown races; rejected booleans (`true`/`false`) as integers and invalid UTF-8 bytes cleanly in TOML configuration loading.
 - Fixed `AV006` false positives on non-`asyncio` `.gather(...)` methods, small bounded `range(<=20)` comprehensions, and limiters referenced inside nested functions.
 - Fixed `AV007` false negatives where an early `return` inside an `except BaseException:` block appeared before a trailing `raise`.
 - Fixed `AV004` false positives on user-defined methods named `run_forever` or `run_until_complete` outside `asyncio` event loops.

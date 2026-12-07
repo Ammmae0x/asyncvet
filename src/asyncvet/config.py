@@ -198,7 +198,12 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         exclude = tuple(dict.fromkeys([*exclude, *extend_exclude]))
 
     max_depth_raw = raw.get("max-depth", DEFAULT_MAX_DEPTH)
-    if not isinstance(max_depth_raw, int) or max_depth_raw < 0 or max_depth_raw > 64:
+    if (
+        isinstance(max_depth_raw, bool)
+        or not isinstance(max_depth_raw, int)
+        or max_depth_raw < 0
+        or max_depth_raw > 64
+    ):
         raise ConfigError("Configuration key 'max-depth' must be an integer between 0 and 64.")
 
     fail_on_raw = raw.get("fail-on", Severity.WARNING.value)
@@ -214,7 +219,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         ) from exc
 
     max_size_raw = raw.get("max-file-size-bytes", DEFAULT_MAX_FILE_SIZE_BYTES)
-    if not isinstance(max_size_raw, int) or max_size_raw <= 0:
+    if isinstance(max_size_raw, bool) or not isinstance(max_size_raw, int) or max_size_raw <= 0:
         raise ConfigError("Configuration key 'max-file-size-bytes' must be a positive integer.")
 
     return AsyncVetConfig(
@@ -247,7 +252,7 @@ def find_config_file(start: Path) -> Path | None:
         if pyproject.is_file():
             try:
                 data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            except (OSError, tomllib.TOMLDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
                 raise ConfigError(f"Failed to parse {pyproject}: {exc}") from exc
             tool = data.get("tool")
             if isinstance(tool, dict) and "asyncvet" in tool:
@@ -266,7 +271,7 @@ def load_config(start: Path, config_path: Path | None = None) -> AsyncVetConfig:
 
     try:
         data = tomllib.loads(target.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Failed to read configuration {target}: {exc}") from exc
 
     if target.name == "pyproject.toml":

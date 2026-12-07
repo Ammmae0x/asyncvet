@@ -659,7 +659,7 @@ def _collect_scope_events_ordered(
 
     def _visit(node: ast.AST, loop: _LoopNode | None) -> None:
         if node is not root and isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
         ):
             return
         events.append((node, loop))

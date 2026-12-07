@@ -45,8 +45,8 @@ Primary optimization drivers verified via `cProfile`:
 - **`starlette/starlette` (36 files, 519 functions)**: `0` diagnostics (`0` false positives).
 - **`httpx/httpx` + `httpx/tests` (60 files, 1,092 functions)**: `0` diagnostics (`0` false positives).
 - **`mcp-python-sdk/src` (136 files, 1,107 functions)**: **`2` diagnostics (`AV008`)**, `0` false positives:
-  - `src/mcp/client/streamable_http.py:603` (`AV008`): `await self._handle_reconnection(...)` called recursively inside `except httpx2.SSEError:`. (Note: bounded by `attempt + 1` retry limit at runtime, though structurally recursive rather than iterative.)
-  - `src/mcp/client/streamable_http.py:607` (`AV008`): `await self._handle_reconnection(...)` called recursively inside `except Exception:`.
+  - `src/mcp/client/streamable_http.py:603` (`AV008`): `await self._handle_reconnection(...)` called recursively inside `except httpx2.SSEError:` (`attempt + 1`). While consecutive exception retries are capped at `MAX_RECONNECTION_ATTEMPTS = 2` (line `548`), successful SSE stream reconnects reset the attempt counter (`attempt = 0` at line `596`) via another recursive self-call, so long-lived sessions across repeated disconnects/errors still grow the Python call stack instead of using an iterative `while` loop (contrast `start_get_stream` at line `230`).
+  - `src/mcp/client/streamable_http.py:607` (`AV008`): `await self._handle_reconnection(...)` called recursively inside `except Exception:` (`attempt + 1`).
 
 ### Examples & Test Suites (Precision Improvements + Observed Edge Cases)
 

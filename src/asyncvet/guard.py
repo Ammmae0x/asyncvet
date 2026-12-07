@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import builtins
-import contextlib
 import io
 import socket
 import sqlite3
@@ -12,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -57,10 +56,40 @@ class GuardViolation:
 _GUARD_LOCK = threading.RLock()
 _PATCH_REFCOUNT = 0
 _SAVED_ORIGINALS: dict[str, Any] = {}
+_FALLBACK_ORIGINALS: dict[str, Any] = {
+    "time.sleep": time.sleep,
+    "builtins.open": builtins.open,
+    "io.open": io.open,
+    "socket.socket.connect": socket.socket.connect,
+    "subprocess.run": subprocess.run,
+    "subprocess.call": subprocess.call,
+    "subprocess.check_call": subprocess.check_call,
+    "subprocess.check_output": subprocess.check_output,
+    "subprocess.Popen.communicate": subprocess.Popen.communicate,
+    "subprocess.Popen.wait": subprocess.Popen.wait,
+    "sqlite3.connect": sqlite3.connect,
+}
+_WATCHDOG_TASKS: set[asyncio.Task[Any]] = set()
 _CURRENT_GUARDS: ContextVar[tuple[AsyncLoopGuard, ...]] = ContextVar(
     "asyncvet_current_guards", default=()
 )
 _IN_HOOK = threading.local()
+
+
+def _discard_watchdog(task: asyncio.Task[Any]) -> None:
+    with _GUARD_LOCK:
+        _WATCHDOG_TASKS.discard(task)
+
+
+def _register_watchdog(task: asyncio.Task[Any]) -> None:
+    with _GUARD_LOCK:
+        _WATCHDOG_TASKS.add(task)
+    task.add_done_callback(_discard_watchdog)
+
+
+def _snapshot_watchdogs() -> set[asyncio.Task[Any]]:
+    with _GUARD_LOCK:
+        return set(_WATCHDOG_TASKS)
 
 
 def _current_guard() -> AsyncLoopGuard | None:
@@ -127,7 +156,7 @@ def _guarded_sleep(secs: float) -> None:
             "use `await asyncio.sleep(...)` or `await asyncio.to_thread(...)`.",
             exc_type=BlockingCallError,
         )
-    orig = _SAVED_ORIGINALS.get("time.sleep", time.sleep)
+    orig = _get_original("time.sleep")
     orig(secs)
 
 
@@ -149,7 +178,7 @@ def _guarded_open_factory(key: str) -> Any:
                     "offload with `await asyncio.to_thread(...)`.",
                     exc_type=BlockingCallError,
                 )
-        orig = _SAVED_ORIGINALS[key]
+        orig = _get_original(key)
         return orig(file, *args, **kwargs)
 
     return _guarded_open
@@ -167,7 +196,7 @@ def _guarded_socket_connect(self: socket.socket, address: Any) -> Any:
                 "asyncio event-loop thread.",
                 exc_type=BlockingCallError,
             )
-    orig = _SAVED_ORIGINALS["socket.socket.connect"]
+    orig = _get_original("socket.socket.connect")
     return orig(self, address)
 
 
@@ -181,7 +210,7 @@ def _guarded_subprocess_factory(key: str) -> Any:
                 "use `await asyncio.create_subprocess_exec(...)`.",
                 exc_type=BlockingCallError,
             )
-        orig = _SAVED_ORIGINALS[key]
+        orig = _get_original(key)
         return orig(*args, **kwargs)
 
     return _wrapper
@@ -196,7 +225,7 @@ def _guarded_sqlite_connect(*args: Any, **kwargs: Any) -> Any:
             "use `aiosqlite` or `await asyncio.to_thread(...)`.",
             exc_type=BlockingCallError,
         )
-    orig = _SAVED_ORIGINALS["sqlite3.connect"]
+    orig = _get_original("sqlite3.connect")
     return orig(*args, **kwargs)
 
 
@@ -209,38 +238,41 @@ _PATCHED_CHECK_OUTPUT = _guarded_subprocess_factory("subprocess.check_output")
 _PATCHED_POPEN_COMM = _guarded_subprocess_factory("subprocess.Popen.communicate")
 _PATCHED_POPEN_WAIT = _guarded_subprocess_factory("subprocess.Popen.wait")
 
+_PATCH_TARGETS: dict[str, tuple[Any, str, Any]] = {
+    "time.sleep": (time, "sleep", _guarded_sleep),
+    "builtins.open": (builtins, "open", _PATCHED_OPEN),
+    "io.open": (io, "open", _PATCHED_IO_OPEN),
+    "socket.socket.connect": (socket.socket, "connect", _guarded_socket_connect),
+    "subprocess.run": (subprocess, "run", _PATCHED_RUN),
+    "subprocess.call": (subprocess, "call", _PATCHED_CALL),
+    "subprocess.check_call": (subprocess, "check_call", _PATCHED_CHECK_CALL),
+    "subprocess.check_output": (subprocess, "check_output", _PATCHED_CHECK_OUTPUT),
+    "subprocess.Popen.communicate": (subprocess.Popen, "communicate", _PATCHED_POPEN_COMM),
+    "subprocess.Popen.wait": (subprocess.Popen, "wait", _PATCHED_POPEN_WAIT),
+    "sqlite3.connect": (sqlite3, "connect", _guarded_sqlite_connect),
+}
+
+
+def _get_original(key: str) -> Any:
+    with _GUARD_LOCK:
+        if _PATCH_REFCOUNT > 0 and key in _SAVED_ORIGINALS:
+            return _SAVED_ORIGINALS[key]
+        fallback = _FALLBACK_ORIGINALS[key]
+        obj, attr, wrapper = _PATCH_TARGETS[key]
+        if getattr(obj, attr) is wrapper:
+            setattr(obj, attr, fallback)
+        return fallback
+
 
 def _install_patches() -> None:
     global _PATCH_REFCOUNT
     with _GUARD_LOCK:
         if _PATCH_REFCOUNT == 0:
             _SAVED_ORIGINALS.clear()
-            _SAVED_ORIGINALS.update(
-                {
-                    "time.sleep": time.sleep,
-                    "builtins.open": builtins.open,
-                    "io.open": io.open,
-                    "socket.socket.connect": socket.socket.connect,
-                    "subprocess.run": subprocess.run,
-                    "subprocess.call": subprocess.call,
-                    "subprocess.check_call": subprocess.check_call,
-                    "subprocess.check_output": subprocess.check_output,
-                    "subprocess.Popen.communicate": subprocess.Popen.communicate,
-                    "subprocess.Popen.wait": subprocess.Popen.wait,
-                    "sqlite3.connect": sqlite3.connect,
-                }
-            )
-            time.sleep = _guarded_sleep  # type: ignore[assignment]
-            builtins.open = _PATCHED_OPEN
-            io.open = _PATCHED_IO_OPEN
-            socket.socket.connect = _guarded_socket_connect  # type: ignore[method-assign,assignment]
-            subprocess.run = _PATCHED_RUN
-            subprocess.call = _PATCHED_CALL
-            subprocess.check_call = _PATCHED_CHECK_CALL
-            subprocess.check_output = _PATCHED_CHECK_OUTPUT
-            subprocess.Popen.communicate = _PATCHED_POPEN_COMM  # type: ignore[method-assign]
-            subprocess.Popen.wait = _PATCHED_POPEN_WAIT  # type: ignore[method-assign]
-            sqlite3.connect = _guarded_sqlite_connect
+            for key, (obj, attr, wrapper) in _PATCH_TARGETS.items():
+                current = getattr(obj, attr)
+                _SAVED_ORIGINALS[key] = _FALLBACK_ORIGINALS[key] if current is wrapper else current
+                setattr(obj, attr, wrapper)
         _PATCH_REFCOUNT += 1
 
 
@@ -250,17 +282,10 @@ def _uninstall_patches() -> None:
         if _PATCH_REFCOUNT > 0:
             _PATCH_REFCOUNT -= 1
         if _PATCH_REFCOUNT == 0 and _SAVED_ORIGINALS:
-            time.sleep = _SAVED_ORIGINALS["time.sleep"]
-            builtins.open = _SAVED_ORIGINALS["builtins.open"]
-            io.open = _SAVED_ORIGINALS["io.open"]
-            socket.socket.connect = _SAVED_ORIGINALS["socket.socket.connect"]  # type: ignore[method-assign]
-            subprocess.run = _SAVED_ORIGINALS["subprocess.run"]
-            subprocess.call = _SAVED_ORIGINALS["subprocess.call"]
-            subprocess.check_call = _SAVED_ORIGINALS["subprocess.check_call"]
-            subprocess.check_output = _SAVED_ORIGINALS["subprocess.check_output"]
-            subprocess.Popen.communicate = _SAVED_ORIGINALS["subprocess.Popen.communicate"]  # type: ignore[method-assign]
-            subprocess.Popen.wait = _SAVED_ORIGINALS["subprocess.Popen.wait"]  # type: ignore[method-assign]
-            sqlite3.connect = _SAVED_ORIGINALS["sqlite3.connect"]
+            for key, (obj, attr, wrapper) in _PATCH_TARGETS.items():
+                saved = _SAVED_ORIGINALS.get(key)
+                if saved is not None and getattr(obj, attr) is wrapper:
+                    setattr(obj, attr, saved)
             _SAVED_ORIGINALS.clear()
 
 
@@ -276,7 +301,6 @@ class AsyncLoopGuard:
         self._active = False
         self._thread_id: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._ctx_token: Token[tuple[AsyncLoopGuard, ...]] | None = None
         self._initial_tasks: set[asyncio.Task[Any]] = set()
         self._watchdog_task: asyncio.Task[None] | None = None
         self._watchdog_stop = False
@@ -300,16 +324,14 @@ class AsyncLoopGuard:
         self._active = True
         with _GUARD_LOCK:
             _install_patches()
-        self._ctx_token = _CURRENT_GUARDS.set((*_CURRENT_GUARDS.get(), self))
+        _CURRENT_GUARDS.set((*_CURRENT_GUARDS.get(), self))
 
     def _deactivate_sync(self) -> None:
         if not self._active:
             return
         self._active = False
-        if self._ctx_token is not None:
-            with contextlib.suppress(ValueError):
-                _CURRENT_GUARDS.reset(self._ctx_token)
-            self._ctx_token = None
+        remaining = tuple(g for g in _CURRENT_GUARDS.get() if g is not self and g._active)
+        _CURRENT_GUARDS.set(remaining)
         with _GUARD_LOCK:
             _uninstall_patches()
 
@@ -333,6 +355,7 @@ class AsyncLoopGuard:
                     self._run_lag_watchdog(self.config.max_lag_ms),
                     name="asyncvet-lag-watchdog",
                 )
+                _register_watchdog(self._watchdog_task)
                 # Let the watchdog schedule its first sleep before user code runs.
                 await asyncio.sleep(0)
         except BaseException:
@@ -376,10 +399,11 @@ class AsyncLoopGuard:
             if exc_type is None and self.config.check_task_leaks and self._loop is not None:
                 await asyncio.sleep(0)
                 current = set(asyncio.all_tasks(self._loop))
+                watchdogs = _snapshot_watchdogs()
                 leaked = [
                     task
                     for task in (current - self._initial_tasks)
-                    if task is not self._watchdog_task and not task.done()
+                    if task is not self._watchdog_task and task not in watchdogs and not task.done()
                 ]
                 if leaked:
                     names = ", ".join(task.get_name() for task in leaked)
