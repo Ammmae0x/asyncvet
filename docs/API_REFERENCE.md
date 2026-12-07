@@ -91,4 +91,4 @@ for diag in report.diagnostics:
 ## Configuration & Known Limitations
 
 - Both `asyncvet.toml` / `.asyncvet.toml` and `[tool.asyncvet]` validate keys strictly; unknown keys raise `ConfigError` (exit code `2`).
-- Static AST analysis does not trace third-party `site-packages`, unannotated dynamic dispatch (`Protocol` / `getattr`), or arbitrary runtime task aliasing. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for measured precision and explicit boundaries.
+- Static AST analysis does not trace third-party `site-packages`, unannotated dynamic dispatch or computed `getattr` calls, or arbitrary runtime task aliasing. `AV002` and `AV004` consider a bounded set of project-local implementations for typed Protocol and ABC receivers. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for measured precision and explicit boundaries.

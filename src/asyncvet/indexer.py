@@ -29,6 +29,7 @@ class CallSite:
     is_returned: bool = False
     receiver_var: str | None = None
     method_name: str | None = None
+    receiver_type: str | None = None
 
 
 @dataclass(slots=True)
@@ -50,6 +51,7 @@ class FunctionInfo:
     calls: list[CallSite] = field(default_factory=list)
     local_types: dict[str, str] = field(default_factory=dict)
     has_async_limiter: bool = False
+    is_abstract: bool = False
 
 
 @dataclass(slots=True)
@@ -63,6 +65,8 @@ class ClassInfo:
     methods: dict[str, str] = field(default_factory=dict)  # method_name -> func_qualname
     attr_types: dict[str, str] = field(default_factory=dict)  # attr_name -> qualified type
     has_async_limiter: bool = False
+    is_protocol: bool = False
+    is_abc: bool = False
 
 
 @dataclass(slots=True)
@@ -88,7 +92,7 @@ class ModuleInfo:
 
 @dataclass(slots=True)
 class ProjectIndex:
-    """Complete read-only AST index across all scanned files."""
+    """AST facts for all scanned files, with a cache for inferred interface targets."""
 
     root: Path
     modules: dict[str, ModuleInfo] = field(default_factory=dict)
@@ -96,6 +100,7 @@ class ProjectIndex:
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     parse_errors: list[tuple[Path, str]] = field(default_factory=list)
     files_scanned: int = 0
+    interface_dispatch: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
 
 
 def _module_name_for_path(file_path: Path, root: Path) -> str:
@@ -544,10 +549,19 @@ class _FunctionBodyCollector(ast.NodeVisitor):
 
         receiver_var: str | None = None
         method_name: str | None = None
+        receiver_type: str | None = None
         if isinstance(node.func, ast.Attribute):
             method_name = node.func.attr
             if isinstance(node.func.value, ast.Name):
                 receiver_var = node.func.value.id
+                receiver_type = self.fn_info.local_types.get(receiver_var)
+            elif (
+                self.class_info is not None
+                and isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id in {"self", "cls"}
+            ):
+                receiver_type = self.class_info.attr_types.get(node.func.value.attr)
 
         snippet = extract_snippet(self.module.lines, node, raw)
 
@@ -568,6 +582,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 is_returned=id(node) in self._returned_calls,
                 receiver_var=receiver_var,
                 method_name=method_name,
+                receiver_type=receiver_type,
             )
         )
         self.generic_visit(node)
@@ -800,6 +815,14 @@ def _register_class(mod: ModuleInfo, index: ProjectIndex, cls_node: ast.ClassDef
         module_name=mod.module_name,
         bases=tuple(bases),
         has_async_limiter=_check_limiter_reference(cls_node, mod.imports),
+        is_protocol=any(b in {"typing.Protocol", "typing_extensions.Protocol"} for b in bases),
+        is_abc="abc.ABC" in bases
+        or any(
+            kw.arg == "metaclass"
+            and (name := expr_to_dotted(kw.value))
+            and _resolve_dotted(name, mod.imports, mod.module_name) == "abc.ABCMeta"
+            for kw in cls_node.keywords
+        ),
     )
 
     for item in cls_node.body:
@@ -852,6 +875,11 @@ def _register_function(
         is_async_context_manager=is_async and _has_async_cm_decorator(node, mod.imports),
         class_qualname=class_qual,
         node=node,
+        is_abstract=any(
+            (name := expr_to_dotted(decorator))
+            and _resolve_dotted(name, mod.imports, mod.module_name) == "abc.abstractmethod"
+            for decorator in node.decorator_list
+        ),
     )
     mod.functions.append(fn_info)
     index.functions[qualname] = fn_info

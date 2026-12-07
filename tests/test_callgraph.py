@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from asyncvet.analyzer import analyze_paths
+from asyncvet.callgraph import resolve_project_callees
 from asyncvet.config import AsyncVetConfig
+from asyncvet.indexer import index_project
 
 
 def test_multi_file_four_hop_transitive_blocking_chain(tmp_path: Path) -> None:
@@ -205,3 +207,176 @@ def test_sibling_script_imports_from_parent_root(tmp_path: Path) -> None:
     report = analyze_paths([sub / "app.py", sub / "billing.py"], root=tmp_path)
     assert [d.rule_id for d in report.diagnostics] == ["AV002"]
     assert report.diagnostics[0].symbol == "requests.post"
+
+
+def test_protocol_dispatch_requires_a_provider_with_the_full_method_shape(tmp_path: Path) -> None:
+    (tmp_path / "contracts.py").write_text(
+        """
+from typing import Protocol as Interface
+
+class Store(Interface):
+    def save(self) -> None: ...
+    def ready(self, key: str) -> bool: ...
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "providers.py").write_text(
+        """
+import time
+
+class Ready:
+    def ready(self, key: str) -> bool:
+        return True
+
+class SlowStore(Ready):
+    def save(self) -> None:
+        time.sleep(0)
+
+class SafeStore(Ready):
+    def save(self) -> None:
+        pass
+
+class Unrelated:
+    def save(self) -> None:
+        time.sleep(0)
+
+class Incompatible(Ready):
+    def save(self, destination: str) -> None:
+        time.sleep(0)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "entry.py").write_text(
+        """
+from contracts import Store
+
+async def run(store: Store) -> None:
+    store.save()
+""",
+        encoding="utf-8",
+    )
+
+    report = analyze_paths([tmp_path], root=tmp_path)
+    assert [d.rule_id for d in report.diagnostics] == ["AV002"]
+    assert report.diagnostics[0].symbol == "time.sleep"
+    assert report.diagnostics[0].call_chain[-1].location.line == 10
+
+
+def test_abc_dispatch_is_nominal_concrete_and_respects_max_depth(tmp_path: Path) -> None:
+    (tmp_path / "contracts.py").write_text(
+        """
+from abc import ABC, abstractmethod
+
+class Store(ABC):
+    @abstractmethod
+    def save(self) -> None: ...
+
+    @abstractmethod
+    def ready(self) -> bool: ...
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "providers.py").write_text(
+        """
+import asyncio
+from contracts import Store
+
+async def work() -> None:
+    pass
+
+def loop() -> None:
+    asyncio.run(work())
+
+class Intermediate(Store):
+    def save(self) -> None:
+        loop()
+
+class Actual(Intermediate):
+    def ready(self) -> bool:
+        return True
+
+class Safe(Store):
+    def ready(self) -> bool:
+        return True
+
+    def save(self) -> None:
+        pass
+
+class Unrelated:
+    def ready(self) -> bool:
+        return True
+
+    def save(self) -> None:
+        asyncio.run(work())
+
+class NotConcrete(Store):
+    def save(self) -> None:
+        asyncio.run(work())
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "entry.py").write_text(
+        """
+from contracts import Store
+
+class Runner:
+    store: Store
+
+    async def run(self) -> None:
+        self.store.save()
+""",
+        encoding="utf-8",
+    )
+
+    shallow = analyze_paths([tmp_path], config=AsyncVetConfig(max_depth=1), root=tmp_path)
+    assert shallow.diagnostics == ()
+
+    deep = analyze_paths([tmp_path], config=AsyncVetConfig(max_depth=2), root=tmp_path)
+    assert [d.rule_id for d in deep.diagnostics] == ["AV004"]
+    assert deep.diagnostics[0].call_chain[-1].location.line == 9
+
+
+def test_interface_dispatch_is_stable_and_bounded(tmp_path: Path) -> None:
+    fixture = tmp_path / "providers.py"
+    fixture.write_text(
+        """from typing import Protocol
+
+class Store(Protocol):
+    def save(self) -> None: ...
+
+async def run(store: Store) -> None:
+    store.save()
+
+async def explicit_class_call(store: Store) -> None:
+    Store.save(store)
+
+store: Store
+
+async def untyped_shadow(store) -> None:
+    store.save()
+
+"""
+        + "\n".join(
+            f"class Provider{i:02}:\n    def save(self) -> None: pass\n"
+            for i in reversed(range(20))
+        ),
+        encoding="utf-8",
+    )
+    index = index_project([fixture], tmp_path, AsyncVetConfig())
+
+    typed_call = index.functions["providers.run"].calls[0]
+    assert [
+        fn.qualname for fn in resolve_project_callees(typed_call, index, expand_interfaces=True)
+    ] == [
+        "providers.Store.save",
+        *(f"providers.Provider{i:02}.save" for i in range(16)),
+    ]
+    explicit_call = index.functions["providers.explicit_class_call"].calls[0]
+    assert [
+        fn.qualname for fn in resolve_project_callees(explicit_call, index, expand_interfaces=True)
+    ] == ["providers.Store.save"]
+
+    untyped_call = index.functions["providers.untyped_shadow"].calls[0]
+    assert [
+        fn.qualname for fn in resolve_project_callees(untyped_call, index, expand_interfaces=True)
+    ] == ["providers.Store.save"]

@@ -74,7 +74,7 @@ flowchart LR
 ## Explicit Limitations
 
 - **Task Lifetime (`AV005`)**: Static analysis inspects local bindings, loop overwrites, collections, `TaskGroup` managers, and `add_done_callback(discard)` patterns within the enclosing scope; arbitrary cross-module heap aliasing cannot be proven statically.
-- **Dynamic Dispatch**: Unannotated `Protocol` methods, metaclasses, and computed `getattr` targets are outside static call-graph guarantees.
+- **Dynamic Dispatch (`AV002`, `AV004`)**: For a typed project-local receiver, the call graph considers subclasses that implement the abstract methods of an ABC, or classes whose declared members and callable shapes match a protocol. This is a static approximation, not a type checker. Expansion is limited to 16 distinct targets in qualified-name order and simple project-local inheritance chains (up to 32 classes); external implementations, multiple inheritance, unannotated dispatch, and computed `getattr` targets are not expanded.
 - **Runtime Guard Pre-Bound References**: `AsyncLoopGuard` dynamically saves and restores active stdlib module attributes; callables imported by value (`from time import sleep`) before guard activation bypass module-attribute patches.
 
 ---

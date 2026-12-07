@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from asyncvet.indexer import CallSite, FunctionInfo, ProjectIndex
+from asyncvet.indexer import CallSite, ClassInfo, FunctionInfo, ProjectIndex, expr_to_dotted
 from asyncvet.models import CallHop, Location
 from asyncvet.signatures import (
     BLOCKING_SIGNATURES,
@@ -79,8 +79,120 @@ def is_nested_loop_call(call: CallSite, index: ProjectIndex | None = None) -> st
     return None
 
 
-def resolve_project_callees(call: CallSite, index: ProjectIndex) -> list[FunctionInfo]:
-    """Resolve *call* against project-indexed functions and inherited methods."""
+_MAX_INTERFACE_TARGETS = 16
+_MAX_INTERFACE_ANCESTORS = 32
+_INTERFACE_BASES = {
+    "abc.ABC",
+    "builtins.object",
+    "typing.Generic",
+    "typing.Protocol",
+    "typing_extensions.Protocol",
+}
+
+
+def _simple_lineage(cls: ClassInfo, index: ProjectIndex) -> list[ClassInfo]:
+    """Return a bounded, known single-inheritance chain, or no proof of a lineage."""
+    lineage: list[ClassInfo] = []
+    seen: set[str] = set()
+    while cls.qualname not in seen and len(lineage) < _MAX_INTERFACE_ANCESTORS:
+        lineage.append(cls)
+        seen.add(cls.qualname)
+        bases = [
+            b
+            for b in cls.bases
+            if b not in _INTERFACE_BASES
+            and not (b == f"{cls.module_name}.object" and b not in index.classes)
+        ]
+        if not bases:
+            return lineage
+        if len(bases) != 1 or bases[0] not in index.classes:
+            break
+        cls = index.classes[bases[0]]
+    return []
+
+
+def _members(lineage: list[ClassInfo]) -> tuple[dict[str, str], set[str]]:
+    methods: dict[str, str] = {}
+    attributes: set[str] = set()
+    for cls in reversed(lineage):
+        for name in cls.attr_types:
+            methods.pop(name, None)
+        methods.update(cls.methods)
+        attributes.update(cls.attr_types)
+        attributes.difference_update(cls.methods)
+    return methods, attributes
+
+
+def _method_shape(fn: FunctionInfo) -> tuple[object, ...]:
+    """Approximate structural compatibility without type inference or runtime imports."""
+    args = fn.node.args
+    decorators = {expr_to_dotted(d) for d in fn.node.decorator_list}
+    binding = next((d for d in ("staticmethod", "classmethod", "property") if d in decorators), "")
+    positional = args.args[1:] if not args.posonlyargs and binding != "staticmethod" else args.args
+    return (
+        fn.is_async,
+        binding,
+        len(args.posonlyargs),
+        tuple(arg.arg for arg in positional),
+        len(args.defaults),
+        bool(args.vararg),
+        tuple(
+            (arg.arg, default is None)
+            for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+        ),
+        bool(args.kwarg),
+    )
+
+
+def _interface_targets(cls: ClassInfo, method: str, index: ProjectIndex) -> tuple[str, ...]:
+    key = (cls.qualname, method)
+    if key in index.interface_dispatch:
+        return index.interface_dispatch[key]
+
+    lineage = _simple_lineage(cls, index)
+    required, attributes = _members(lineage)
+    nominal = any(base.is_abc for base in lineage) and (
+        cls.is_abc or any(index.functions[name].is_abstract for name in required.values())
+    )
+    if method not in required or not (cls.is_protocol or nominal):
+        index.interface_dispatch[key] = ()
+        return ()
+
+    targets: dict[str, None] = {}
+    shapes = {name: _method_shape(index.functions[qual]) for name, qual in required.items()}
+    for name in sorted(index.classes):
+        candidate = index.classes[name]
+        if candidate is cls or candidate.is_protocol:
+            continue
+        chain = _simple_lineage(candidate, index)
+        if not chain or (nominal and all(base is not cls for base in chain)):
+            continue
+        methods, candidate_attributes = _members(chain)
+        if method not in methods or any(
+            index.functions[qual].is_abstract for qual in methods.values()
+        ):
+            continue
+        if cls.is_protocol and (
+            not attributes.issubset(candidate_attributes)
+            or any(
+                member not in methods or _method_shape(index.functions[methods[member]]) != shape
+                for member, shape in shapes.items()
+            )
+        ):
+            continue
+        targets[methods[method]] = None
+        if len(targets) == _MAX_INTERFACE_TARGETS:
+            break
+
+    result = tuple(targets)
+    index.interface_dispatch[key] = result
+    return result
+
+
+def resolve_project_callees(
+    call: CallSite, index: ProjectIndex, *, expand_interfaces: bool = False
+) -> list[FunctionInfo]:
+    """Resolve a project call, optionally expanding a typed receiver for AV002/AV004."""
     if call.is_offloaded:
         return []
 
@@ -118,6 +230,13 @@ def resolve_project_callees(call: CallSite, index: ProjectIndex) -> list[Functio
                         seen.add(fn.qualname)
                         matches.append(fn)
                 base_queue.extend(base_cls.bases)
+    if expand_interfaces and call.method_name and call.receiver_type:
+        cls = index.classes.get(call.receiver_type)
+        if cls is not None:
+            for target in _interface_targets(cls, call.method_name, index):
+                if target not in seen:
+                    seen.add(target)
+                    matches.append(index.functions[target])
     return matches
 
 
@@ -145,7 +264,9 @@ def find_transitive_blocking_calls(
 
             # Only trace synchronous project helpers (async calls need `await` and stay async).
             direct_sync_targets = [
-                fn for fn in resolve_project_callees(entry_call, index) if not fn.is_async
+                fn
+                for fn in resolve_project_callees(entry_call, index, expand_interfaces=True)
+                if not fn.is_async
             ]
             if not direct_sync_targets:
                 continue
@@ -249,7 +370,7 @@ def find_transitive_blocking_calls(
                         continue
 
                     if depth < max_depth:
-                        for next_fn in resolve_project_callees(call, index):
+                        for next_fn in resolve_project_callees(call, index, expand_interfaces=True):
                             if next_fn.is_async or next_fn.qualname in visited:
                                 continue
                             visited.add(next_fn.qualname)
