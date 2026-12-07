@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from asyncvet import guard as guard_mod
-from asyncvet.guard import BlockingCallError, loop_guard
+from asyncvet.guard import BlockingCallError, TaskLeakError, loop_guard
 
 
 async def test_guard_35_task_concurrency_cancellation_and_offload_storm(tmp_path: Path) -> None:
@@ -105,3 +105,54 @@ def test_guard_4_thread_concurrent_event_loop_storm(tmp_path: Path) -> None:
     assert not guard_mod._WATCHDOG_TASKS
     for key, (obj, attr, _wrap) in guard_mod._PATCH_TARGETS.items():
         assert getattr(obj, attr) is before[key]
+
+
+async def test_guard_task_leak_ignores_concurrent_sibling_tasks_but_catches_descendants() -> None:
+    entered = asyncio.Event()
+    sib_created = asyncio.Event()
+    allow_sib_finish = asyncio.Event()
+    siblings: list[asyncio.Task[None]] = []
+
+    async def sibling_job() -> None:
+        await allow_sib_finish.wait()
+
+    async def task_a() -> None:
+        async with loop_guard(check_task_leaks=True):
+            entered.set()
+            await sib_created.wait()
+
+    async def task_b() -> None:
+        await entered.wait()
+        sib = asyncio.create_task(sibling_job())
+        siblings.append(sib)
+        sib_created.set()
+        await sib
+
+    async def release_sib() -> None:
+        await sib_created.wait()
+        await asyncio.sleep(0.02)
+        allow_sib_finish.set()
+
+    await asyncio.gather(task_a(), task_b(), release_sib())
+    assert siblings
+    assert all(not s.cancelled() for s in siblings)
+
+    # Descendant/grandchild task spawned inside guard MUST still trigger TaskLeakError.
+    grandchildren: list[asyncio.Task[None]] = []
+    child_spawned = asyncio.Event()
+
+    async def grandchild_coro() -> None:
+        await asyncio.sleep(10)
+
+    async def child_spawner() -> None:
+        gc = asyncio.create_task(grandchild_coro())
+        grandchildren.append(gc)
+        child_spawned.set()
+
+    with pytest.raises(TaskLeakError):
+        async with loop_guard(check_task_leaks=True):
+            await asyncio.create_task(child_spawner())
+            await child_spawned.wait()
+
+    assert grandchildren
+    assert grandchildren[0].cancelled() or grandchildren[0].done()

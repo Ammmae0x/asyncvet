@@ -68,6 +68,7 @@ _FALLBACK_ORIGINALS: dict[str, Any] = {
     "subprocess.Popen.communicate": subprocess.Popen.communicate,
     "subprocess.Popen.wait": subprocess.Popen.wait,
     "sqlite3.connect": sqlite3.connect,
+    "asyncio.BaseEventLoop.create_task": asyncio.BaseEventLoop.create_task,
 }
 _WATCHDOG_TASKS: set[asyncio.Task[Any]] = set()
 _CURRENT_GUARDS: ContextVar[tuple[AsyncLoopGuard, ...]] = ContextVar(
@@ -229,6 +230,21 @@ def _guarded_sqlite_connect(*args: Any, **kwargs: Any) -> Any:
     return orig(*args, **kwargs)
 
 
+def _guarded_create_task(
+    self_loop: asyncio.BaseEventLoop,
+    coro: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> asyncio.Task[Any]:
+    orig = _get_original("asyncio.BaseEventLoop.create_task")
+    task: asyncio.Task[Any] = orig(self_loop, coro, *args, **kwargs)
+    if not getattr(_IN_HOOK, "active", False):
+        for guard in _CURRENT_GUARDS.get():
+            if guard._active and guard._loop is self_loop:
+                guard._register_spawned_task(task)
+    return task
+
+
 _PATCHED_OPEN = _guarded_open_factory("builtins.open")
 _PATCHED_IO_OPEN = _guarded_open_factory("io.open")
 _PATCHED_RUN = _guarded_subprocess_factory("subprocess.run")
@@ -250,6 +266,11 @@ _PATCH_TARGETS: dict[str, tuple[Any, str, Any]] = {
     "subprocess.Popen.communicate": (subprocess.Popen, "communicate", _PATCHED_POPEN_COMM),
     "subprocess.Popen.wait": (subprocess.Popen, "wait", _PATCHED_POPEN_WAIT),
     "sqlite3.connect": (sqlite3, "connect", _guarded_sqlite_connect),
+    "asyncio.BaseEventLoop.create_task": (
+        asyncio.BaseEventLoop,
+        "create_task",
+        _guarded_create_task,
+    ),
 }
 
 
@@ -302,8 +323,13 @@ class AsyncLoopGuard:
         self._thread_id: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._initial_tasks: set[asyncio.Task[Any]] = set()
+        self._spawned_tasks: set[asyncio.Task[Any]] = set()
         self._watchdog_task: asyncio.Task[None] | None = None
         self._watchdog_stop = False
+
+    def _register_spawned_task(self, task: asyncio.Task[Any]) -> None:
+        self._spawned_tasks.add(task)
+        task.add_done_callback(self._spawned_tasks.discard)
 
     def _handle_violation(
         self,
@@ -330,6 +356,7 @@ class AsyncLoopGuard:
         if not self._active:
             return
         self._active = False
+        self._spawned_tasks.clear()
         remaining = tuple(g for g in _CURRENT_GUARDS.get() if g is not self and g._active)
         _CURRENT_GUARDS.set(remaining)
         with _GUARD_LOCK:
@@ -400,9 +427,18 @@ class AsyncLoopGuard:
                 await asyncio.sleep(0)
                 current = set(asyncio.all_tasks(self._loop))
                 watchdogs = _snapshot_watchdogs()
+                candidates: set[asyncio.Task[Any]] = set(self._spawned_tasks)
+                use_fallback = not isinstance(self._loop, asyncio.BaseEventLoop)
+                for task in current - self._initial_tasks:
+                    get_ctx = getattr(task, "get_context", None)
+                    if callable(get_ctx):
+                        if self in get_ctx().get(_CURRENT_GUARDS, ()):
+                            candidates.add(task)
+                    elif use_fallback:
+                        candidates.add(task)
                 leaked = [
                     task
-                    for task in (current - self._initial_tasks)
+                    for task in candidates
                     if task is not self._watchdog_task and task not in watchdogs and not task.done()
                 ]
                 if leaked:
