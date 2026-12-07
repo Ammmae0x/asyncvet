@@ -16,18 +16,39 @@ from asyncvet.config import AsyncVetConfig
 
 
 def _discover_default_corpus() -> list[tuple[str, Path, Path]]:
-    corpus_root = Path(tempfile.gettempdir()) / "asyncvet-corpus"
+    corpus_root = Path(tempfile.gettempdir()) / "asyncvet-corpus-v020"
     mcp_root = corpus_root / "mcp-python-sdk"
     candidates = [
         ("starlette (pkg)", corpus_root / "starlette" / "starlette", corpus_root / "starlette"),
-        ("starlette (all)", corpus_root / "starlette", corpus_root / "starlette"),
         ("httpx (pkg)", corpus_root / "httpx" / "httpx", corpus_root / "httpx"),
-        ("httpx (all)", corpus_root / "httpx", corpus_root / "httpx"),
+        ("aiosqlite (pkg)", corpus_root / "aiosqlite" / "aiosqlite", corpus_root / "aiosqlite"),
         ("aiosqlite (all)", corpus_root / "aiosqlite", corpus_root / "aiosqlite"),
         ("mcp-python-sdk (src)", mcp_root / "src", mcp_root),
-        ("mcp-python-sdk (all)", mcp_root, mcp_root),
+        (
+            "mcp-python-sdk (test_runner)",
+            mcp_root / "tests" / "server" / "test_runner.py",
+            mcp_root,
+        ),
+        ("fastapi (pkg)", corpus_root / "fastapi" / "fastapi", corpus_root / "fastapi"),
+        ("uvicorn (pkg)", corpus_root / "uvicorn" / "uvicorn", corpus_root / "uvicorn"),
+        ("aiohttp (pkg)", corpus_root / "aiohttp" / "aiohttp", corpus_root / "aiohttp"),
+        ("anyio (pkg)", corpus_root / "anyio" / "src" / "anyio", corpus_root / "anyio"),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
+
+
+def _diag_signature(root: Path, report: Any) -> list[tuple[str, str, str, int, str, str]]:
+    return [
+        (
+            d.rule_id,
+            d.severity.value,
+            d.location.as_posix_rel(root),
+            d.location.line,
+            d.symbol,
+            d.message,
+        )
+        for d in report.diagnostics
+    ]
 
 
 def benchmark_target(
@@ -37,20 +58,31 @@ def benchmark_target(
     *,
     repeats: int = 3,
 ) -> dict[str, Any]:
-    """Run `analyze_paths` *repeats* times for wall-clock latency, plus one memory pass."""
-    timings_ms: list[float] = []
+    """Run cold + warm `analyze_paths` *repeats* times, verify cache parity, and trace memory."""
+    cold_timings_ms: list[float] = []
     last_report = None
+    cold_cfg = AsyncVetConfig(use_cache=False)
 
     for _ in range(repeats):
         t0 = time.perf_counter()
-        report = analyze_paths([target], config=AsyncVetConfig(), root=root)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        timings_ms.append(elapsed_ms)
+        report = analyze_paths([target], config=cold_cfg, root=root)
+        cold_timings_ms.append((time.perf_counter() - t0) * 1000.0)
         last_report = report
+
+    warm_timings_ms: list[float] = []
+    warm_report = None
+    with tempfile.TemporaryDirectory(prefix="asyncvet_bench_cache_") as cache_tmp:
+        warm_cfg = AsyncVetConfig(use_cache=True, cache_dir=cache_tmp)
+        # Prime the incremental JSON cache once before timed warm runs.
+        warm_report = analyze_paths([target], config=warm_cfg, root=root)
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            warm_report = analyze_paths([target], config=warm_cfg, root=root)
+            warm_timings_ms.append((time.perf_counter() - t0) * 1000.0)
 
     tracemalloc.start()
     try:
-        mem_report = analyze_paths([target], config=AsyncVetConfig(), root=root)
+        mem_report = analyze_paths([target], config=cold_cfg, root=root)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -58,7 +90,17 @@ def benchmark_target(
     peak_mib = peak_bytes / (1024 * 1024)
     if last_report is None:
         last_report = mem_report
-    median_ms = statistics.median(timings_ms)
+    assert warm_report is not None
+    cold_sig = _diag_signature(root, last_report)
+    warm_sig = _diag_signature(root, warm_report)
+    if cold_sig != warm_sig:
+        msg = f"Cache parity mismatch on {label}: cold={len(cold_sig)} vs warm={len(warm_sig)}"
+        raise AssertionError(msg)
+
+    cold_median_ms = statistics.median(cold_timings_ms)
+    warm_median_ms = statistics.median(warm_timings_ms)
+    cache_speedup = round(cold_median_ms / warm_median_ms, 2) if warm_median_ms > 0 else 0.0
+
     by_rule: dict[str, int] = {}
     sample_diagnostics: list[dict[str, Any]] = []
     for d in last_report.diagnostics:
@@ -69,17 +111,23 @@ def benchmark_target(
                 "severity": d.severity.value,
                 "file": d.location.as_posix_rel(root),
                 "line": d.location.line,
+                "symbol": d.symbol,
                 "message": d.message,
             }
         )
 
-    files_per_sec = (last_report.files_scanned / (median_ms / 1000.0)) if median_ms > 0 else 0.0
+    files_per_sec = (
+        (last_report.files_scanned / (cold_median_ms / 1000.0)) if cold_median_ms else 0.0
+    )
     return {
         "label": label,
         "files_scanned": last_report.files_scanned,
         "functions_indexed": last_report.functions_indexed,
         "parse_errors": len(last_report.parse_errors),
-        "median_ms": round(median_ms, 2),
+        "cold_median_ms": round(cold_median_ms, 2),
+        "warm_median_ms": round(warm_median_ms, 2),
+        "cache_speedup": cache_speedup,
+        "cache_parity": True,
         "files_per_sec": round(files_per_sec, 1),
         "peak_memory_mib": round(peak_mib, 2),
         "diagnostics_count": len(last_report.diagnostics),
@@ -95,7 +143,7 @@ def main() -> int:
         type=Path,
         action="append",
         default=None,
-        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus or current repo).",
+        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v020 or repo).",
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--json", action="store_true")
@@ -118,7 +166,8 @@ def main() -> int:
     for res in results:
         print(
             f"{res['label']}: {res['files_scanned']} files, {res['functions_indexed']} funcs | "
-            f"median={res['median_ms']}ms ({res['files_per_sec']} files/s) | "
+            f"cold={res['cold_median_ms']}ms warm={res['warm_median_ms']}ms "
+            f"({res['cache_speedup']}x, {res['files_per_sec']} files/s) | "
             f"peak={res['peak_memory_mib']}MiB | diags={res['diagnostics_count']} {res['by_rule']}"
         )
     return 0

@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Added
+- **Type-aware `Protocol` & `ABC` call-graph dispatch (`#12`)**: Resolve concrete project implementations for explicit and structural `typing.Protocol` interfaces and `abc.ABC` (`@abstractmethod`) base classes (capped by `MAX_DISPATCH_FANOUT = 8`) with concrete `[impl]` hops in `AV002` chains and SARIF `codeFlows`.
+- **Cross-file return-type propagation, DI narrowing & wrappers**: Propagate explicit return annotations and constructor return inference across modules, unwrap `Optional`/`|`/`Union`/`Annotated`/`ClassVar`/`Final`, narrow FastAPI `Depends(...)` and Litestar `Provide(...)` parameters, trace `@property` / `@cached_property` attribute calls, and distinguish direct vs. offloaded `functools.partial(...)` calls.
+- **Expanded blocking signature matrix & async disambiguation (`#1`, `#2`)**: Added signatures for `PIL.Image`, `yaml` (`load`/`safe_load`/`dump`), `zipfile`, `tarfile`, `shutil` archives, `pika`, `kafka-python`, `confluent_kafka`, `pymysql`, synchronous `sqlalchemy`, and synchronous `redis`, while disambiguating async clients (`redis.asyncio`, `sqlalchemy.ext.asyncio`, `httpx.AsyncClient`, `aiohttp.ClientSession`, `motor`, `aioboto3`) cleanly.
+- **Incremental JSON AST cache (`cache.py`) & `O(1)` property guard**: Added versioned (`schema_version = "2.0"`), SHA-256-keyed, atomic JSON AST/summary cache (`--cache-dir`, `--no-cache`, `[tool.asyncvet] cache-dir`), preserving exact cold-vs-warm diagnostic parity with `2.5x`–`9.5x` warm speedups.
+- **CI adoption ergonomics**: Added `--generate-baseline`, baseline resolved/suppressed diff counts, `--changed-since <git-ref>` reverse-call-graph diff scoping (with git-ref flag-injection protection), and `asyncvet doctor [--json]` environment/plugin diagnostics (`#4`).
+- **8-repo validation corpus & concurrency stress suite**: Expanded `scripts/benchmark_corpus.py` and `docs/REAL_WORLD_VALIDATION.md` across `starlette`, `httpx`, `aiosqlite`, `mcp-python-sdk`, `fastapi`, `uvicorn`, `aiohttp`, and `anyio`, plus 35-task and 4-thread concurrent `AsyncLoopGuard` stress tests.
+
+### Fixed
+- **Control-flow-aware `AV007` (`#11`)**: Recognize deferred post-`try` and `except*` (`TryStar`) re-raises via exception-holder variables (`if body_exc is not None: raise body_exc`), eliminating both prior false positives on `mcp-python-sdk/tests/server/test_runner.py`, while catching `contextlib.suppress(CancelledError|BaseException)` and preserving strict flagging of partial swallows.
+- **Corpus-driven `AV005` & `AV009` fixes**: Preserved `AV005` variable lifetime across mutually exclusive `if`/`elif`/`else` and `match` branches retained afterwards (`aiohttp`), and excluded `break`/`continue` belonging to loops declared inside `finally:` in `AV009` (`anyio`) while still catching `return` and outer-loop escapes.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

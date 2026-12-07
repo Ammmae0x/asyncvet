@@ -8,7 +8,7 @@
 
 `asyncvet` catches the async production bugs that intra-procedural linters (`ruff`, `flake8-async`) and type checkers (`mypy`, `pyright`) miss:
 
-- **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains (`async def endpoint()` → `service.process()` → `gateway.charge()` → `requests.post(...)`), with exact hop-by-hop call paths.
+- **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains, `Protocol` / `ABC` interfaces, and FastAPI/Litestar dependency injections (`async def endpoint()` → `service.process()` → `gateway.charge()` → `requests.post(...)`), with exact hop-by-hop call paths.
 - **Sync locks in async code (`AV003`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file unawaited coroutines (`AV011`)**, and **blocking filesystem iterators (`AV012`)**.
 - **Runtime `pytest` event-loop guard (`pytest --asyncvet`)** that fails tests immediately when `time.sleep`, synchronous `open()`, blocking `socket.connect()`, `subprocess.run`, `sqlite3.connect()`, leaked background `Task`s, or excessive event-loop lag occur on the event-loop thread—while allowing `asyncio.to_thread()` and non-blocking `asyncio` I/O.
 
@@ -71,15 +71,21 @@ async def checkout(order_id: str, http: httpx.AsyncClient) -> int:
 ```
 
 ```bash
-# Scan your project
-asyncvet check src/
+# Scan your project (with incremental JSON caching)
+asyncvet check src/ --cache-dir .asyncvet_cache
+
+# Scan only files impacted by changes since main (via reverse call graph)
+asyncvet check src/ --changed-since origin/main
 
 # Generate SARIF 2.1.0 with multi-hop codeFlows for GitHub Code Scanning
 asyncvet check src/ --format sarif --output asyncvet.sarif
 
 # Adopt incrementally on legacy codebases via a deterministic baseline
-asyncvet baseline src/ -o .asyncvet-baseline.json
+asyncvet check src/ --generate-baseline .asyncvet-baseline.json
 asyncvet check src/ --baseline .asyncvet-baseline.json
+
+# Verify discovered config, active rules, cache state, and pytest11 plugin registration
+asyncvet doctor
 
 # Inspect built-in rules
 asyncvet rules
@@ -155,6 +161,7 @@ max-depth = 8
 fail-on = "warning"
 extend-exclude = ["migrations", "scripts/one_off.py"]
 ignore = []
+cache-dir = ".asyncvet_cache"
 extra-blocking-calls = ["legacy_sdk.sync_request"]
 safe-calls = ["custom_fast_helper"]
 offload-functions = ["my_app.concurrency.run_blocking"]
@@ -197,12 +204,16 @@ repos:
 
 ## Real-World Validation
 
-Validated against four public Python `asyncio` repositories (`Python 3.12.8`, full methodology in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+Validated across eight production Python async repositories (`Python 3.12.8`, full cold-vs-warm corpus breakdown and diagnostic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
 
-- **`encode/starlette` (`starlette/`, 36 files)**: `0` false positives (`236.7 ms`, `152.1 files/s`).
-- **`encode/httpx` (60 files)**: `0` false positives (`444.3 ms`, `135.0 files/s`).
-- **`omnilib/aiosqlite` (11 files)**: `1` true `AV001` in `tests/smoke.py:498` (`69.4 ms`, `158.5 files/s`).
-- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings in `src/mcp/client/streamable_http.py:603,607` (`893.1 ms`, `152.3 files/s`), `0` false positives in library code.
+- **`encode/starlette` (`starlette/`, 36 files)**: `0` diagnostics (`273.6 ms` cold / `84.0 ms` warm, `3.26x`).
+- **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics (`185.6 ms` cold / `53.3 ms` warm, `3.48x`).
+- **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` true `AV001` in `tests/smoke.py:498` (`61.3 ms` cold / `18.0 ms` warm, `3.42x`).
+- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings in `src/mcp/client/streamable_http.py:603,607` (`1,004.9 ms` cold / `309.8 ms` warm, `3.24x`), plus `0` diagnostics on `tests/server/test_runner.py`.
+- **`fastapi/fastapi` (`fastapi/`, 54 files)**: `1` `AV007` conditional `cm.__exit__` boundary (`391.4 ms` cold / `152.7 ms` warm, `2.56x`).
+- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`286.2 ms` cold / `82.6 ms` warm, `3.47x`).
+- **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**: `0` `AV005`, `2` `AV006`, `7` `.cancelling()`/`CleanupError` `AV007` guards (`723.3 ms` cold / `159.8 ms` warm, `4.53x`).
+- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `22` `AV007` runtime/socket-error helper boundaries (`410.4 ms` cold / `145.3 ms` warm, `2.82x`).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -210,8 +221,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/A
 
 ## Known Limitations
 
-- **Static AST Boundaries**: `asyncvet` cannot prove arbitrary runtime object lifetimes across heap aliases (`AV005`), resolve unannotated `Protocol`/ABC/metaclass dispatch or computed `getattr()` calls (`AV002`), or parse third-party `site-packages` internals (use `extra-blocking-calls` in config).
-- **Deferred Exception Re-Raise (`AV007`)**: Patterns that bind an exception in `except` and conditionally `raise` after exiting the `try` block trigger `AV007` conservatively; suppress explicitly if intentional.
+- **Static AST Boundaries**: `asyncvet` cannot prove arbitrary runtime object lifetimes across cross-function heap aliases (`AV005`), resolve unannotated `metaclass`/computed `getattr()` targets (`AV002`, though annotated `Protocol`/ABC/FastAPI `Depends`/Litestar `Provide` interfaces are resolved up to `MAX_DISPATCH_FANOUT = 8`), or parse third-party `site-packages` internals (use `extra-blocking-calls` in config).
+- **Inter-Procedural `NoReturn` Helpers (`AV007`)**: Helpers typed `-> NoReturn` that unconditionally re-raise on behalf of an `except BaseException as exc:` block (such as `_convert_socket_error(exc)` in `anyio`) are flagged conservatively until inter-procedural `NoReturn` tracking is added.
 - **By-Value Imports Under `loop_guard`**: Functions imported by value before guard entry (for example `from time import sleep`) hold their own reference rather than going through `time.sleep`.
 
 ---

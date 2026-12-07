@@ -39,6 +39,10 @@ Shared CI VMs can experience brief OS scheduling jitter (5–15ms). When using `
 
 Because `AsyncLoopGuard` patches module attributes (`time.sleep`, `builtins.open`, `socket.socket.connect`, `subprocess`, `sqlite3.connect`), code that captured `from time import sleep` prior to entering `loop_guard()` continues holding the original function object. Prefer importing the module (`import time; time.sleep(...)`) in code under test.
 
-## Deferred Re-Raise After Exiting `try` (`AV007`)
+## `NoReturn` Helper Delegates & Intentional Runtime Cancellation Boundaries (`AV007`)
 
-If you bind an exception in `except CancelledError as exc:` (or `except BaseException as exc:`), exit an `anyio.create_task_group()` block, and re-raise `exc` unconditionally outside the `try` block, `asyncvet` reports `AV007` conservatively. Add an inline suppression `# asyncvet: ignore[AV007]` with a brief comment explaining the post-block re-raise. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) for real-world examples.
+While `AV007` tracks intra-procedural deferred re-raises (`body_exc = e; ... if body_exc is not None: raise body_exc`), it does not currently trace inter-procedural `-> NoReturn` helpers such as `self._convert_socket_error(exc)` in async runtime internals or check `task.cancelling()` invariants dynamically. If a framework-level handler intentionally converts/forwards cancellations via a helper or isolates top-level server crashes, suppress with `# asyncvet: ignore[AV007]` and a brief rationale comment. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) for real-world examples.
+
+## Verifying Config, Cache, or `pytest11` Setup
+
+Run `asyncvet doctor` (or `asyncvet doctor --json`) to inspect which config file was discovered, whether keys parsed cleanly, how many rules are enabled, and whether the `pytest11` entry point is registered. To bypass stale cached summaries when debugging rules or plugins, pass `--no-cache`.

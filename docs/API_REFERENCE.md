@@ -14,6 +14,10 @@ Scans Python files or directories and prints diagnostics.
 - `--select AV001,AV002`: Comma-separated allowlist of rule IDs.
 - `--ignore AV005`: Comma-separated rule IDs to ignore.
 - `--baseline PATH`: Suppress diagnostics whose fingerprints match a baseline JSON file.
+- `--generate-baseline PATH`: Write or update a sorted JSON baseline file directly from `check` without triggering an error exit code.
+- `--changed-since GIT_REF`: Scope checking to files changed since `GIT_REF` plus any transitive callers discovered via the reverse call graph.
+- `--cache-dir PATH`: Override the incremental JSON cache directory (default `.asyncvet_cache`) and enable caching.
+- `--no-cache`: Bypass and do not read/write the incremental JSON cache for this run.
 - `--strict-parse`: Exit with code `2` if any target file fails UTF-8 decoding or AST parsing.
 
 **Exit Codes**:
@@ -36,6 +40,10 @@ Displays full explanation plus bad and good code examples for any rule ID (`AV00
 ### `asyncvet init [--output asyncvet.toml] [--force]`
 
 Writes a starter configuration file.
+
+### `asyncvet doctor [--config PATH] [--json]`
+
+Verifies the active environment, configuration discovery/validity, enabled rule counts, `pytest11` plugin entry-point registration, incremental cache directory state, and remediation hints. Exits `0` when valid or `1` when configuration loading fails.
 
 ---
 
@@ -90,5 +98,5 @@ for diag in report.diagnostics:
 
 ## Configuration & Known Limitations
 
-- Both `asyncvet.toml` / `.asyncvet.toml` and `[tool.asyncvet]` validate keys strictly; unknown keys raise `ConfigError` (exit code `2`).
-- Static AST analysis does not trace third-party `site-packages`, unannotated dynamic dispatch (`Protocol` / `getattr`), or arbitrary runtime task aliasing. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for measured precision and explicit boundaries.
+- Both `asyncvet.toml` / `.asyncvet.toml` and `[tool.asyncvet]` validate keys strictly (including `cache-dir`); unknown keys raise `ConfigError` (exit code `2`).
+- Static AST analysis does not trace third-party `site-packages`, unannotated metaclass / computed `getattr()` calls, or inter-procedural `NoReturn` exception-re-raise helpers. Annotated `Protocol`, `ABC`, FastAPI `Depends`, and Litestar `Provide` dispatch is resolved up to `MAX_DISPATCH_FANOUT = 8`. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for measured precision and explicit boundaries.

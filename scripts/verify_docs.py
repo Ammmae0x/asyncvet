@@ -19,6 +19,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "CHANGELOG.md",
     "ROADMAP.md",
     "SUPPORT.md",
+    "src/asyncvet/cache.py",
     ".gitignore",
     ".pre-commit-hooks.yaml",
     "action.yml",
@@ -72,6 +73,9 @@ def main() -> int:
     # 3. Rule documentation parity across README.md and docs/API_REFERENCE.md
     readme = (root / "README.md").read_text(encoding="utf-8")
     api_ref = (root / "docs/API_REFERENCE.md").read_text(encoding="utf-8")
+    for subcmd in ("check", "baseline", "rules", "explain", "init", "doctor"):
+        if subcmd not in api_ref:
+            errors.append(f"CLI subcommand '{subcmd}' missing from docs/API_REFERENCE.md")
     for rule in RULES:
         if rule.id not in readme:
             errors.append(f"Rule {rule.id} missing from README.md")
