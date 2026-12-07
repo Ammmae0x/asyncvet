@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.metadata
+import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -19,7 +22,13 @@ from asyncvet.baseline import (
     write_baseline,
 )
 from asyncvet.callgraph import compute_impacted_scope
-from asyncvet.config import DEFAULT_CONFIG_TEMPLATE, AsyncVetConfig, ConfigError, load_config
+from asyncvet.config import (
+    DEFAULT_CONFIG_TEMPLATE,
+    AsyncVetConfig,
+    ConfigError,
+    find_config_file,
+    load_config,
+)
 from asyncvet.formatters import format_github, format_json, format_sarif, format_text
 from asyncvet.models import Severity
 from asyncvet.rules import RULES, get_rule
@@ -176,6 +185,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Overwrite existing file if it already exists.",
+    )
+
+    # doctor
+    doc_p = subparsers.add_parser(
+        "doctor",
+        help="Inspect Python, asyncvet config, active rules, cache, and pytest11 plugin status.",
+    )
+    doc_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional path to asyncvet.toml or pyproject.toml.",
+    )
+    doc_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Output diagnostic report as machine-readable JSON.",
     )
 
     return parser
@@ -443,6 +469,89 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cwd = Path.cwd().resolve()
+    config_file: Path | None = None
+    config_valid = True
+    config_error: str | None = None
+    config = AsyncVetConfig()
+    hints: list[str] = []
+
+    try:
+        config_file = args.config.resolve() if args.config is not None else find_config_file(cwd)
+        if config_file is not None or args.config is not None:
+            config = load_config(cwd, args.config)
+    except ConfigError as exc:
+        config_valid = False
+        config_error = str(exc)
+        hints.append(f"Fix configuration error: {exc}")
+
+    enabled_rules = [r.id for r in RULES if config.is_rule_enabled(r.id, "")]
+    disabled_rules = [r.id for r in RULES if r.id not in set(enabled_rules)]
+
+    pytest11_value: str | None = None
+    for ep in importlib.metadata.entry_points(group="pytest11"):
+        if ep.name == "asyncvet":
+            pytest11_value = ep.value
+            break
+    pytest11_registered = pytest11_value is not None
+    if not pytest11_registered:
+        hints.append(
+            "pytest11 plugin entry point missing; reinstall asyncvet "
+            "(`uv sync` / `pip install -e .`)."
+        )
+
+    cache_path = Path(config.cache_dir)
+    if not cache_path.is_absolute():
+        cache_path = cwd / cache_path
+    cache_entries = len(list(cache_path.glob("*.json"))) if cache_path.is_dir() else 0
+
+    payload: dict[str, object] = {
+        "asyncvet_version": __version__,
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "config_file": str(config_file) if config_file is not None else None,
+        "config_valid": config_valid,
+        "config_error": config_error,
+        "rules": {
+            "total": len(RULES),
+            "enabled": len(enabled_rules),
+            "disabled": disabled_rules,
+        },
+        "pytest11_plugin": {
+            "registered": pytest11_registered,
+            "value": pytest11_value,
+        },
+        "cache_dir": {
+            "path": str(cache_path),
+            "exists": cache_path.is_dir(),
+            "entries": cache_entries,
+        },
+        "hints": hints,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        cfg_label = (
+            str(config_file) if config_file is not None else "none (using built-in defaults)"
+        )
+        cfg_status = "valid" if config_valid else f"INVALID ({config_error})"
+        plugin_label = f"active ({pytest11_value})" if pytest11_registered else "not registered"
+        print(f"asyncvet version : {__version__}")
+        print(f"python version   : {platform.python_version()} ({platform.platform()})")
+        print(f"config file      : {cfg_label} [{cfg_status}]")
+        print(f"built-in rules   : {len(enabled_rules)}/{len(RULES)} enabled")
+        print(f"pytest11 plugin  : {plugin_label}")
+        print(f"cache dir        : {cache_path} ({cache_entries} cached file(s))")
+        if hints:
+            print("hints:")
+            for hint in hints:
+                print(f"  - {hint}")
+
+    return 0 if config_valid else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning POSIX exit code."""
     parser = _build_parser()
@@ -458,6 +567,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_explain(args.rule_id)
         if args.command == "init":
             return _cmd_init(args)
+        if args.command == "doctor":
+            return _cmd_doctor(args)
     except (ConfigError, BaselineError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

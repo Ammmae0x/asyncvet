@@ -6,6 +6,8 @@ import json
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from asyncvet import __version__
 from asyncvet.cli import main
 
@@ -52,3 +54,35 @@ def test_cli_baseline_init_rules_and_explain(tmp_path: Path, capsys: object) -> 
         (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]
     assert __version__ == pyproject_version
+
+
+def test_cli_doctor_text_json_and_invalid_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "asyncvet.toml").write_text('ignore = ["AV005"]\n', encoding="utf-8")
+    monkeypatch.chdir(proj)
+
+    capsys.readouterr()
+    assert main(["doctor"]) == 0
+    text_out = capsys.readouterr().out
+    assert "asyncvet version" in text_out.lower()
+    assert "pytest11" in text_out.lower()
+
+    capsys.readouterr()
+    assert main(["doctor", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["asyncvet_version"] == __version__
+    assert payload["config_valid"] is True
+    assert payload["rules"]["total"] == 12
+    assert payload["rules"]["enabled"] == 11
+    assert isinstance(payload["pytest11_plugin"], dict)
+    assert "hints" in payload
+
+    (proj / "asyncvet.toml").write_text("bad_unknown_key = 1\n", encoding="utf-8")
+    capsys.readouterr()
+    assert main(["doctor", "--json"]) == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["config_valid"] is False
+    assert bad_payload["hints"]
