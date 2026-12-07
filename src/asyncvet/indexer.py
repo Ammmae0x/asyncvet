@@ -444,6 +444,9 @@ def _check_limiter_reference(node: ast.AST, imports: dict[str, str]) -> bool:
 
 _KNOWN_FACTORY_RETURN_TYPES: dict[str, str] = {
     "PIL.Image.open": "PIL.Image.Image",
+    "PIL.Image.Image.resize": "PIL.Image.Image",
+    "PIL.Image.Image.convert": "PIL.Image.Image",
+    "tarfile.open": "tarfile.TarFile",
     "redis.from_url": "redis.Redis",
     "redis.StrictRedis.from_url": "redis.StrictRedis",
     "redis.asyncio.from_url": "redis.asyncio.Redis",

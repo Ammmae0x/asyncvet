@@ -213,6 +213,37 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "Offload with `await asyncio.to_thread(shutil.move, ...)`.",
             "filesystem",
         ),
+        BlockingSignature(
+            "shutil.make_archive",
+            "builds an archive synchronously on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.make_archive, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.unpack_archive",
+            "extracts an archive synchronously on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.unpack_archive, ...)`.",
+            "filesystem",
+        ),
+        # Imaging / YAML / Archives (#1)
+        BlockingSignature(
+            "PIL.Image.open",
+            "opens and parses image metadata synchronously on the event loop",
+            "Offload with `await asyncio.to_thread(Image.open, ...)`.",
+            "cpu",
+        ),
+        BlockingSignature(
+            "zipfile.ZipFile",
+            "opens a ZIP archive synchronously on the event loop",
+            "Offload ZIP operations via `await asyncio.to_thread(...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "tarfile.open",
+            "opens a TAR archive synchronously on the event loop",
+            "Offload TAR operations via `await asyncio.to_thread(...)`.",
+            "filesystem",
+        ),
         # DB / Cache / SDKs / Crypto
         BlockingSignature(
             "sqlite3.connect",
@@ -224,6 +255,30 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "psycopg2.connect",
             "opens a blocking PostgreSQL connection on the event loop",
             "Use an async driver like `asyncpg` or `psycopg` (`AsyncConnection`).",
+            "database",
+        ),
+        BlockingSignature(
+            "pymysql.connect",
+            "opens a blocking MySQL connection on the event loop",
+            "Use an async MySQL driver like `aiomysql` or `asyncmy`.",
+            "database",
+        ),
+        BlockingSignature(
+            "sqlalchemy.create_engine",
+            "creates a synchronous SQLAlchemy Engine whose queries block the event loop",
+            "Use `sqlalchemy.ext.asyncio.create_async_engine` and `AsyncSession`.",
+            "database",
+        ),
+        BlockingSignature(
+            "sqlalchemy.engine.Engine.connect",
+            "acquires a synchronous SQLAlchemy connection on the event loop",
+            "Use `async with async_engine.connect() as conn:` with `create_async_engine`.",
+            "database",
+        ),
+        BlockingSignature(
+            "sqlalchemy.engine.Connection.execute",
+            "executes synchronous SQL on the event loop thread",
+            "Use `AsyncConnection.execute(...)` or offload via `await asyncio.to_thread(...)`.",
             "database",
         ),
         BlockingSignature(
@@ -249,6 +304,43 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "creates a synchronous Redis client whose commands block the event loop",
             "Use `redis.asyncio.from_url(...)` instead.",
             "database",
+        ),
+        # Messaging queues (#2): pika / kafka-python / confluent-kafka
+        BlockingSignature(
+            "pika.BlockingConnection",
+            "opens a blocking AMQP connection on the event loop",
+            "Use `aio_pika.connect_robust(...)` or offload via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "kafka.KafkaProducer",
+            "creates a synchronous Kafka producer using background/blocking broker metadata I/O",
+            "Use `aiokafka.AIOKafkaProducer` in async services.",
+            "network",
+        ),
+        BlockingSignature(
+            "kafka.KafkaProducer.flush",
+            "blocks the event loop until buffered Kafka messages flush to brokers",
+            "Use `await producer.flush()` on `aiokafka.AIOKafkaProducer`.",
+            "network",
+        ),
+        BlockingSignature(
+            "kafka.producer.future.FutureRecordMetadata.get",
+            "blocks the event loop waiting for Kafka broker acknowledgement",
+            "Use `await producer.send_and_wait(...)` on `aiokafka.AIOKafkaProducer`.",
+            "network",
+        ),
+        BlockingSignature(
+            "kafka.KafkaConsumer",
+            "creates a synchronous Kafka consumer",
+            "Use `aiokafka.AIOKafkaConsumer` in async services.",
+            "network",
+        ),
+        BlockingSignature(
+            "confluent_kafka.Producer.flush",
+            "blocks the event loop waiting for confluent_kafka producer flush",
+            "Offload confluent_kafka flush via `await asyncio.to_thread(...)` or use `aiokafka`.",
+            "network",
         ),
         BlockingSignature(
             "boto3.client",
@@ -351,6 +443,102 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "network",
         )
     )
+
+    for pil_op in ("load", "save", "resize", "convert"):
+        sigs.append(
+            BlockingSignature(
+                f"PIL.Image.Image.{pil_op}",
+                f"runs CPU/disk image operation `Image.{pil_op}` on the event loop",
+                f"Offload `img.{pil_op}(...)` with `await asyncio.to_thread(...)`.",
+                "cpu",
+            )
+        )
+
+    for yaml_op in ("load", "safe_load", "full_load", "unsafe_load", "dump", "safe_dump"):
+        sigs.append(
+            BlockingSignature(
+                f"yaml.{yaml_op}",
+                f"parses/serializes YAML synchronously via `yaml.{yaml_op}` on the event loop",
+                f"Offload large YAML work with `await asyncio.to_thread(yaml.{yaml_op}, ...)`.",
+                "cpu",
+            )
+        )
+
+    for zip_op in ("extractall", "extract", "write"):
+        sigs.append(
+            BlockingSignature(
+                f"zipfile.ZipFile.{zip_op}",
+                f"performs synchronous ZIP I/O via `ZipFile.{zip_op}` on the event loop",
+                f"Offload `zf.{zip_op}(...)` with `await asyncio.to_thread(...)`.",
+                "filesystem",
+            )
+        )
+
+    for tar_op in ("extractall", "extract", "add"):
+        sigs.append(
+            BlockingSignature(
+                f"tarfile.TarFile.{tar_op}",
+                f"performs synchronous TAR I/O via `TarFile.{tar_op}` on the event loop",
+                f"Offload `tf.{tar_op}(...)` with `await asyncio.to_thread(...)`.",
+                "filesystem",
+            )
+        )
+
+    for pika_op in (
+        "basic_publish",
+        "basic_get",
+        "start_consuming",
+        "queue_declare",
+        "basic_consume",
+        "consume",
+    ):
+        sigs.append(
+            BlockingSignature(
+                f"pika.adapters.blocking_connection.BlockingChannel.{pika_op}",
+                f"executes blocking AMQP operation `BlockingChannel.{pika_op}` on the event loop",
+                "Use `aio_pika` or offload blocking pika work via `await asyncio.to_thread(...)`.",
+                "network",
+            )
+        )
+
+    for kafka_op in ("poll", "commit"):
+        sigs.append(
+            BlockingSignature(
+                f"kafka.KafkaConsumer.{kafka_op}",
+                f"blocks waiting on Kafka consumer `{kafka_op}`",
+                "Use `aiokafka.AIOKafkaConsumer` instead.",
+                "network",
+            )
+        )
+        sigs.append(
+            BlockingSignature(
+                f"confluent_kafka.Consumer.{kafka_op}",
+                f"blocks the event loop calling `confluent_kafka.Consumer.{kafka_op}`",
+                "Offload via `await asyncio.to_thread(...)` or use `aiokafka.AIOKafkaConsumer`.",
+                "network",
+            )
+        )
+
+    for sa_op in ("execute", "commit", "scalars", "query", "flush"):
+        sigs.append(
+            BlockingSignature(
+                f"sqlalchemy.orm.Session.{sa_op}",
+                f"executes synchronous SQLAlchemy ORM `{sa_op}` on the event loop",
+                "Use `sqlalchemy.ext.asyncio.AsyncSession` and `await` ORM calls.",
+                "database",
+            )
+        )
+
+    for redis_cls in ("redis.Redis", "redis.StrictRedis"):
+        for redis_op in ("get", "set", "delete", "hget", "hset", "pipeline"):
+            sigs.append(
+                BlockingSignature(
+                    f"{redis_cls}.{redis_op}",
+                    f"runs synchronous Redis command `{redis_cls}.{redis_op}` on the event loop",
+                    f"Use `redis.asyncio.Redis` and `await client.{redis_op}(...)`.",
+                    "database",
+                )
+            )
 
     return {sig.qualified_name: sig for sig in sigs}
 
