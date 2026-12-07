@@ -18,6 +18,17 @@ class BaselineEntry:
     rule_id: str
     file: str
     symbol: str | None
+    enclosing_qualname: str = ""
+    occurrence_index: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineFilterResult:
+    """Result of applying a baseline filter, including suppressed and resolved counts."""
+
+    remaining: tuple[Diagnostic, ...]
+    suppressed_count: int
+    resolved_count: int
 
 
 class BaselineError(ValueError):
@@ -32,7 +43,7 @@ def write_baseline(
 ) -> int:
     """Write a deterministic JSON baseline file for *diagnostics* and return entry count."""
     seen: set[str] = set()
-    entries: list[dict[str, str | None]] = []
+    entries: list[dict[str, str | int | None]] = []
 
     for diag in sorted(diagnostics, key=lambda d: d.sort_key()):
         if not diag.fingerprint or diag.fingerprint in seen:
@@ -43,12 +54,20 @@ def write_baseline(
                 "fingerprint": diag.fingerprint,
                 "rule_id": diag.rule_id,
                 "file": diag.location.as_posix_rel(root),
+                "enclosing_qualname": diag.enclosing_qualname,
                 "symbol": diag.symbol,
+                "occurrence_index": diag.occurrence_index,
             }
         )
 
     entries.sort(
-        key=lambda item: (item["file"] or "", item["rule_id"] or "", item["fingerprint"] or "")
+        key=lambda item: (
+            str(item["file"] or ""),
+            str(item["rule_id"] or ""),
+            str(item["enclosing_qualname"] or ""),
+            int(item["occurrence_index"] or 0),
+            str(item["fingerprint"] or ""),
+        )
     )
     payload = {
         "schema_version": "1.0",
@@ -78,9 +97,31 @@ def load_baseline(path: Path) -> frozenset[str]:
     return frozenset(fingerprints)
 
 
+def filter_by_baseline_detailed(
+    diagnostics: Sequence[Diagnostic],
+    baseline_fingerprints: frozenset[str],
+) -> BaselineFilterResult:
+    """Filter *diagnostics* against *baseline_fingerprints* and count suppressed/resolved items."""
+    remaining: list[Diagnostic] = []
+    matched_fps: set[str] = set()
+    suppressed = 0
+    for diag in diagnostics:
+        if diag.fingerprint in baseline_fingerprints:
+            suppressed += 1
+            matched_fps.add(diag.fingerprint)
+        else:
+            remaining.append(diag)
+    resolved = max(0, len(baseline_fingerprints) - len(matched_fps))
+    return BaselineFilterResult(
+        remaining=tuple(remaining),
+        suppressed_count=suppressed,
+        resolved_count=resolved,
+    )
+
+
 def filter_by_baseline(
     diagnostics: Sequence[Diagnostic],
     baseline_fingerprints: frozenset[str],
 ) -> tuple[Diagnostic, ...]:
     """Return diagnostics not present in *baseline_fingerprints*."""
-    return tuple(d for d in diagnostics if d.fingerprint not in baseline_fingerprints)
+    return filter_by_baseline_detailed(diagnostics, baseline_fingerprints).remaining

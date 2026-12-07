@@ -7,6 +7,7 @@ import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 
 class Severity(StrEnum):
@@ -91,6 +92,22 @@ class RuleSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class RawIntraDiagnostic:
+    """Unfiltered intra-procedural diagnostic cached independently of rule filters."""
+
+    rule_id: str
+    line: int
+    col: int
+    end_line: int | None
+    end_col: int | None
+    message: str
+    symbol: str | None
+    suggestion: str | None
+    expression: str
+    enclosing_qualname: str
+
+
+@dataclass(frozen=True, slots=True)
 class Diagnostic:
     """A single static analysis finding."""
 
@@ -104,6 +121,8 @@ class Diagnostic:
     suggestion: str | None = None
     call_chain: tuple[CallHop, ...] = ()
     fingerprint: str = ""
+    enclosing_qualname: str = ""
+    occurrence_index: int = 0
 
     def sort_key(self) -> tuple[str, int, int, str]:
         """Return a deterministic sorting key."""
@@ -125,6 +144,7 @@ class AnalysisReport:
     parse_errors: tuple[tuple[Path, str], ...] = ()
     duration_ms: float = 0.0
     root: Path = field(default_factory=Path.cwd)
+    _index: Any = field(default=None, repr=False, compare=False)
 
     def filtered_by_severity(self, min_severity: Severity) -> tuple[Diagnostic, ...]:
         """Return diagnostics whose severity meets or exceeds *min_severity*."""
@@ -144,14 +164,19 @@ def compute_fingerprint(
     rule_id: str,
     symbol: str | None,
     expression: str,
+    *,
+    enclosing_qualname: str = "",
+    occurrence_index: int = 0,
 ) -> str:
     """Compute a stable, line-number-tolerant SHA-256 fingerprint for baselines."""
-    payload = "|".join(
-        [
-            rel_posix_path,
-            rule_id,
-            symbol or "",
-            " ".join(expression.split()),
-        ]
-    )
+    parts = [
+        rel_posix_path,
+        rule_id,
+        symbol or "",
+        " ".join(expression.split()),
+    ]
+    if enclosing_qualname or occurrence_index > 0:
+        parts.append(enclosing_qualname)
+        parts.append(str(occurrence_index))
+    payload = "|".join(parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]

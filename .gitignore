@@ -30,6 +30,7 @@ env/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.asyncvet_cache/
 .coverage
 htmlcov/
 .tox/

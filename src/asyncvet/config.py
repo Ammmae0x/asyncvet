@@ -23,6 +23,7 @@ DEFAULT_EXCLUDES: tuple[str, ...] = (
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",
+    ".asyncvet_cache",
     "build",
     "dist",
     "node_modules",
@@ -61,6 +62,8 @@ class AsyncVetConfig:
     safe_calls: tuple[str, ...] = ()
     offload_functions: tuple[str, ...] = ()
     max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
+    cache_dir: str = ".asyncvet_cache"
+    use_cache: bool = False
 
     def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
         """Return True if *rule_id* is active for *rel_posix_path*."""
@@ -181,6 +184,7 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "safe-calls",
         "offload-functions",
         "max-file-size-bytes",
+        "cache-dir",
     }
 )
 
@@ -222,6 +226,10 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
     if isinstance(max_size_raw, bool) or not isinstance(max_size_raw, int) or max_size_raw <= 0:
         raise ConfigError("Configuration key 'max-file-size-bytes' must be a positive integer.")
 
+    cache_dir_raw = raw.get("cache-dir", ".asyncvet_cache")
+    if not isinstance(cache_dir_raw, str) or not cache_dir_raw.strip():
+        raise ConfigError("Configuration key 'cache-dir' must be a non-empty string.")
+
     return AsyncVetConfig(
         include=_as_str_tuple(raw.get("include"), "include"),
         exclude=exclude,
@@ -234,6 +242,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         safe_calls=_as_str_tuple(raw.get("safe-calls"), "safe-calls"),
         offload_functions=_as_str_tuple(raw.get("offload-functions"), "offload-functions"),
         max_file_size_bytes=max_size_raw,
+        cache_dir=cache_dir_raw.strip(),
     )
 
 

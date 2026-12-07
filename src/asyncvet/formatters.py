@@ -39,6 +39,8 @@ def format_text(
     diagnostics: tuple[Diagnostic, ...],
     *,
     ascii_only: bool | None = None,
+    baseline_suppressed: int | None = None,
+    baseline_resolved: int | None = None,
 ) -> str:
     """Format diagnostics in a clear, compiler-style human-readable report."""
     use_unicode = (not ascii_only) if ascii_only is not None else _supports_utf8()
@@ -94,6 +96,11 @@ def format_text(
         f"in {report.duration_ms:.1f}ms: "
         f"{counts['error']} error(s), {counts['warning']} warning(s), {counts['info']} info."
     )
+    if baseline_suppressed is not None:
+        resolved = baseline_resolved or 0
+        parts.append(
+            f"Baseline: suppressed {baseline_suppressed} known issue(s), {resolved} resolved."
+        )
 
     if report.parse_errors:
         parts.append(f"Skipped {len(report.parse_errors)} file(s) due to read/syntax errors:")
@@ -103,23 +110,34 @@ def format_text(
     return "\n".join(parts)
 
 
-def format_json(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) -> str:
+def format_json(
+    report: AnalysisReport,
+    diagnostics: tuple[Diagnostic, ...],
+    *,
+    baseline_suppressed: int | None = None,
+    baseline_resolved: int | None = None,
+) -> str:
     """Format diagnostics as deterministic JSON."""
     counts = {s.value: 0 for s in Severity}
     for diag in diagnostics:
         counts[diag.severity.value] += 1
 
+    summary: dict[str, object] = {
+        "files_scanned": report.files_scanned,
+        "functions_indexed": report.functions_indexed,
+        "parse_errors": len(report.parse_errors),
+        "duration_ms": round(report.duration_ms, 2),
+        "counts": counts,
+        "total_diagnostics": len(diagnostics),
+    }
+    if baseline_suppressed is not None:
+        summary["baselined_suppressed"] = baseline_suppressed
+        summary["baselined_resolved"] = baseline_resolved or 0
+
     payload = {
         "schema_version": "1.0",
         "tool": {"name": "asyncvet", "version": __version__},
-        "summary": {
-            "files_scanned": report.files_scanned,
-            "functions_indexed": report.functions_indexed,
-            "parse_errors": len(report.parse_errors),
-            "duration_ms": round(report.duration_ms, 2),
-            "counts": counts,
-            "total_diagnostics": len(diagnostics),
-        },
+        "summary": summary,
         "diagnostics": [
             {
                 "rule_id": d.rule_id,

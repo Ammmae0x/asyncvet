@@ -5,8 +5,17 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+from asyncvet.cache import (
+    CACHE_SCHEMA_VERSION,
+    compute_source_sha256,
+    load_cached_payload,
+    make_cache_config_key,
+    write_cached_payload,
+)
 from asyncvet.config import AsyncVetConfig, LineSuppressions, parse_inline_suppressions
+from asyncvet.models import RawIntraDiagnostic
 from asyncvet.signatures import ASYNC_CM_DECORATORS, OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
 
 
@@ -46,13 +55,14 @@ class FunctionInfo:
     is_async_generator: bool
     is_async_context_manager: bool
     class_qualname: str | None
-    node: ast.FunctionDef | ast.AsyncFunctionDef
+    node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
     calls: list[CallSite] = field(default_factory=list)
     local_types: dict[str, str] = field(default_factory=dict)
     local_type_union: dict[str, tuple[str, ...]] = field(default_factory=dict)
     return_types: tuple[str, ...] = ()
     param_depends: dict[str, str] = field(default_factory=dict)
     local_partials: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    var_call_bindings: dict[str, tuple[str, ...]] = field(default_factory=dict)
     has_async_limiter: bool = False
 
 
@@ -64,6 +74,7 @@ class ClassInfo:
     name: str
     module_name: str
     bases: tuple[str, ...]
+    raw_bases: tuple[str, ...] = ()
     methods: dict[str, str] = field(default_factory=dict)  # method_name -> func_qualname
     attr_types: dict[str, str] = field(default_factory=dict)  # attr_name -> qualified type
     attr_type_union: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -84,9 +95,10 @@ class ModuleInfo:
     rel_posix: str
     source: str
     lines: tuple[str, ...]
-    tree: ast.Module
+    tree: ast.Module | None
     suppressions: LineSuppressions
     imports: dict[str, str] = field(default_factory=dict)  # alias -> qualified module/symbol
+    raw_imports: dict[str, str] = field(default_factory=dict)
     reexports: dict[str, str] = field(default_factory=dict)  # exported name -> target qualname
     star_imports: list[str] = field(default_factory=list)
     dunder_all: tuple[str, ...] | None = None
@@ -94,6 +106,9 @@ class ModuleInfo:
     module_var_types: dict[str, str] = field(default_factory=dict)
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     functions: list[FunctionInfo] = field(default_factory=list)
+    from_cache: bool = False
+    file_sha256: str = ""
+    cached_intra_diagnostics: list[RawIntraDiagnostic] | None = None
 
 
 @dataclass(slots=True)
@@ -106,8 +121,11 @@ class ProjectIndex:
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     subclasses: dict[str, list[str]] = field(default_factory=dict)
     protocol_implementors: dict[str, list[str]] = field(default_factory=dict)
+    property_names: set[str] = field(default_factory=set)
     parse_errors: list[tuple[Path, str]] = field(default_factory=list)
     files_scanned: int = 0
+    cache_hits: int = 0
+    cache_misses: int = 0
 
 
 def _module_name_for_path(file_path: Path, root: Path) -> str:
@@ -482,11 +500,15 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._except_depth = 0
 
     def collect(self) -> None:
+        if self.fn_info.node is None:
+            return
         self._seed_param_types()
         for stmt in self.fn_info.node.body:
             self.visit(stmt)
 
     def _seed_param_types(self) -> None:
+        if self.fn_info.node is None:
+            return
         args = self.fn_info.node.args
         pos_args = [*args.posonlyargs, *args.args]
         pos_defaults: list[ast.AST | None] = [None] * max(
@@ -545,6 +567,13 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     self.fn_info.local_partials[target.id] = partial_targets
+        val_inner = node.value.value if isinstance(node.value, ast.Await) else node.value
+        if isinstance(val_inner, ast.Call):
+            cands = self._resolve_call_candidates(val_inner.func)
+            if cands:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        self.fn_info.var_call_bindings[target.id] = cands
         inferred = self._infer_expr_types(node.value)
         if inferred:
             for target in node.targets:
@@ -623,7 +652,8 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             if dotted and _is_async_limiter_name(dotted, self.module.imports):
                 self.fn_info.has_async_limiter = True
         if (
-            id(node) not in self._call_func_nodes
+            node.attr in self.index.property_names
+            and id(node) not in self._call_func_nodes
             and id(node) not in self._offloaded_nodes
             and not isinstance(node.ctx, ast.Store)
         ):
@@ -962,9 +992,22 @@ def index_project(
     config: AsyncVetConfig,
 ) -> ProjectIndex:
     """Parse and index all *files* safely without executing or importing target code."""
+    import asyncvet
+
     index = ProjectIndex(root=root.resolve())
     extra_offloads = frozenset(config.offload_functions)
     resolved_root = root.resolve()
+    cache_root = Path(config.cache_dir)
+    if not cache_root.is_absolute():
+        cache_root = resolved_root / cache_root
+    config_key = (
+        make_cache_config_key(
+            tool_version=asyncvet.__version__,
+            extra_offloads=tuple(sorted(extra_offloads)),
+        )
+        if config.use_cache
+        else ""
+    )
 
     for file_path in files:
         try:
@@ -980,8 +1023,34 @@ def index_project(
             continue
 
         try:
-            source = file_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            raw_bytes = file_path.read_bytes()
+        except OSError as exc:
+            index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
+            continue
+
+        try:
+            rel_posix = file_path.resolve().relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_posix = file_path.name
+        module_name = _module_name_for_path(file_path, resolved_root)
+        file_sha256 = compute_source_sha256(raw_bytes) if config.use_cache else ""
+
+        if config.use_cache:
+            cached_payload = load_cached_payload(cache_root, rel_posix, file_sha256, config_key)
+            if cached_payload is not None:
+                cached_mod = _deserialize_cached_module(
+                    cached_payload, file_path, rel_posix, module_name, index
+                )
+                if cached_mod is not None:
+                    cached_mod.file_sha256 = file_sha256
+                    index.modules[module_name] = cached_mod
+                    index.files_scanned += 1
+                    index.cache_hits += 1
+                    continue
+
+        try:
+            source = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
             index.parse_errors.append((file_path, f"Unable to read UTF-8 source: {exc}"))
             continue
 
@@ -992,12 +1061,7 @@ def index_project(
             continue
 
         index.files_scanned += 1
-        module_name = _module_name_for_path(file_path, resolved_root)
-        try:
-            rel_posix = file_path.resolve().relative_to(resolved_root).as_posix()
-        except ValueError:
-            rel_posix = file_path.name
-
+        index.cache_misses += 1
         mod = ModuleInfo(
             module_name=module_name,
             file=file_path,
@@ -1006,8 +1070,10 @@ def index_project(
             lines=tuple(source.splitlines()),
             tree=tree,
             suppressions=parse_inline_suppressions(source),
+            file_sha256=file_sha256,
         )
         _collect_module_symbols(mod, index)
+        mod.raw_imports = dict(mod.imports)
         index.modules[module_name] = mod
 
     # Resolve star imports, sibling imports, and chained __init__.py re-exports.
@@ -1020,9 +1086,11 @@ def index_project(
     _resolve_function_return_types(index)
     _build_class_hierarchy(index)
 
-    # Collect call sites once all module symbols, classes, and return types are known.
-    # Index __init__/sync methods before async methods so self.attr types populate first.
+    # Collect call sites for uncached modules; refresh cross-file bindings for cached modules.
     for mod in index.modules.values():
+        if mod.from_cache:
+            _refresh_cached_module_bindings(mod, index)
+            continue
         ordered_fns = sorted(mod.functions, key=lambda f: (f.name != "__init__", f.is_async))
         for fn in ordered_fns:
             cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
@@ -1031,7 +1099,33 @@ def index_project(
     return index
 
 
+def save_uncached_modules_to_cache(
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+) -> None:
+    """Persist freshly analyzed modules and raw intra-procedural diagnostics to JSON cache."""
+    if not config.use_cache:
+        return
+    import asyncvet
+
+    resolved_root = index.root.resolve()
+    cache_root = Path(config.cache_dir)
+    if not cache_root.is_absolute():
+        cache_root = resolved_root / cache_root
+    config_key = make_cache_config_key(
+        tool_version=asyncvet.__version__,
+        extra_offloads=tuple(sorted(config.offload_functions)),
+    )
+    for mod in index.modules.values():
+        if mod.from_cache or not mod.file_sha256:
+            continue
+        payload = _serialize_cached_module(mod, config_key)
+        write_cached_payload(cache_root, mod.rel_posix, payload)
+
+
 def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:
+    if mod.tree is None:
+        return
     for stmt in mod.tree.body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -1138,14 +1232,23 @@ def _finalize_class_metadata(index: ProjectIndex) -> None:
         for cls_info in mod.classes.values():
             cls_node = cls_info._raw_node
             if cls_node is None:
+                # Re-resolve bases for cached classes using current cross-file imports.
+                if cls_info.raw_bases:
+                    cls_info.bases = tuple(
+                        _resolve_dotted(raw, mod.imports, mod.module_name)
+                        for raw in cls_info.raw_bases
+                    )
+                index.property_names.update(cls_info.properties.keys())
                 continue
             bases: list[str] = []
+            raw_bases: list[str] = []
             is_proto = False
             is_abc = False
             for base in cls_node.bases:
                 raw = expr_to_dotted(base)
                 if not raw:
                     continue
+                raw_bases.append(raw)
                 resolved = _resolve_dotted(raw, mod.imports, mod.module_name)
                 bases.append(resolved)
                 if raw in {
@@ -1179,10 +1282,12 @@ def _finalize_class_metadata(index: ProjectIndex) -> None:
                         cls_info.properties[item.name] = f"{cls_info.qualname}.{item.name}"
 
             cls_info.bases = tuple(bases)
+            cls_info.raw_bases = tuple(raw_bases)
             cls_info.is_protocol = is_proto
             cls_info.is_abc = is_abc
             cls_info.abstract_methods = frozenset(abstract_set)
             cls_info._raw_node = None
+            index.property_names.update(cls_info.properties.keys())
 
 
 def _resolve_function_return_types(index: ProjectIndex) -> None:
@@ -1190,7 +1295,7 @@ def _resolve_function_return_types(index: ProjectIndex) -> None:
     # Pass 1: explicit return annotations.
     for mod in index.modules.values():
         for fn in mod.functions:
-            if fn.node.returns is not None:
+            if fn.node is not None and fn.node.returns is not None:
                 fn.return_types = _annotation_to_types(
                     fn.node.returns, mod.imports, mod.module_name
                 )
@@ -1198,7 +1303,7 @@ def _resolve_function_return_types(index: ProjectIndex) -> None:
     # Pass 2: simple single-type constructor returns for unannotated functions.
     for mod in index.modules.values():
         for fn in mod.functions:
-            if fn.return_types:
+            if fn.return_types or fn.node is None:
                 continue
             returned_sets: list[tuple[str, ...]] = []
             stack: list[ast.AST] = list(fn.node.body)
@@ -1490,3 +1595,306 @@ def _resolve_package_reexports(index: ProjectIndex) -> None:
         for alias, target in list(mod.imports.items()):
             if target in reexport_map:
                 mod.imports[alias] = reexport_map[target]
+
+
+def _refresh_cached_module_bindings(mod: ModuleInfo, index: ProjectIndex) -> None:
+    """Refresh cross-file DI/factory return types and call candidates for a cached module."""
+    for fn in mod.functions:
+        for param_name, dep_factory in fn.param_depends.items():
+            dep_fn = index.functions.get(dep_factory)
+            if dep_fn is not None and dep_fn.return_types:
+                fn.local_type_union[param_name] = dep_fn.return_types
+                fn.local_types[param_name] = dep_fn.return_types[0]
+
+        for var_name, call_cands in fn.var_call_bindings.items():
+            updated_types: list[str] = []
+            for cand in call_cands:
+                target_fn = index.functions.get(cand)
+                if target_fn is not None and target_fn.return_types:
+                    for rt in target_fn.return_types:
+                        if rt not in updated_types:
+                            updated_types.append(rt)
+            if updated_types:
+                fn.local_type_union[var_name] = tuple(updated_types)
+                fn.local_types[var_name] = updated_types[0]
+
+        refreshed_calls: list[CallSite] = []
+        for call in fn.calls:
+            cands = list(call.resolved_candidates)
+            if call.receiver_var and call.method_name and call.receiver_var in fn.local_type_union:
+                for var_t in fn.local_type_union[call.receiver_var]:
+                    cand = f"{var_t}.{call.method_name}"
+                    if cand not in cands:
+                        cands.insert(0, cand)
+            raw_head = call.callee_raw.split(".", maxsplit=1)[0]
+            if raw_head in mod.imports:
+                base = mod.imports[raw_head]
+                tail = call.callee_raw.split(".", maxsplit=1)[1] if "." in call.callee_raw else ""
+                imp_cand = f"{base}.{tail}" if tail else base
+                if imp_cand not in cands:
+                    cands.insert(0, imp_cand)
+            refreshed_calls.append(
+                CallSite(
+                    callee_raw=call.callee_raw,
+                    resolved_candidates=tuple(cands),
+                    line=call.line,
+                    col=call.col,
+                    end_line=call.end_line,
+                    end_col=call.end_col,
+                    expression=call.expression,
+                    is_awaited=call.is_awaited,
+                    is_offloaded=call.is_offloaded,
+                    in_for_iter=call.in_for_iter,
+                    in_except_handler=call.in_except_handler,
+                    is_bare_stmt=call.is_bare_stmt,
+                    is_returned=call.is_returned,
+                    receiver_var=call.receiver_var,
+                    method_name=call.method_name,
+                )
+            )
+        fn.calls = refreshed_calls
+
+
+def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]:
+    """Serialize *mod* metadata and raw intra diagnostics into a JSON-safe dictionary."""
+    classes_payload = {
+        cls_qual: {
+            "qualname": c.qualname,
+            "name": c.name,
+            "module_name": c.module_name,
+            "bases": list(c.bases),
+            "raw_bases": list(c.raw_bases),
+            "methods": c.methods,
+            "attr_types": c.attr_types,
+            "attr_type_union": {k: list(v) for k, v in c.attr_type_union.items()},
+            "properties": c.properties,
+            "abstract_methods": sorted(c.abstract_methods),
+            "is_protocol": c.is_protocol,
+            "is_abc": c.is_abc,
+            "has_async_limiter": c.has_async_limiter,
+        }
+        for cls_qual, c in mod.classes.items()
+    }
+    functions_payload = [
+        {
+            "qualname": fn.qualname,
+            "name": fn.name,
+            "module_name": fn.module_name,
+            "line": fn.line,
+            "col": fn.col,
+            "is_async": fn.is_async,
+            "is_async_generator": fn.is_async_generator,
+            "is_async_context_manager": fn.is_async_context_manager,
+            "class_qualname": fn.class_qualname,
+            "local_types": fn.local_types,
+            "local_type_union": {k: list(v) for k, v in fn.local_type_union.items()},
+            "return_types": list(fn.return_types),
+            "param_depends": fn.param_depends,
+            "local_partials": {k: list(v) for k, v in fn.local_partials.items()},
+            "var_call_bindings": {k: list(v) for k, v in fn.var_call_bindings.items()},
+            "has_async_limiter": fn.has_async_limiter,
+            "calls": [
+                {
+                    "callee_raw": call.callee_raw,
+                    "resolved_candidates": list(call.resolved_candidates),
+                    "line": call.line,
+                    "col": call.col,
+                    "end_line": call.end_line,
+                    "end_col": call.end_col,
+                    "expression": call.expression,
+                    "is_awaited": call.is_awaited,
+                    "is_offloaded": call.is_offloaded,
+                    "in_for_iter": call.in_for_iter,
+                    "in_except_handler": call.in_except_handler,
+                    "is_bare_stmt": call.is_bare_stmt,
+                    "is_returned": call.is_returned,
+                    "receiver_var": call.receiver_var,
+                    "method_name": call.method_name,
+                }
+                for call in fn.calls
+            ],
+        }
+        for fn in mod.functions
+    ]
+    intra_payload = [
+        {
+            "rule_id": d.rule_id,
+            "line": d.line,
+            "col": d.col,
+            "end_line": d.end_line,
+            "end_col": d.end_col,
+            "message": d.message,
+            "symbol": d.symbol,
+            "suggestion": d.suggestion,
+            "expression": d.expression,
+            "enclosing_qualname": d.enclosing_qualname,
+        }
+        for d in (mod.cached_intra_diagnostics or ())
+    ]
+    return {
+        "schema_version": CACHE_SCHEMA_VERSION,
+        "rel_posix": mod.rel_posix,
+        "file_sha256": mod.file_sha256,
+        "config_key": config_key,
+        "module": {
+            "raw_imports": mod.raw_imports,
+            "reexports": mod.reexports,
+            "star_imports": mod.star_imports,
+            "dunder_all": list(mod.dunder_all) if mod.dunder_all is not None else None,
+            "public_names": sorted(mod.public_names),
+            "module_var_types": mod.module_var_types,
+            "suppressions": {
+                "ignore_all": sorted(mod.suppressions.ignore_all_lines),
+                "by_line": {
+                    str(k): sorted(v) for k, v in mod.suppressions.ignore_rules_by_line.items()
+                },
+            },
+            "classes": classes_payload,
+            "functions": functions_payload,
+            "intra_diagnostics": intra_payload,
+        },
+    }
+
+
+def _deserialize_cached_module(
+    data: dict[str, Any],
+    file_path: Path,
+    rel_posix: str,
+    module_name: str,
+    index: ProjectIndex,
+) -> ModuleInfo | None:
+    """Reconstruct `ModuleInfo`, classes, and functions from validated JSON cache."""
+    try:
+        mdata = data["module"]
+        sup_raw = mdata["suppressions"]
+        suppressions = LineSuppressions(
+            ignore_all_lines=frozenset(int(x) for x in sup_raw["ignore_all"]),
+            ignore_rules_by_line={
+                int(k): frozenset(str(r) for r in v) for k, v in sup_raw["by_line"].items()
+            },
+        )
+        raw_imports = {str(k): str(v) for k, v in mdata["raw_imports"].items()}
+        dunder_all_raw = mdata.get("dunder_all")
+        dunder_all = tuple(str(x) for x in dunder_all_raw) if dunder_all_raw is not None else None
+
+        classes: dict[str, ClassInfo] = {}
+        for cls_qual, cdata in mdata["classes"].items():
+            cls_info = ClassInfo(
+                qualname=str(cdata["qualname"]),
+                name=str(cdata["name"]),
+                module_name=module_name,
+                bases=tuple(str(x) for x in cdata["bases"]),
+                raw_bases=tuple(str(x) for x in cdata.get("raw_bases", ())),
+                methods={str(k): str(v) for k, v in cdata["methods"].items()},
+                attr_types={str(k): str(v) for k, v in cdata["attr_types"].items()},
+                attr_type_union={
+                    str(k): tuple(str(x) for x in v) for k, v in cdata["attr_type_union"].items()
+                },
+                properties={str(k): str(v) for k, v in cdata["properties"].items()},
+                abstract_methods=frozenset(str(x) for x in cdata["abstract_methods"]),
+                is_protocol=bool(cdata["is_protocol"]),
+                is_abc=bool(cdata["is_abc"]),
+                has_async_limiter=bool(cdata["has_async_limiter"]),
+            )
+            classes[cls_qual] = cls_info
+
+        functions: list[FunctionInfo] = []
+        for fdata in mdata["functions"]:
+            calls = [
+                CallSite(
+                    callee_raw=str(cd["callee_raw"]),
+                    resolved_candidates=tuple(str(x) for x in cd["resolved_candidates"]),
+                    line=int(cd["line"]),
+                    col=int(cd["col"]),
+                    end_line=int(cd["end_line"]) if cd["end_line"] is not None else None,
+                    end_col=int(cd["end_col"]) if cd["end_col"] is not None else None,
+                    expression=str(cd["expression"]),
+                    is_awaited=bool(cd["is_awaited"]),
+                    is_offloaded=bool(cd["is_offloaded"]),
+                    in_for_iter=bool(cd["in_for_iter"]),
+                    in_except_handler=bool(cd["in_except_handler"]),
+                    is_bare_stmt=bool(cd["is_bare_stmt"]),
+                    is_returned=bool(cd["is_returned"]),
+                    receiver_var=(
+                        str(cd["receiver_var"]) if cd["receiver_var"] is not None else None
+                    ),
+                    method_name=str(cd["method_name"]) if cd["method_name"] is not None else None,
+                )
+                for cd in fdata["calls"]
+            ]
+            fn = FunctionInfo(
+                qualname=str(fdata["qualname"]),
+                name=str(fdata["name"]),
+                module_name=module_name,
+                file=file_path,
+                rel_posix=rel_posix,
+                line=int(fdata["line"]),
+                col=int(fdata["col"]),
+                is_async=bool(fdata["is_async"]),
+                is_async_generator=bool(fdata["is_async_generator"]),
+                is_async_context_manager=bool(fdata["is_async_context_manager"]),
+                class_qualname=(
+                    str(fdata["class_qualname"]) if fdata["class_qualname"] is not None else None
+                ),
+                node=None,
+                calls=calls,
+                local_types={str(k): str(v) for k, v in fdata["local_types"].items()},
+                local_type_union={
+                    str(k): tuple(str(x) for x in v) for k, v in fdata["local_type_union"].items()
+                },
+                return_types=tuple(str(x) for x in fdata["return_types"]),
+                param_depends={str(k): str(v) for k, v in fdata["param_depends"].items()},
+                local_partials={
+                    str(k): tuple(str(x) for x in v) for k, v in fdata["local_partials"].items()
+                },
+                var_call_bindings={
+                    str(k): tuple(str(x) for x in v)
+                    for k, v in fdata.get("var_call_bindings", {}).items()
+                },
+                has_async_limiter=bool(fdata["has_async_limiter"]),
+            )
+            functions.append(fn)
+
+        intra_diags = [
+            RawIntraDiagnostic(
+                rule_id=str(item["rule_id"]),
+                line=int(item["line"]),
+                col=int(item["col"]),
+                end_line=int(item["end_line"]) if item["end_line"] is not None else None,
+                end_col=int(item["end_col"]) if item["end_col"] is not None else None,
+                message=str(item["message"]),
+                symbol=str(item["symbol"]) if item["symbol"] is not None else None,
+                suggestion=str(item["suggestion"]) if item["suggestion"] is not None else None,
+                expression=str(item["expression"]),
+                enclosing_qualname=str(item["enclosing_qualname"]),
+            )
+            for item in mdata["intra_diagnostics"]
+        ]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    for cls_qual, cls_info in classes.items():
+        index.classes[cls_qual] = cls_info
+    for fn in functions:
+        index.functions[fn.qualname] = fn
+
+    return ModuleInfo(
+        module_name=module_name,
+        file=file_path,
+        rel_posix=rel_posix,
+        source="",
+        lines=(),
+        tree=None,
+        suppressions=suppressions,
+        imports=dict(raw_imports),
+        raw_imports=raw_imports,
+        reexports={str(k): str(v) for k, v in mdata["reexports"].items()},
+        star_imports=[str(x) for x in mdata["star_imports"]],
+        dunder_all=dunder_all,
+        public_names={str(x) for x in mdata["public_names"]},
+        module_var_types={str(k): str(v) for k, v in mdata["module_var_types"].items()},
+        classes=classes,
+        functions=functions,
+        from_cache=True,
+        cached_intra_diagnostics=intra_diags,
+    )

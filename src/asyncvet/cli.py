@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import shutil
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from asyncvet import __version__
 from asyncvet.analyzer import analyze_paths
-from asyncvet.baseline import BaselineError, filter_by_baseline, load_baseline, write_baseline
+from asyncvet.baseline import (
+    BaselineError,
+    filter_by_baseline_detailed,
+    load_baseline,
+    write_baseline,
+)
+from asyncvet.callgraph import compute_impacted_scope
 from asyncvet.config import DEFAULT_CONFIG_TEMPLATE, AsyncVetConfig, ConfigError, load_config
 from asyncvet.formatters import format_github, format_json, format_sarif, format_text
 from asyncvet.models import Severity
@@ -90,6 +99,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to JSON baseline file to suppress known pre-existing diagnostics.",
     )
     check_p.add_argument(
+        "--generate-baseline",
+        type=Path,
+        default=None,
+        help="Write a deterministic JSON baseline file for current diagnostics and exit 0.",
+    )
+    check_p.add_argument(
+        "--changed-since",
+        default=None,
+        help="Analyze changed files since <git-ref> plus all transitive async callers.",
+    )
+    check_p.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help="Directory for incremental JSON index cache (default: .asyncvet_cache).",
+    )
+    check_p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental JSON cache and force fresh AST parsing.",
+    )
+    check_p.add_argument(
         "--strict-parse",
         action="store_true",
         help="Exit with code 2 if any Python file fails UTF-8 decoding or AST parsing.",
@@ -150,7 +181,12 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _merge_cli_overrides(config: AsyncVetConfig, args: argparse.Namespace) -> AsyncVetConfig:
+def _merge_cli_overrides(
+    config: AsyncVetConfig,
+    args: argparse.Namespace,
+    *,
+    default_use_cache: bool = False,
+) -> AsyncVetConfig:
     select = config.select
     if getattr(args, "select", None):
         select = tuple(r.strip().upper() for r in args.select.split(",") if r.strip())
@@ -170,6 +206,16 @@ def _merge_cli_overrides(config: AsyncVetConfig, args: argparse.Namespace) -> As
     if getattr(args, "fail_on", None) is not None:
         fail_on = Severity(args.fail_on)
 
+    cache_dir = config.cache_dir
+    if getattr(args, "cache_dir", None):
+        cache_dir = str(args.cache_dir).strip()
+        if not cache_dir:
+            raise ConfigError("--cache-dir must not be empty.")
+
+    use_cache = default_use_cache
+    if getattr(args, "no_cache", False):
+        use_cache = False
+
     return AsyncVetConfig(
         include=config.include,
         exclude=config.exclude,
@@ -182,7 +228,67 @@ def _merge_cli_overrides(config: AsyncVetConfig, args: argparse.Namespace) -> As
         safe_calls=config.safe_calls,
         offload_functions=config.offload_functions,
         max_file_size_bytes=config.max_file_size_bytes,
+        cache_dir=cache_dir,
+        use_cache=use_cache,
     )
+
+
+def _validate_git_ref(ref: str) -> str:
+    cleaned = ref.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ch.isspace() or ch == "\x00" for ch in cleaned)
+    ):
+        raise ConfigError(f"Invalid git reference: {ref!r}")
+    return cleaned
+
+
+def _git_changed_rel_paths(ref: str, project_root: Path) -> set[str]:
+    safe_ref = _validate_git_ref(ref)
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        raise ConfigError("git executable was not found on PATH.")
+    top_res = subprocess.run(  # noqa: S603 - fixed git executable & validated ref
+        [git_exe, "rev-parse", "--show-toplevel"],
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if top_res.returncode != 0:
+        raise ConfigError("--changed-since requires running inside a git repository.")
+    git_root = Path(top_res.stdout.strip()).resolve()
+
+    diff_res = subprocess.run(  # noqa: S603 - fixed git executable & validated ref
+        [git_exe, "diff", "--name-only", safe_ref, "--"],
+        cwd=git_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diff_res.returncode != 0:
+        err = diff_res.stderr.strip() or f"exit code {diff_res.returncode}"
+        raise ConfigError(f"git diff failed for {safe_ref!r}: {err}")
+
+    untracked_res = subprocess.run(  # noqa: S603 - fixed git executable
+        [git_exe, "ls-files", "--others", "--exclude-standard"],
+        cwd=git_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw_paths = [*diff_res.stdout.splitlines(), *untracked_res.stdout.splitlines()]
+    rel_paths: set[str] = set()
+    resolved_root = project_root.resolve()
+    for line in raw_paths:
+        stripped = line.strip()
+        if not stripped or not stripped.endswith(".py"):
+            continue
+        candidate = (git_root / stripped).resolve()
+        with contextlib.suppress(ValueError):
+            rel_paths.add(candidate.relative_to(resolved_root).as_posix())
+    return rel_paths
 
 
 def _resolve_targets_and_config(
@@ -214,19 +320,61 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if resolved is None:
         return 2
     targets, config = resolved
-    config = _merge_cli_overrides(config, args)
+    config = _merge_cli_overrides(config, args, default_use_cache=True)
+
+    changed_rel_paths: set[str] | None = None
+    if getattr(args, "changed_since", None) is not None:
+        first = targets[0].resolve()
+        root_probe = first.parent if first.is_file() else first
+        changed_rel_paths = _git_changed_rel_paths(args.changed_since, root_probe)
 
     report = analyze_paths(targets, config=config)
     diagnostics = report.diagnostics
 
+    if changed_rel_paths is not None and report._index is not None:
+        impacted_fns = compute_impacted_scope(
+            report._index, changed_rel_paths, max_depth=config.max_depth
+        )
+        diagnostics = tuple(
+            d
+            for d in diagnostics
+            if d.location.as_posix_rel(report.root) in changed_rel_paths
+            or d.enclosing_qualname in impacted_fns
+            or any(
+                hop.symbol in impacted_fns
+                or hop.location.as_posix_rel(report.root) in changed_rel_paths
+                for hop in d.call_chain
+            )
+        )
+
+    if getattr(args, "generate_baseline", None) is not None:
+        count = write_baseline(args.generate_baseline, diagnostics, root=report.root)
+        print(f"Wrote {count} baseline entry(s) to {args.generate_baseline}")
+        return 0
+
+    baseline_suppressed: int | None = None
+    baseline_resolved: int | None = None
     if args.baseline is not None:
         fingerprints = load_baseline(args.baseline)
-        diagnostics = filter_by_baseline(diagnostics, fingerprints)
+        filtered = filter_by_baseline_detailed(diagnostics, fingerprints)
+        diagnostics = filtered.remaining
+        baseline_suppressed = filtered.suppressed_count
+        baseline_resolved = filtered.resolved_count
 
     if args.format == "text":
-        rendered = format_text(report, diagnostics)
+        rendered = format_text(
+            report,
+            diagnostics,
+            baseline_suppressed=baseline_suppressed,
+            baseline_resolved=baseline_resolved,
+        )
     elif args.format == "json":
-        rendered = format_json(report, diagnostics)
+        rendered = format_json(
+            report,
+            diagnostics,
+            baseline_suppressed=baseline_suppressed,
+            baseline_resolved=baseline_resolved,
+        )
     elif args.format == "sarif":
         rendered = format_sarif(report, diagnostics)
     else:

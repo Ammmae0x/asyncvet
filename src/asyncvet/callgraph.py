@@ -377,3 +377,33 @@ def find_transitive_blocking_calls(
                             queue.append((next_fn, (*hops, next_hop), depth + 1))
 
     return blocking_hits, nested_loop_hits
+
+
+def compute_impacted_scope(
+    index: ProjectIndex,
+    changed_rel_paths: set[str],
+    *,
+    max_depth: int = 8,
+) -> set[str]:
+    """Return function qualnames in *changed_rel_paths* or transitively calling them."""
+    reverse_edges: dict[str, set[str]] = {}
+    for caller_fn in index.functions.values():
+        for call in caller_fn.calls:
+            if call.is_offloaded:
+                continue
+            for callee in resolve_project_callees(call, index):
+                reverse_edges.setdefault(callee.qualname, set()).add(caller_fn.qualname)
+
+    impacted: set[str] = {
+        fn.qualname for fn in index.functions.values() if fn.rel_posix in changed_rel_paths
+    }
+    queue: deque[tuple[str, int]] = deque((q, 0) for q in sorted(impacted))
+    while queue:
+        fn_qual, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        for caller_qual in sorted(reverse_edges.get(fn_qual, ())):
+            if caller_qual not in impacted:
+                impacted.add(caller_qual)
+                queue.append((caller_qual, depth + 1))
+    return impacted

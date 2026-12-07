@@ -23,12 +23,14 @@ from asyncvet.indexer import (
     expr_to_dotted,
     extract_snippet,
     index_project,
+    save_uncached_modules_to_cache,
 )
 from asyncvet.models import (
     AnalysisReport,
     CallHop,
     Diagnostic,
     Location,
+    RawIntraDiagnostic,
     compute_fingerprint,
 )
 from asyncvet.rules import RULE_MAP
@@ -59,6 +61,7 @@ def analyze_paths(
 
     diagnostics = _run_all_rules(index, active_config)
     diagnostics.sort(key=lambda d: d.sort_key())
+    save_uncached_modules_to_cache(index, active_config)
 
     duration_ms = (time.perf_counter() - started) * 1000.0
     return AnalysisReport(
@@ -68,6 +71,7 @@ def analyze_paths(
         parse_errors=tuple(index.parse_errors),
         duration_ms=duration_ms,
         root=project_root,
+        _index=index,
     )
 
 
@@ -86,11 +90,38 @@ def _emit(
     expression: str,
     config: AsyncVetConfig,
     call_chain: tuple[CallHop, ...] = (),
+    enclosing_qualname: str = "",
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
+    if raw_sink is not None:
+        raw_sink.append(
+            RawIntraDiagnostic(
+                rule_id=rule_id,
+                line=line,
+                col=col,
+                end_line=end_line,
+                end_col=end_col,
+                message=message,
+                symbol=symbol,
+                suggestion=suggestion,
+                expression=expression,
+                enclosing_qualname=enclosing_qualname,
+            )
+        )
+        return
+
     if not config.is_rule_enabled(rule_id, mod.rel_posix):
         return
     if mod.suppressions.is_suppressed(line, rule_id):
         return
+
+    norm_expr = " ".join(expression.split())
+    occ_index = 0
+    if occ_tracker is not None:
+        occ_key = (mod.rel_posix, enclosing_qualname, rule_id, symbol or "", norm_expr)
+        occ_index = occ_tracker.get(occ_key, 0)
+        occ_tracker[occ_key] = occ_index + 1
 
     spec = RULE_MAP[rule_id]
     loc = Location(
@@ -100,7 +131,14 @@ def _emit(
         end_line=end_line,
         end_col=end_col,
     )
-    fingerprint = compute_fingerprint(mod.rel_posix, rule_id, symbol, expression)
+    fingerprint = compute_fingerprint(
+        mod.rel_posix,
+        rule_id,
+        symbol,
+        expression,
+        enclosing_qualname=enclosing_qualname,
+        occurrence_index=occ_index,
+    )
     diagnostics.append(
         Diagnostic(
             rule_id=spec.id,
@@ -113,6 +151,8 @@ def _emit(
             suggestion=suggestion,
             call_chain=call_chain,
             fingerprint=fingerprint,
+            enclosing_qualname=enclosing_qualname,
+            occurrence_index=occ_index,
         )
     )
 
@@ -121,27 +161,77 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
     diagnostics: list[Diagnostic] = []
     extra_blocking = frozenset(config.extra_blocking_calls)
     safe_calls = frozenset(config.safe_calls)
+    occ_tracker: dict[tuple[str, str, str, str, str], int] = {}
 
     for mod in index.modules.values():
+        if mod.cached_intra_diagnostics is None:
+            raw_intra: list[RawIntraDiagnostic] = []
+            for fn in mod.functions:
+                if not fn.is_async or fn.node is None:
+                    continue
+                scope_nodes = _walk_own_scope(fn.node)
+                has_limiter = _has_async_limiter_for_fn(mod, fn)
+                _check_unbounded_gather(
+                    diagnostics,
+                    mod,
+                    fn,
+                    has_limiter,
+                    config,
+                    scope_nodes=scope_nodes,
+                    occ_tracker=occ_tracker,
+                    raw_sink=raw_intra,
+                )
+                _check_sync_locks_and_iterators_and_tasks(
+                    diagnostics,
+                    mod,
+                    fn,
+                    config,
+                    scope_nodes=scope_nodes,
+                    occ_tracker=occ_tracker,
+                    raw_sink=raw_intra,
+                )
+                _check_cancellation_and_retries(
+                    diagnostics,
+                    mod,
+                    fn,
+                    config,
+                    scope_nodes=scope_nodes,
+                    occ_tracker=occ_tracker,
+                    raw_sink=raw_intra,
+                )
+            mod.cached_intra_diagnostics = raw_intra
+
+        for raw in mod.cached_intra_diagnostics:
+            _emit(
+                diagnostics,
+                rule_id=raw.rule_id,
+                mod=mod,
+                line=raw.line,
+                col=raw.col,
+                end_line=raw.end_line,
+                end_col=raw.end_col,
+                message=raw.message,
+                symbol=raw.symbol,
+                suggestion=raw.suggestion,
+                expression=raw.expression,
+                config=config,
+                enclosing_qualname=raw.enclosing_qualname,
+                occ_tracker=occ_tracker,
+            )
+
         for fn in mod.functions:
             if not fn.is_async:
                 continue
-
-            scope_nodes = _walk_own_scope(fn.node)
             _check_direct_calls(
                 diagnostics,
                 mod,
                 fn,
                 index,
                 config,
-                scope_nodes=scope_nodes,
                 extra_blocking=extra_blocking,
                 safe_calls=safe_calls,
+                occ_tracker=occ_tracker,
             )
-            _check_sync_locks_and_iterators_and_tasks(
-                diagnostics, mod, fn, config, scope_nodes=scope_nodes
-            )
-            _check_cancellation_and_retries(diagnostics, mod, fn, config, scope_nodes=scope_nodes)
 
     # Inter-procedural rules AV002 & transitive AV004.
     blk_hits, loop_hits = find_transitive_blocking_calls(
@@ -174,6 +264,8 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
             expression=f"{hit.entry_call.expression}->{hit.blocking_name}",
             config=config,
             call_chain=hit.chain,
+            enclosing_qualname=hit.async_fn.qualname,
+            occ_tracker=occ_tracker,
         )
 
     for loop_hit in loop_hits:
@@ -195,9 +287,25 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
             expression=f"{loop_hit.entry_call.expression}->{loop_hit.loop_call_name}",
             config=config,
             call_chain=loop_hit.chain,
+            enclosing_qualname=loop_hit.async_fn.qualname,
+            occ_tracker=occ_tracker,
         )
 
     return diagnostics
+
+
+def _has_async_limiter_for_fn(mod: ModuleInfo, fn: FunctionInfo) -> bool:
+    cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
+    nested_prefix = f"{fn.qualname}.<locals>."
+    has_nested_limiter = any(
+        other.has_async_limiter and other.qualname.startswith(nested_prefix)
+        for other in mod.functions
+    )
+    return (
+        fn.has_async_limiter
+        or has_nested_limiter
+        or (cls_info.has_async_limiter if cls_info else False)
+    )
 
 
 def _check_direct_calls(
@@ -207,22 +315,10 @@ def _check_direct_calls(
     index: ProjectIndex,
     config: AsyncVetConfig,
     *,
-    scope_nodes: list[ast.AST],
     extra_blocking: frozenset[str],
     safe_calls: frozenset[str],
+    occ_tracker: dict[tuple[str, str, str, str, str], int],
 ) -> None:
-    cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
-    nested_prefix = f"{fn.qualname}.<locals>."
-    has_nested_limiter = any(
-        other.has_async_limiter and other.qualname.startswith(nested_prefix)
-        for other in mod.functions
-    )
-    has_limiter = (
-        fn.has_async_limiter
-        or has_nested_limiter
-        or (cls_info.has_async_limiter if cls_info else False)
-    )
-
     for call in fn.calls:
         if call.is_offloaded:
             continue
@@ -243,6 +339,8 @@ def _check_direct_calls(
                 suggestion="Use `await ...` directly instead of starting an event loop.",
                 expression=call.expression,
                 config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
             )
             continue
 
@@ -270,6 +368,8 @@ def _check_direct_calls(
                     suggestion=suggestion,
                     expression=call.expression,
                     config=config,
+                    enclosing_qualname=fn.qualname,
+                    occ_tracker=occ_tracker,
                 )
 
         # AV011 unawaited coroutine call (bare statement calling project async def)
@@ -299,11 +399,10 @@ def _check_direct_calls(
                         ),
                         expression=call.expression,
                         config=config,
+                        enclosing_qualname=fn.qualname,
+                        occ_tracker=occ_tracker,
                     )
                     break
-
-    # AV006 unbounded asyncio.gather(*...)
-    _check_unbounded_gather(diagnostics, mod, fn, has_limiter, config, scope_nodes=scope_nodes)
 
 
 def _matches_blocking_iterator(call: CallSite) -> str | None:
@@ -341,6 +440,8 @@ def _check_unbounded_gather(
     config: AsyncVetConfig,
     *,
     scope_nodes: list[ast.AST],
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
     if has_limiter:
         return
@@ -381,6 +482,9 @@ def _check_unbounded_gather(
             suggestion="Guard dynamic fan-out with `asyncio.Semaphore(limit)` or a worker pool.",
             expression=expr,
             config=config,
+            enclosing_qualname=fn.qualname,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
         )
 
 
@@ -391,6 +495,8 @@ def _check_sync_locks_and_iterators_and_tasks(
     config: AsyncVetConfig,
     *,
     scope_nodes: list[ast.AST],
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
     cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
     sync_lock_vars: set[str] = set()
@@ -471,6 +577,9 @@ def _check_sync_locks_and_iterators_and_tasks(
                         suggestion="Replace `threading.Lock` with `asyncio.Lock` + `async with`.",
                         expression=f"with {lock_name}",
                         config=config,
+                        enclosing_qualname=fn.qualname,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_sink,
                     )
         elif isinstance(node, ast.Call):
             if (
@@ -494,11 +603,30 @@ def _check_sync_locks_and_iterators_and_tasks(
                     suggestion="Use `async with asyncio.Lock():` instead.",
                     expression=f"{lock_name}.acquire()",
                     config=config,
+                    enclosing_qualname=fn.qualname,
+                    occ_tracker=occ_tracker,
+                    raw_sink=raw_sink,
                 )
         elif isinstance(node, (ast.For, ast.comprehension)):
-            _check_blocking_for_iter(diagnostics, mod, fn, node.iter, blocking_iter_vars, config)
+            _check_blocking_for_iter(
+                diagnostics,
+                mod,
+                fn,
+                node.iter,
+                blocking_iter_vars,
+                config,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
+            )
 
-    _check_dangling_tasks(diagnostics, mod, fn, config)
+    _check_dangling_tasks(
+        diagnostics,
+        mod,
+        fn,
+        config,
+        occ_tracker=occ_tracker,
+        raw_sink=raw_sink,
+    )
 
 
 def _check_blocking_for_iter(
@@ -508,6 +636,9 @@ def _check_blocking_for_iter(
     iter_expr: ast.AST,
     blocking_iter_vars: set[str],
     config: AsyncVetConfig,
+    *,
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
     if isinstance(iter_expr, ast.Call):
         for call in fn.calls:
@@ -529,6 +660,9 @@ def _check_blocking_for_iter(
                         suggestion=BLOCKING_ITERATOR_CALLS[matched],
                         expression=call.expression,
                         config=config,
+                        enclosing_qualname=fn.qualname,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_sink,
                     )
                 return
     elif isinstance(iter_expr, ast.Name) and iter_expr.id in blocking_iter_vars:
@@ -545,6 +679,9 @@ def _check_blocking_for_iter(
             suggestion=BLOCKING_ITERATOR_CALLS["builtins.open"],
             expression=iter_expr.id,
             config=config,
+            enclosing_qualname=fn.qualname,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
         )
 
 
@@ -742,7 +879,12 @@ def _check_dangling_tasks(
     mod: ModuleInfo,
     fn: FunctionInfo,
     config: AsyncVetConfig,
+    *,
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
+    if fn.node is None:
+        return
     events = _collect_scope_events_ordered(fn.node)
 
     # Identify TaskGroup contexts and typed TaskGroup variables/parameters.
@@ -786,6 +928,9 @@ def _check_dangling_tasks(
                 ),
                 expression=extract_snippet(mod.lines, node.value, "create_task(...)"),
                 config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
 
     var_bindings, container_bindings = _collect_task_bindings(events, mod, fn, tg_vars)
@@ -846,6 +991,9 @@ def _check_dangling_tasks(
                 ),
                 expression=f"{var_name} = create_task(...)",
                 config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
 
     # 3. Direct container literals holding tasks assigned to a local variable.
@@ -869,6 +1017,9 @@ def _check_dangling_tasks(
                 suggestion="Await the tasks (`await asyncio.gather(*tasks)`) or store on `self`.",
                 expression=f"{container_name} = [create_task(...)]",
                 config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
 
 
@@ -1185,9 +1336,22 @@ def _check_cancellation_and_retries(
     config: AsyncVetConfig,
     *,
     scope_nodes: list[ast.AST],
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
     _ = scope_nodes
-    _check_cancellation_block(diagnostics, list(fn.node.body), mod, fn, config, trailing_slices=())
+    if fn.node is None:
+        return
+    _check_cancellation_block(
+        diagnostics,
+        list(fn.node.body),
+        mod,
+        fn,
+        config,
+        trailing_slices=(),
+        occ_tracker=occ_tracker,
+        raw_sink=raw_sink,
+    )
 
 
 def _check_cancellation_block(
@@ -1198,6 +1362,8 @@ def _check_cancellation_block(
     config: AsyncVetConfig,
     *,
     trailing_slices: tuple[list[ast.stmt], ...],
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
     try_types = (ast.Try, ast.TryStar)
     for idx, node in enumerate(stmts):
@@ -1224,32 +1390,79 @@ def _check_cancellation_block(
                         suggestion="Do not suppress `CancelledError` or `BaseException`.",
                         expression=extract_snippet(mod.lines, item.context_expr, "suppress(...)"),
                         config=config,
+                        enclosing_qualname=fn.qualname,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_sink,
                     )
             _check_cancellation_block(
-                diagnostics, node.body, mod, fn, config, trailing_slices=next_trailing
+                diagnostics,
+                node.body,
+                mod,
+                fn,
+                config,
+                trailing_slices=next_trailing,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
             continue
 
         if isinstance(node, ast.If):
             _check_cancellation_block(
-                diagnostics, node.body, mod, fn, config, trailing_slices=next_trailing
+                diagnostics,
+                node.body,
+                mod,
+                fn,
+                config,
+                trailing_slices=next_trailing,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
             _check_cancellation_block(
-                diagnostics, node.orelse, mod, fn, config, trailing_slices=next_trailing
+                diagnostics,
+                node.orelse,
+                mod,
+                fn,
+                config,
+                trailing_slices=next_trailing,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
             continue
 
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            _check_cancellation_block(diagnostics, node.body, mod, fn, config, trailing_slices=())
             _check_cancellation_block(
-                diagnostics, node.orelse, mod, fn, config, trailing_slices=next_trailing
+                diagnostics,
+                node.body,
+                mod,
+                fn,
+                config,
+                trailing_slices=(),
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
+            )
+            _check_cancellation_block(
+                diagnostics,
+                node.orelse,
+                mod,
+                fn,
+                config,
+                trailing_slices=next_trailing,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
             continue
 
         if isinstance(node, ast.Match):
             for case in node.cases:
                 _check_cancellation_block(
-                    diagnostics, case.body, mod, fn, config, trailing_slices=next_trailing
+                    diagnostics,
+                    case.body,
+                    mod,
+                    fn,
+                    config,
+                    trailing_slices=next_trailing,
+                    occ_tracker=occ_tracker,
+                    raw_sink=raw_sink,
                 )
             continue
 
@@ -1275,6 +1488,9 @@ def _check_cancellation_block(
                             suggestion=f"Move `{kw}` outside `finally` so exceptions propagate.",
                             expression=kw,
                             config=config,
+                            enclosing_qualname=fn.qualname,
+                            occ_tracker=occ_tracker,
+                            raw_sink=raw_sink,
                         )
                     elif fn.is_async_generator and isinstance(inner, (ast.Yield, ast.YieldFrom)):
                         _emit(
@@ -1293,6 +1509,9 @@ def _check_cancellation_block(
                             suggestion="Perform non-yielding cleanup in `finally`.",
                             expression="yield",
                             config=config,
+                            enclosing_qualname=fn.qualname,
+                            occ_tracker=occ_tracker,
+                            raw_sink=raw_sink,
                         )
 
             for handler in node.handlers:
@@ -1323,6 +1542,9 @@ def _check_cancellation_block(
                         suggestion="Always end cancellation handlers with `raise`.",
                         expression=f"except {exc_label}",
                         config=config,
+                        enclosing_qualname=fn.qualname,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_sink,
                     )
 
                 if catches_cancel and fn.is_async_generator:
@@ -1345,6 +1567,9 @@ def _check_cancellation_block(
                                     suggestion="Clean up and `raise` instead of yielding.",
                                     expression="yield",
                                     config=config,
+                                    enclosing_qualname=fn.qualname,
+                                    occ_tracker=occ_tracker,
+                                    raw_sink=raw_sink,
                                 )
 
                 # AV008: recursive self-await inside except block
@@ -1376,20 +1601,51 @@ def _check_cancellation_block(
                                     mod.lines, inner, f"await {fn.name}(...)"
                                 ),
                                 config=config,
+                                enclosing_qualname=fn.qualname,
+                                occ_tracker=occ_tracker,
+                                raw_sink=raw_sink,
                             )
 
                 _check_cancellation_block(
-                    diagnostics, handler.body, mod, fn, config, trailing_slices=next_trailing
+                    diagnostics,
+                    handler.body,
+                    mod,
+                    fn,
+                    config,
+                    trailing_slices=next_trailing,
+                    occ_tracker=occ_tracker,
+                    raw_sink=raw_sink,
                 )
 
             _check_cancellation_block(
-                diagnostics, node.body, mod, fn, config, trailing_slices=next_trailing
+                diagnostics,
+                node.body,
+                mod,
+                fn,
+                config,
+                trailing_slices=next_trailing,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
             _check_cancellation_block(
-                diagnostics, node.orelse, mod, fn, config, trailing_slices=next_trailing
+                diagnostics,
+                node.orelse,
+                mod,
+                fn,
+                config,
+                trailing_slices=next_trailing,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
             _check_cancellation_block(
-                diagnostics, node.finalbody, mod, fn, config, trailing_slices=()
+                diagnostics,
+                node.finalbody,
+                mod,
+                fn,
+                config,
+                trailing_slices=(),
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
             )
 
 
