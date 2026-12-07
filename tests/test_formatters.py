@@ -53,3 +53,152 @@ async def endpoint() -> None:
     assert gh.startswith(
         "::error file=flow.py,line=8,col=5,title=AV002 (transitive-blocking-call)::"
     )
+
+
+def test_format_github_escapes_and_maps_all_severities(tmp_path: Path) -> None:
+    from asyncvet.models import Category, Diagnostic, Location, Severity, compute_fingerprint
+
+    weird_file = tmp_path / "pkg" / "a,b:c%d.py"
+    diags = (
+        Diagnostic(
+            rule_id="AV001",
+            rule_name="direct-blocking-call",
+            message="100% slow:\nline2,more\r\nend",
+            severity=Severity.ERROR,
+            category=Category.BLOCKING_IO,
+            location=Location(file=weird_file, line=3, col=4),
+            symbol="time.sleep",
+            suggestion="use asyncio.sleep(1): safe, fast 50%",
+            fingerprint=compute_fingerprint(
+                "pkg/a,b:c%d.py", "AV001", "time.sleep", "time.sleep(1)"
+            ),
+        ),
+        Diagnostic(
+            rule_id="AV005",
+            rule_name="dangling-background-task",
+            message="task dropped",
+            severity=Severity.WARNING,
+            category=Category.TASK_LIFECYCLE,
+            location=Location(file=weird_file, line=6, col=1),
+        ),
+        Diagnostic(
+            rule_id="AV006",
+            rule_name="unbounded-concurrency-gather",
+            message="notice msg",
+            severity=Severity.INFO,
+            category=Category.CONCURRENCY,
+            location=Location(file=weird_file, line=9, col=2),
+        ),
+    )
+    from asyncvet.models import AnalysisReport
+
+    report = AnalysisReport(diagnostics=diags, files_scanned=1, functions_indexed=3, root=tmp_path)
+    out = format_github(report, diags).splitlines()
+    assert len(out) == 3
+    assert out[0].startswith(
+        "::error file=pkg/a%2Cb%3Ac%25d.py,line=3,col=4,title=AV001 (direct-blocking-call)::"
+    )
+    assert "100%25 slow:%0Aline2,more%0D%0Aend use asyncio.sleep(1): safe, fast 50%25" in out[0]
+    assert out[1].startswith("::warning file=pkg/a%2Cb%3Ac%25d.py,line=6,col=1,")
+    assert out[2].startswith("::notice file=pkg/a%2Cb%3Ac%25d.py,line=9,col=2,")
+
+
+def test_format_gitlab_schema_and_fingerprints(tmp_path: Path) -> None:
+    from asyncvet.formatters import format_gitlab
+    from asyncvet.models import AnalysisReport, Category, Diagnostic, Location, Severity
+
+    (tmp_path / "svc.py").write_text(
+        "import time\nasync def f(): time.sleep(1)\n", encoding="utf-8"
+    )
+    report = analyze_paths([tmp_path], root=tmp_path)
+    entries = json.loads(format_gitlab(report, report.diagnostics))
+    assert isinstance(entries, list)
+    assert len(entries) == 1
+    item = entries[0]
+    assert set(item.keys()) == {"description", "check_name", "fingerprint", "severity", "location"}
+    assert item["check_name"] == "AV001 (direct-blocking-call)"
+    assert item["fingerprint"] == report.diagnostics[0].fingerprint
+    assert item["severity"] == "major"
+    assert item["location"] == {"path": "svc.py", "lines": {"begin": 2}}
+
+    # Check warning and info severity mapping + empty array
+    extra = (
+        Diagnostic(
+            rule_id="AV005",
+            rule_name="dangling-background-task",
+            message="warn msg",
+            severity=Severity.WARNING,
+            category=Category.TASK_LIFECYCLE,
+            location=Location(file=tmp_path / "svc.py", line=4, col=1),
+        ),
+        Diagnostic(
+            rule_id="AV006",
+            rule_name="unbounded-concurrency-gather",
+            message="info msg",
+            severity=Severity.INFO,
+            category=Category.CONCURRENCY,
+            location=Location(file=tmp_path / "svc.py", line=8, col=1),
+        ),
+    )
+    mapped = json.loads(format_gitlab(AnalysisReport(root=tmp_path), extra))
+    assert [m["severity"] for m in mapped] == ["minor", "info"]
+    assert all(m["fingerprint"] for m in mapped)
+    assert json.loads(format_gitlab(report, ())) == []
+
+
+def test_format_statistics_sorting_and_json(tmp_path: Path) -> None:
+    from asyncvet.formatters import format_statistics, format_statistics_json
+    from asyncvet.models import AnalysisReport, Category, Diagnostic, Location, Severity
+
+    f = tmp_path / "m.py"
+    diags = (
+        Diagnostic(
+            rule_id="AV005",
+            rule_name="dangling-background-task",
+            message="m1",
+            severity=Severity.WARNING,
+            category=Category.TASK_LIFECYCLE,
+            location=Location(file=f, line=1, col=1),
+        ),
+        Diagnostic(
+            rule_id="AV001",
+            rule_name="direct-blocking-call",
+            message="m2",
+            severity=Severity.ERROR,
+            category=Category.BLOCKING_IO,
+            location=Location(file=f, line=2, col=1),
+        ),
+        Diagnostic(
+            rule_id="AV001",
+            rule_name="direct-blocking-call",
+            message="m3",
+            severity=Severity.ERROR,
+            category=Category.BLOCKING_IO,
+            location=Location(file=f, line=3, col=1),
+        ),
+        Diagnostic(
+            rule_id="AV002",
+            rule_name="transitive-blocking-call",
+            message="m4",
+            severity=Severity.ERROR,
+            category=Category.BLOCKING_IO,
+            location=Location(file=f, line=4, col=1),
+        ),
+    )
+    report = AnalysisReport(diagnostics=diags, files_scanned=1, functions_indexed=2, root=tmp_path)
+    text = format_statistics(report, diags, baseline_suppressed=3, baseline_resolved=1)
+    lines = text.splitlines()
+    # AV001 (2) before tie AV002 (1) before tie AV005 (1)
+    av1_idx = next(i for i, ln in enumerate(lines) if "AV001" in ln)
+    av2_idx = next(i for i, ln in enumerate(lines) if "AV002" in ln)
+    av5_idx = next(i for i, ln in enumerate(lines) if "AV005" in ln)
+    assert av1_idx < av2_idx < av5_idx
+    assert "Baseline: suppressed 3 known issue(s), 1 resolved." in text
+
+    stat_json = json.loads(
+        format_statistics_json(report, diags, baseline_suppressed=3, baseline_resolved=1)
+    )
+    assert [row["rule_id"] for row in stat_json["statistics"]] == ["AV001", "AV002", "AV005"]
+    assert [row["count"] for row in stat_json["statistics"]] == [2, 1, 1]
+    assert stat_json["summary"]["baselined_suppressed"] == 3
+    assert "No diagnostics found" in format_statistics(report, ())

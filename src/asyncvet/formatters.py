@@ -1,4 +1,4 @@
-"""Output formatters: human-readable text, JSON, SARIF 2.1.0, and GitHub Actions."""
+"""Output formatters: human-readable text, JSON, SARIF 2.1.0, GitHub Actions, GitLab, and stats."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from asyncvet import __version__
-from asyncvet.models import AnalysisReport, Diagnostic, Severity
+from asyncvet.models import AnalysisReport, Diagnostic, Severity, compute_fingerprint
 from asyncvet.rules import RULES
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -296,3 +296,119 @@ def format_github(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) -
             f"col={diag.location.col},title={title}::{msg}"
         )
     return "\n".join(lines)
+
+
+def _gitlab_severity(severity: Severity) -> str:
+    if severity is Severity.ERROR:
+        return "major"
+    if severity is Severity.WARNING:
+        return "minor"
+    return "info"
+
+
+def format_gitlab(report: AnalysisReport, diagnostics: tuple[Diagnostic, ...]) -> str:
+    """Format diagnostics as a GitLab Code Quality JSON array."""
+    entries: list[dict[str, object]] = []
+    for diag in diagnostics:
+        rel = diag.location.as_posix_rel(report.root).replace("\\", "/")
+        fingerprint = diag.fingerprint or compute_fingerprint(
+            rel,
+            diag.rule_id,
+            diag.symbol,
+            diag.message,
+            enclosing_qualname=diag.enclosing_qualname,
+            occurrence_index=diag.occurrence_index,
+        )
+        description = (
+            f"{diag.message} {diag.suggestion}".strip() if diag.suggestion else diag.message
+        )
+        entries.append(
+            {
+                "description": description,
+                "check_name": f"{diag.rule_id} ({diag.rule_name})",
+                "fingerprint": fingerprint,
+                "severity": _gitlab_severity(diag.severity),
+                "location": {
+                    "path": rel,
+                    "lines": {"begin": diag.location.line},
+                },
+            }
+        )
+    return json.dumps(entries, indent=2)
+
+
+def _collect_rule_statistics(
+    diagnostics: tuple[Diagnostic, ...],
+) -> list[dict[str, object]]:
+    grouped: dict[tuple[str, str, str], int] = {}
+    for diag in diagnostics:
+        key = (diag.rule_id, diag.rule_name, diag.severity.value)
+        grouped[key] = grouped.get(key, 0) + 1
+    rows = [
+        {"rule_id": rule_id, "rule_name": rule_name, "severity": severity, "count": count}
+        for (rule_id, rule_name, severity), count in sorted(
+            grouped.items(), key=lambda item: (-item[1], item[0][0])
+        )
+    ]
+    return rows
+
+
+def format_statistics(
+    report: AnalysisReport,
+    diagnostics: tuple[Diagnostic, ...],
+    *,
+    baseline_suppressed: int | None = None,
+    baseline_resolved: int | None = None,
+) -> str:
+    """Format a sorted per-rule diagnostic frequency summary for terminal display."""
+    rows = _collect_rule_statistics(diagnostics)
+    lines: list[str] = []
+    if not rows:
+        lines.append("No diagnostics found.")
+    else:
+        lines.append(f"{'Rule':<7} {'Severity':<9} {'Count':>5}  Name")
+        lines.append(f"{'-' * 7} {'-' * 9} {'-' * 5}  {'-' * 30}")
+        for row in rows:
+            lines.append(
+                f"{row['rule_id']:<7} {row['severity']:<9} {row['count']:>5}  {row['rule_name']}"
+            )
+    lines.append("")
+    lines.append(
+        f"Checked {report.files_scanned} file(s), indexed {report.functions_indexed} function(s) "
+        f"in {report.duration_ms:.1f}ms: "
+        f"{len(diagnostics)} total diagnostic(s) across {len(rows)} rule(s)."
+    )
+    if baseline_suppressed is not None:
+        resolved = baseline_resolved or 0
+        lines.append(
+            f"Baseline: suppressed {baseline_suppressed} known issue(s), {resolved} resolved."
+        )
+    return "\n".join(lines)
+
+
+def format_statistics_json(
+    report: AnalysisReport,
+    diagnostics: tuple[Diagnostic, ...],
+    *,
+    baseline_suppressed: int | None = None,
+    baseline_resolved: int | None = None,
+) -> str:
+    """Format sorted per-rule diagnostic frequency statistics as JSON."""
+    rows = _collect_rule_statistics(diagnostics)
+    summary: dict[str, object] = {
+        "files_scanned": report.files_scanned,
+        "functions_indexed": report.functions_indexed,
+        "duration_ms": round(report.duration_ms, 2),
+        "total_diagnostics": len(diagnostics),
+        "unique_rules": len(rows),
+    }
+    if baseline_suppressed is not None:
+        summary["baselined_suppressed"] = baseline_suppressed
+        summary["baselined_resolved"] = baseline_resolved or 0
+    payload = {
+        "schema_version": "1.0",
+        "tool": {"name": "asyncvet", "version": __version__},
+        "summary": summary,
+        "statistics": rows,
+    }
+    return json.dumps(payload, indent=2)

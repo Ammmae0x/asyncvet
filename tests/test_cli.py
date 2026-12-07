@@ -86,3 +86,72 @@ def test_cli_doctor_text_json_and_invalid_config(
     bad_payload = json.loads(capsys.readouterr().out)
     assert bad_payload["config_valid"] is False
     assert bad_payload["hints"]
+
+
+def test_cli_gitlab_statistics_and_explain_enhancements(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from asyncvet.rules import RULES
+
+    src = tmp_path / "app.py"
+    src.write_text(
+        """
+import asyncio
+import time
+
+async def worker() -> None:
+    time.sleep(0.1)
+    time.sleep(0.2)
+    asyncio.create_task(asyncio.sleep(0))
+""",
+        encoding="utf-8",
+    )
+
+    # --format gitlab
+    capsys.readouterr()
+    rc_gl = main(["check", str(src), "--format", "gitlab"])
+    assert rc_gl == 1
+    gl_data = json.loads(capsys.readouterr().out)
+    assert len(gl_data) == 3
+    assert {item["check_name"].split()[0] for item in gl_data} == {"AV001", "AV005"}
+    assert all(item["location"]["path"] == "app.py" for item in gl_data)
+
+    # --statistics text + json + baseline interaction
+    capsys.readouterr()
+    assert main(["check", str(src), "--statistics"]) == 1
+    stat_txt = capsys.readouterr().out
+    assert "AV001" in stat_txt and "AV005" in stat_txt
+    assert stat_txt.index("AV001") < stat_txt.index("AV005")
+
+    capsys.readouterr()
+    assert main(["check", str(src), "--statistics", "--format", "json"]) == 1
+    stat_json = json.loads(capsys.readouterr().out)
+    assert [r["rule_id"] for r in stat_json["statistics"]] == ["AV001", "AV005"]
+    assert [r["count"] for r in stat_json["statistics"]] == [2, 1]
+
+    baseline_path = tmp_path / "base.json"
+    assert main(["baseline", str(src), "-o", str(baseline_path)]) == 0
+    capsys.readouterr()
+    assert main(["check", str(src), "--baseline", str(baseline_path), "--statistics"]) == 0
+    clean_stat = capsys.readouterr().out
+    assert "Baseline: suppressed 3 known issue(s), 0 resolved." in clean_stat
+
+    # asyncvet explain case-insensitive, suppression syntax, --json, all rules, unknown rule
+    capsys.readouterr()
+    assert main(["explain", "av002"]) == 0
+    exp_out = capsys.readouterr().out
+    assert "AV002" in exp_out
+    assert "# asyncvet: ignore[AV002]" in exp_out
+
+    for rule in RULES:
+        capsys.readouterr()
+        assert main(["explain", rule.id.lower(), "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["id"] == rule.id
+        assert payload["suppression"] == f"# asyncvet: ignore[{rule.id}]"
+        assert payload["bad_example"] and payload["good_example"]
+
+    capsys.readouterr()
+    assert main(["explain", "AV999"]) == 2
+    err = capsys.readouterr().err
+    assert "AV001" in err and "AV002" in err

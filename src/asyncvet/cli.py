@@ -29,7 +29,15 @@ from asyncvet.config import (
     find_config_file,
     load_config,
 )
-from asyncvet.formatters import format_github, format_json, format_sarif, format_text
+from asyncvet.formatters import (
+    format_github,
+    format_gitlab,
+    format_json,
+    format_sarif,
+    format_statistics,
+    format_statistics_json,
+    format_text,
+)
 from asyncvet.models import Severity
 from asyncvet.rules import RULES, get_rule
 
@@ -69,9 +77,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "sarif", "github"),
+        choices=("text", "json", "sarif", "github", "gitlab"),
         default="text",
         help="Output format (default: text).",
+    )
+    check_p.add_argument(
+        "--statistics",
+        action="store_true",
+        help="Output a sorted summary breakdown of diagnostics per rule ID.",
     )
     check_p.add_argument(
         "--output",
@@ -169,6 +182,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Show detailed documentation and examples for a rule ID (e.g. AV002).",
     )
     explain_p.add_argument("rule_id", help="Rule identifier such as AV001 or AV002.")
+    explain_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Output rule documentation as machine-readable JSON.",
+    )
 
     # init
     init_p = subparsers.add_parser(
@@ -413,7 +431,22 @@ def _cmd_check(args: argparse.Namespace) -> int:
         baseline_suppressed = filtered.suppressed_count
         baseline_resolved = filtered.resolved_count
 
-    if args.format == "text":
+    if getattr(args, "statistics", False):
+        if args.format == "json":
+            rendered = format_statistics_json(
+                report,
+                diagnostics,
+                baseline_suppressed=baseline_suppressed,
+                baseline_resolved=baseline_resolved,
+            )
+        else:
+            rendered = format_statistics(
+                report,
+                diagnostics,
+                baseline_suppressed=baseline_suppressed,
+                baseline_resolved=baseline_resolved,
+            )
+    elif args.format == "text":
         rendered = format_text(
             report,
             diagnostics,
@@ -429,6 +462,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         )
     elif args.format == "sarif":
         rendered = format_sarif(report, diagnostics)
+    elif args.format == "gitlab":
+        rendered = format_gitlab(report, diagnostics)
     else:
         rendered = format_github(report, diagnostics)
 
@@ -462,14 +497,31 @@ def _cmd_rules() -> int:
     return 0
 
 
-def _cmd_explain(rule_id: str) -> int:
+def _cmd_explain(rule_id: str, *, as_json: bool = False) -> int:
     spec = get_rule(rule_id)
     if spec is None:
+        valid_ids = ", ".join(r.id for r in RULES)
         print(
-            f"error: unknown rule '{rule_id}'. Run `asyncvet rules` to list all rules.",
+            f"error: unknown rule '{rule_id}'. Valid rules: {valid_ids}. "
+            "Run `asyncvet rules` for summaries.",
             file=sys.stderr,
         )
         return 2
+    suppression = f"# asyncvet: ignore[{spec.id}]"
+    if as_json:
+        payload = {
+            "id": spec.id,
+            "name": spec.name,
+            "severity": spec.severity.value,
+            "category": spec.category.value,
+            "summary": spec.summary,
+            "explanation": spec.explanation,
+            "bad_example": spec.bad_example,
+            "good_example": spec.good_example,
+            "suppression": suppression,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
     print(f"{spec.id}: {spec.name} [{spec.severity.value}] ({spec.category.value})")
     print(f"\nSummary:\n  {spec.summary}")
     print(f"\nWhy it matters:\n  {spec.explanation}")
@@ -479,6 +531,7 @@ def _cmd_explain(rule_id: str) -> int:
     print("\nGood:")
     for line in spec.good_example.splitlines():
         print(f"  {line}")
+    print(f"\nSuppression:\n  {suppression}")
     return 0
 
 
@@ -590,7 +643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "rules":
             return _cmd_rules()
         if args.command == "explain":
-            return _cmd_explain(args.rule_id)
+            return _cmd_explain(args.rule_id, as_json=bool(args.json))
         if args.command == "init":
             return _cmd_init(args)
         if args.command == "doctor":
