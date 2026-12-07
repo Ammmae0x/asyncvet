@@ -423,14 +423,15 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if not self.fn_info.has_async_limiter:
-            if _is_async_limiter_name(node.id, self.module.imports):
-                self.fn_info.has_async_limiter = True
-            elif (mod_typ := self.module.module_var_types.get(node.id)) and (
-                not mod_typ.startswith("threading.")
+        if not self.fn_info.has_async_limiter and (
+            _is_async_limiter_name(node.id, self.module.imports)
+            or (
+                (mod_typ := self.module.module_var_types.get(node.id)) is not None
+                and not mod_typ.startswith("threading.")
                 and mod_typ.endswith(("Semaphore", "BoundedSemaphore", "CapacityLimiter"))
-            ):
-                self.fn_info.has_async_limiter = True
+            )
+        ):
+            self.fn_info.has_async_limiter = True
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:

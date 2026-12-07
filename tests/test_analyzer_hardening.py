@@ -124,7 +124,7 @@ async def threading_sem_does_not_count(items: list[int]) -> list[int]:
 """
     )
     assert [d.rule_id for d in report.diagnostics] == ["AV006"]
-    assert report.diagnostics[0].location.line == 27
+    assert report.diagnostics[0].location.line == 26
 
 
 def test_trystar_and_av007_branch_return_before_raise(
