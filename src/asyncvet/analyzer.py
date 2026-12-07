@@ -1774,7 +1774,13 @@ def _check_cancellation_block(
 
             for handler in node.handlers:
                 catches_cancel = _handler_catches_cancellation(handler, mod)
-                if catches_cancel and not _block_always_terminates_by_raise(handler.body):
+                if (
+                    catches_cancel
+                    and not _block_always_terminates_by_raise(handler.body)
+                    and not (
+                        isinstance(node, ast.Try) and _is_task_cancelling_cleanup(handler, mod, fn)
+                    )
+                ):
                     def_ok, def_groups = _deferred_reraise_termination(
                         handler,
                         next_trailing,
@@ -1919,6 +1925,121 @@ def _check_cancellation_block(
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
+
+
+def _binds_guard_name(node: ast.AST, dotted: str) -> bool:
+    """Check bindings that can change the meaning of an imported guard alias."""
+    name = dotted.partition(".")[0]
+    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        target = expr_to_dotted(node)
+        if target is not None and (dotted == target or dotted.startswith(target + ".")):
+            return True
+    if isinstance(node, ast.arg):
+        return node.arg == name
+    if isinstance(
+        node,
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.ExceptHandler,
+            ast.MatchAs,
+            ast.MatchStar,
+        ),
+    ):
+        return node.name == name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest == name
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return name in node.names
+    return False
+
+
+def _guard_refers_to_import(
+    expr: ast.expr,
+    names: frozenset[str],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+) -> bool:
+    if not isinstance(expr, (ast.Name, ast.Attribute)):
+        return False
+    dotted = expr_to_dotted(expr)
+    if dotted is None or _resolve_dotted_in_mod(dotted, mod) not in names:
+        return False
+    head = dotted.partition(".")[0]
+    if (
+        head not in mod.imports
+        or mod.tree is None
+        or fn.node is None
+        or ".<locals>." in fn.qualname
+    ):
+        return False
+    for node in _walk_own_scope(fn.node):
+        if _binds_guard_name(node, dotted):
+            return False
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+            (alias.asname or alias.name.partition(".")[0]) == head for alias in node.names
+        ):
+            return False
+    return not any(_binds_guard_name(node, dotted) for node in _walk_own_scope(mod.tree))
+
+
+def _zero_arg_call(expr: ast.expr) -> ast.Call | None:
+    if isinstance(expr, ast.Call) and not expr.args and not expr.keywords:
+        return expr
+    return None
+
+
+def _is_task_cancelling_cleanup(
+    handler: ast.ExceptHandler, mod: ModuleInfo, fn: FunctionInfo
+) -> bool:
+    """Recognize the two narrow current-task reraise forms used during async cleanup."""
+    if len(handler.body) != 1 or not isinstance(guard := handler.body[0], ast.If):
+        return False
+    if guard.orelse or len(guard.body) != 1 or not isinstance(reraise := guard.body[0], ast.Raise):
+        return False
+    if reraise.cause is not None or (
+        reraise.exc is not None
+        and not (isinstance(reraise.exc, ast.Name) and reraise.exc.id == handler.name)
+    ):
+        return False
+
+    test = guard.test
+    assignment: ast.NamedExpr | None = None
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
+        first, test = test.values
+        if not isinstance(first, ast.NamedExpr):
+            return False
+        assignment = first
+    probe = _zero_arg_call(test)
+    if (
+        probe is None
+        or not isinstance(probe.func, ast.Attribute)
+        or probe.func.attr != "cancelling"
+    ):
+        return False
+    receiver = probe.func.value
+    if assignment is not None:
+        if not (
+            isinstance(assignment.target, ast.Name)
+            and isinstance(receiver, ast.Name)
+            and receiver.id == assignment.target.id
+            and receiver.id != handler.name
+        ):
+            return False
+        receiver = assignment.value
+    current = _zero_arg_call(receiver)
+    return (
+        current is not None
+        and handler.type is not None
+        and _guard_refers_to_import(
+            handler.type,
+            frozenset({"asyncio.CancelledError", "asyncio.exceptions.CancelledError"}),
+            mod,
+            fn,
+        )
+        and _guard_refers_to_import(current.func, frozenset({"asyncio.current_task"}), mod, fn)
+    )
 
 
 def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -> bool:

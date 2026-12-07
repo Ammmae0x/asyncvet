@@ -360,3 +360,113 @@ def abort_cancel(exc: BaseException) -> None:
     )
     after_edit = analyze_paths([tmp_path], config=cfg, root=tmp_path)
     assert [(d.rule_id, d.location.line) for d in after_edit.diagnostics] == [("AV007", 8)]
+
+
+def test_task_cancelling_cleanup_reraises_current_task_cancellation(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio as aio
+from asyncio import CancelledError, current_task as current
+
+async def cleanup(writer) -> None:
+    try:
+        await writer
+    except CancelledError:
+        if (task := current()) and task.cancelling():
+            raise
+
+async def wait(child) -> None:
+    try:
+        await child
+    except aio.CancelledError as err:
+        if aio.current_task().cancelling():
+            raise err
+"""
+    )
+    assert report.diagnostics == ()
+
+
+def test_noncanonical_task_cancelling_guards_still_report_swallowing(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+from asyncio import current_task
+
+async def unguarded(child):
+    try:
+        await child
+    except asyncio.CancelledError:
+        pass
+
+async def wrong_task(child):
+    try:
+        await child
+    except asyncio.CancelledError:
+        if (task := current_task()) and child.cancelling():
+            raise
+
+async def extra_condition(child, enabled):
+    try:
+        await child
+    except asyncio.CancelledError:
+        if (task := current_task()) and task.cancelling() and enabled:
+            raise
+
+async def condition_is_inverted(child):
+    try:
+        await child
+    except asyncio.CancelledError:
+        if not current_task().cancelling():
+            raise
+
+async def shadowed_import(child, current_task):
+    try:
+        await child
+    except asyncio.CancelledError:
+        if current_task().cancelling():
+            raise
+
+async def broad_handler(child):
+    try:
+        await child
+    except BaseException:
+        if current_task().cancelling():
+            raise
+
+async def early_return(child, done):
+    try:
+        await child
+    except asyncio.CancelledError:
+        if done:
+            return
+        if current_task().cancelling():
+            raise
+
+async def unrelated_raise(child):
+    try:
+        await child
+    except asyncio.CancelledError:
+        if current_task().cancelling():
+            raise RuntimeError()
+
+async def overwritten_exception(child):
+    try:
+        await child
+    except asyncio.CancelledError as exc:
+        if (exc := asyncio.current_task()) and exc.cancelling():
+            raise exc
+
+async def redefined_module_member(child, replacement):
+    asyncio.current_task = replacement
+    try:
+        await child
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise
+"""
+    )
+    assert [d.rule_id for d in report.diagnostics] == ["AV007"] * 10
