@@ -21,6 +21,7 @@ from asyncvet.indexer import (
     ProjectIndex,
     discover_python_files,
     expr_to_dotted,
+    extract_snippet,
     index_project,
 )
 from asyncvet.models import (
@@ -126,17 +127,21 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
             if not fn.is_async:
                 continue
 
+            scope_nodes = _walk_own_scope(fn.node)
             _check_direct_calls(
                 diagnostics,
                 mod,
                 fn,
                 index,
                 config,
+                scope_nodes=scope_nodes,
                 extra_blocking=extra_blocking,
                 safe_calls=safe_calls,
             )
-            _check_sync_locks_and_iterators_and_tasks(diagnostics, mod, fn, config)
-            _check_cancellation_and_retries(diagnostics, mod, fn, config)
+            _check_sync_locks_and_iterators_and_tasks(
+                diagnostics, mod, fn, config, scope_nodes=scope_nodes
+            )
+            _check_cancellation_and_retries(diagnostics, mod, fn, config, scope_nodes=scope_nodes)
 
     # Inter-procedural rules AV002 & transitive AV004.
     blk_hits, loop_hits = find_transitive_blocking_calls(
@@ -202,18 +207,28 @@ def _check_direct_calls(
     index: ProjectIndex,
     config: AsyncVetConfig,
     *,
+    scope_nodes: list[ast.AST],
     extra_blocking: frozenset[str],
     safe_calls: frozenset[str],
 ) -> None:
     cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
-    has_limiter = fn.has_async_limiter or (cls_info.has_async_limiter if cls_info else False)
+    nested_prefix = f"{fn.qualname}.<locals>."
+    has_nested_limiter = any(
+        other.has_async_limiter and other.qualname.startswith(nested_prefix)
+        for other in mod.functions
+    )
+    has_limiter = (
+        fn.has_async_limiter
+        or has_nested_limiter
+        or (cls_info.has_async_limiter if cls_info else False)
+    )
 
     for call in fn.calls:
         if call.is_offloaded:
             continue
 
         # AV004 direct nested event loop call
-        loop_name = is_nested_loop_call(call)
+        loop_name = is_nested_loop_call(call, index)
         if loop_name is not None:
             _emit(
                 diagnostics,
@@ -288,7 +303,7 @@ def _check_direct_calls(
                     break
 
     # AV006 unbounded asyncio.gather(*...)
-    _check_unbounded_gather(diagnostics, mod, fn, has_limiter, config)
+    _check_unbounded_gather(diagnostics, mod, fn, has_limiter, config, scope_nodes=scope_nodes)
 
 
 def _matches_blocking_iterator(call: CallSite) -> str | None:
@@ -298,35 +313,58 @@ def _matches_blocking_iterator(call: CallSite) -> str | None:
     return None
 
 
+def _is_small_constant_range_starred(arg: ast.Starred) -> bool:
+    """Return True for bounded `range(N)` comprehensions with N <= 20."""
+    val = arg.value
+    generators: list[ast.comprehension] | None = None
+    if isinstance(val, (ast.ListComp, ast.GeneratorExp)):
+        generators = val.generators
+    if not generators or len(generators) != 1:
+        return False
+    it = generators[0].iter
+    return bool(
+        isinstance(it, ast.Call)
+        and isinstance(it.func, ast.Name)
+        and it.func.id == "range"
+        and len(it.args) == 1
+        and isinstance(it.args[0], ast.Constant)
+        and isinstance(it.args[0].value, int)
+        and 0 <= it.args[0].value <= 20
+    )
+
+
 def _check_unbounded_gather(
     diagnostics: list[Diagnostic],
     mod: ModuleInfo,
     fn: FunctionInfo,
     has_limiter: bool,
     config: AsyncVetConfig,
+    *,
+    scope_nodes: list[ast.AST],
 ) -> None:
     if has_limiter:
         return
 
-    for node in _walk_own_scope(fn.node):
+    for node in scope_nodes:
         if not isinstance(node, ast.Call):
             continue
         raw = expr_to_dotted(node.func)
         if not raw:
             continue
-        resolved = raw
-        head = raw.split(".")[0]
-        if head in mod.imports:
-            resolved = ".".join([mod.imports[head], *raw.split(".")[1:]])
-        if resolved != "asyncio.gather" and raw != "gather":
+        resolved = _resolve_dotted_in_mod(raw, mod)
+        if resolved != "asyncio.gather":
             continue
 
-        # Only flag dynamic `*starred` fan-outs (e.g. `gather(*tasks)`, `gather(*(f(x) for x))`).
-        starred_args = [arg for arg in node.args if isinstance(arg, ast.Starred)]
+        # Only flag dynamic `*starred` fan-outs that aren't small constant `range(N)`.
+        starred_args = [
+            arg
+            for arg in node.args
+            if isinstance(arg, ast.Starred) and not _is_small_constant_range_starred(arg)
+        ]
         if not starred_args:
             continue
 
-        expr = (ast.get_source_segment(mod.source, node) or raw).splitlines()[0]
+        expr = extract_snippet(mod.lines, node, raw)
         _emit(
             diagnostics,
             rule_id="AV006",
@@ -351,6 +389,8 @@ def _check_sync_locks_and_iterators_and_tasks(
     mod: ModuleInfo,
     fn: FunctionInfo,
     config: AsyncVetConfig,
+    *,
+    scope_nodes: list[ast.AST],
 ) -> None:
     cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
     sync_lock_vars: set[str] = set()
@@ -393,7 +433,7 @@ def _check_sync_locks_and_iterators_and_tasks(
                     return resolved
         return None
 
-    for node in _walk_own_scope(fn.node):
+    for node in scope_nodes:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
             raw = expr_to_dotted(node.value.func)
             if raw in {"open", "io.open", "builtins.open"}:
@@ -410,7 +450,7 @@ def _check_sync_locks_and_iterators_and_tasks(
                 ):
                     blocking_iter_vars.add(item.optional_vars.id)
 
-    for node in _walk_own_scope(fn.node):
+    for node in scope_nodes:
         if isinstance(node, ast.With):
             for item in node.items:
                 lock_name = _is_sync_lock_expr(item.context_expr)
@@ -744,7 +784,7 @@ def _check_dangling_tasks(
                     "Store tasks in a set (`tasks.add(t); t.add_done_callback(tasks.discard)`), "
                     "await them, or use `asyncio.TaskGroup`."
                 ),
-                expression=ast.get_source_segment(mod.source, node.value) or "create_task(...)",
+                expression=extract_snippet(mod.lines, node.value, "create_task(...)"),
                 config=config,
             )
 
@@ -975,9 +1015,12 @@ def _check_cancellation_and_retries(
     mod: ModuleInfo,
     fn: FunctionInfo,
     config: AsyncVetConfig,
+    *,
+    scope_nodes: list[ast.AST],
 ) -> None:
-    for node in _walk_own_scope(fn.node):
-        if isinstance(node, ast.Try):
+    try_types = (ast.Try, ast.TryStar)
+    for node in scope_nodes:
+        if isinstance(node, try_types):
             # AV009: return/break/continue inside finally
             for fin_stmt in node.finalbody:
                 for inner in [fin_stmt, *_walk_own_scope(fin_stmt)]:
@@ -1023,10 +1066,10 @@ def _check_cancellation_and_retries(
                 catches_cancel = _handler_catches_cancellation(handler, mod)
                 if catches_cancel and not _block_always_terminates_by_raise(handler.body):
                     exc_label = (
-                        ast.get_source_segment(mod.source, handler.type)
+                        extract_snippet(mod.lines, handler.type, "CancelledError")
                         if handler.type
                         else "BaseException"
-                    ) or "CancelledError"
+                    )
                     _emit(
                         diagnostics,
                         rule_id="AV007",
@@ -1092,10 +1135,9 @@ def _check_cancellation_and_retries(
                                     "Replace recursive retries with an iterative `while` / "
                                     "`for attempt in range(max_retries):` loop."
                                 ),
-                                expression=(
-                                    ast.get_source_segment(mod.source, inner)
-                                    or f"await {fn.name}(...)"
-                                ).splitlines()[0],
+                                expression=extract_snippet(
+                                    mod.lines, inner, f"await {fn.name}(...)"
+                                ),
                                 config=config,
                             )
 
@@ -1118,6 +1160,13 @@ def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -
     return False
 
 
+def _contains_early_exit(node: ast.AST) -> bool:
+    for inner in [node, *_walk_own_scope(node)]:
+        if isinstance(inner, (ast.Return, ast.Break, ast.Continue)):
+            return True
+    return False
+
+
 def _block_always_terminates_by_raise(stmts: list[ast.stmt]) -> bool:
     """Return True if every execution path through *stmts* ends with `raise`."""
     if not stmts:
@@ -1127,18 +1176,26 @@ def _block_always_terminates_by_raise(stmts: list[ast.stmt]) -> bool:
             return True
         if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
             return False
-        if (
-            isinstance(stmt, ast.If)
-            and stmt.orelse
-            and _block_always_terminates_by_raise(stmt.body)
-            and _block_always_terminates_by_raise(stmt.orelse)
-        ):
-            return True
-        if isinstance(stmt, ast.Try):
+        if isinstance(stmt, ast.If):
+            if (
+                stmt.orelse
+                and _block_always_terminates_by_raise(stmt.body)
+                and _block_always_terminates_by_raise(stmt.orelse)
+            ):
+                return True
+            if _contains_early_exit(stmt):
+                return False
+            continue
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
             body_ok = _block_always_terminates_by_raise(stmt.body)
             handlers_ok = all(_block_always_terminates_by_raise(h.body) for h in stmt.handlers)
             if body_ok and handlers_ok:
                 return True
+            if _contains_early_exit(stmt):
+                return False
+            continue
+        if _contains_early_exit(stmt):
+            return False
     return False
 
 

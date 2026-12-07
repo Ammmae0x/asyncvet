@@ -62,15 +62,19 @@ def resolve_blocking_signature(
     return None
 
 
-def is_nested_loop_call(call: CallSite) -> str | None:
+def is_nested_loop_call(call: CallSite, index: ProjectIndex | None = None) -> str | None:
     """Return qualified loop-runner name if *call* invokes a nested event-loop runner."""
     for cand in call.resolved_candidates:
         if cand in NESTED_LOOP_FUNCTIONS:
             return cand
         method = cand.rsplit(".", maxsplit=1)[-1]
         if method in NESTED_LOOP_METHODS:
+            if index is not None and resolve_project_callees(call, index):
+                return None
             return cand
     if call.method_name in NESTED_LOOP_METHODS:
+        if index is not None and resolve_project_callees(call, index):
+            return None
         return call.callee_raw
     return None
 
@@ -88,7 +92,7 @@ def resolve_project_callees(call: CallSite, index: ProjectIndex) -> list[Functio
             seen.add(fn.qualname)
             matches.append(fn)
 
-    # Walk single-project class inheritance if candidate targeted a subclass method.
+    # Walk multi-level project class inheritance via BFS if candidate targeted a subclass method.
     if not matches and call.method_name:
         for cand in call.resolved_candidates:
             if "." not in cand:
@@ -97,14 +101,23 @@ def resolve_project_callees(call: CallSite, index: ProjectIndex) -> list[Functio
             cls_info = index.classes.get(cls_qual)
             if cls_info is None:
                 continue
-            for base_qual in cls_info.bases:
+            visited_classes: set[str] = {cls_qual}
+            base_queue: deque[str] = deque(cls_info.bases)
+            while base_queue:
+                base_qual = base_queue.popleft()
+                if base_qual in visited_classes:
+                    continue
+                visited_classes.add(base_qual)
                 base_cls = index.classes.get(base_qual)
-                if base_cls and call.method_name in base_cls.methods:
+                if base_cls is None:
+                    continue
+                if call.method_name in base_cls.methods:
                     fn_qual = base_cls.methods[call.method_name]
                     fn = index.functions.get(fn_qual)
                     if fn is not None and fn.qualname not in seen:
                         seen.add(fn.qualname)
                         matches.append(fn)
+                base_queue.extend(base_cls.bases)
     return matches
 
 
@@ -167,7 +180,7 @@ def find_transitive_blocking_calls(
                     if call.is_offloaded:
                         continue
 
-                    loop_name = is_nested_loop_call(call)
+                    loop_name = is_nested_loop_call(call, index)
                     if loop_name is not None:
                         term_key = (
                             current_fn.rel_posix,

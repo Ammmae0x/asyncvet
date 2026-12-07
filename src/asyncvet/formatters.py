@@ -18,12 +18,18 @@ def _supports_utf8() -> bool:
     return "utf" in encoding.lower()
 
 
-def _read_source_line(file_path: Path, line_no: int) -> str | None:
-    try:
-        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    if 1 <= line_no <= len(lines):
+def _read_source_line(
+    file_path: Path,
+    line_no: int,
+    cache: dict[Path, list[str] | None],
+) -> str | None:
+    if file_path not in cache:
+        try:
+            cache[file_path] = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[file_path] = None
+    lines = cache[file_path]
+    if lines is not None and 1 <= line_no <= len(lines):
         return lines[line_no - 1]
     return None
 
@@ -40,6 +46,7 @@ def format_text(
     end_branch = "└─▶" if use_unicode else "+->"
     arrow = "──▶" if use_unicode else "-->"
 
+    line_cache: dict[Path, list[str] | None] = {}
     parts: list[str] = []
     for diag in diagnostics:
         rel = diag.location.as_posix_rel(report.root)
@@ -48,7 +55,7 @@ def format_text(
             f"{diag.rule_id} [{diag.severity.value}] {diag.message}"
         )
 
-        src_line = _read_source_line(diag.location.file, diag.location.line)
+        src_line = _read_source_line(diag.location.file, diag.location.line, line_cache)
         if src_line is not None:
             line_str = str(diag.location.line)
             pad = " " * len(line_str)

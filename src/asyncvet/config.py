@@ -167,7 +167,29 @@ def _parse_per_file_ignores(value: Any) -> dict[str, tuple[str, ...]]:
     return parsed
 
 
+_ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "include",
+        "exclude",
+        "extend-exclude",
+        "select",
+        "ignore",
+        "per-file-ignores",
+        "max-depth",
+        "fail-on",
+        "extra-blocking-calls",
+        "safe-calls",
+        "offload-functions",
+        "max-file-size-bytes",
+    }
+)
+
+
 def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
+    unknown = set(raw.keys()) - _ALLOWED_CONFIG_KEYS
+    if unknown:
+        raise ConfigError(f"Unknown configuration key(s): {', '.join(sorted(unknown))}")
+
     exclude_raw = raw.get("exclude")
     exclude = DEFAULT_EXCLUDES if exclude_raw is None else _as_str_tuple(exclude_raw, "exclude")
 
@@ -252,6 +274,13 @@ def load_config(start: Path, config_path: Path | None = None) -> AsyncVetConfig:
         if not isinstance(tool, dict):
             return AsyncVetConfig()
         raw = tool.get("asyncvet", {})
+    elif (
+        "tool" in data
+        and len(data) == 1
+        and isinstance(data.get("tool"), dict)
+        and isinstance(data["tool"].get("asyncvet"), dict)
+    ):
+        raw = data["tool"]["asyncvet"]
     else:
         raw = data
 
@@ -262,7 +291,6 @@ def load_config(start: Path, config_path: Path | None = None) -> AsyncVetConfig:
 
 DEFAULT_CONFIG_TEMPLATE = """\
 # asyncvet configuration (see https://github.com/Ammmae0x/asyncvet)
-[tool.asyncvet]
 max-depth = 8
 fail-on = "warning"
 extend-exclude = []

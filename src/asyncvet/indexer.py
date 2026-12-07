@@ -78,6 +78,9 @@ class ModuleInfo:
     suppressions: LineSuppressions
     imports: dict[str, str] = field(default_factory=dict)  # alias -> qualified module/symbol
     reexports: dict[str, str] = field(default_factory=dict)  # exported name -> target qualname
+    star_imports: list[str] = field(default_factory=list)
+    dunder_all: tuple[str, ...] | None = None
+    public_names: set[str] = field(default_factory=set)
     module_var_types: dict[str, str] = field(default_factory=dict)
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     functions: list[FunctionInfo] = field(default_factory=list)
@@ -141,6 +144,8 @@ def discover_python_files(
             real_dir = directory.resolve()
         except OSError:
             return
+        if not real_dir.is_relative_to(resolved_root):
+            return
         if real_dir in visited_dirs:
             return
         visited_dirs.add(real_dir)
@@ -161,6 +166,8 @@ def discover_python_files(
                     real_file = entry.resolve()
                 except OSError:
                     continue
+                if not real_file.is_relative_to(resolved_root):
+                    continue
                 if real_file not in seen_files:
                     seen_files.add(real_file)
                     discovered.append(entry)
@@ -170,15 +177,44 @@ def discover_python_files(
             continue
         if target.is_file():
             if target.suffix == ".py":
-                real_file = target.resolve()
+                try:
+                    real_file = target.resolve()
+                except OSError:
+                    continue
+                if target.is_symlink() and not real_file.is_relative_to(resolved_root):
+                    continue
                 if real_file not in seen_files:
                     seen_files.add(real_file)
                     discovered.append(target)
         elif target.is_dir():
+            if target.is_symlink():
+                try:
+                    if not target.resolve().is_relative_to(resolved_root):
+                        continue
+                except OSError:
+                    continue
             _walk(target)
 
     discovered.sort(key=lambda p: p.as_posix())
     return discovered
+
+
+def extract_snippet(lines: tuple[str, ...], node: ast.AST, fallback: str) -> str:
+    """Return a concise single-line snippet for *node* from pre-split source lines."""
+    lineno = getattr(node, "lineno", 0)
+    if 1 <= lineno <= len(lines):
+        raw_line = lines[lineno - 1]
+        col = getattr(node, "col_offset", 0)
+        end_lineno = getattr(node, "end_lineno", None)
+        end_col = getattr(node, "end_col_offset", None)
+        if end_lineno == lineno and end_col is not None and end_col > col:
+            seg = raw_line[col:end_col].strip()
+            if seg:
+                return seg if len(seg) <= 120 else f"{fallback}(...)"
+        stripped = raw_line.strip()
+        if stripped:
+            return stripped if len(stripped) <= 120 else f"{fallback}(...)"
+    return fallback
 
 
 def expr_to_dotted(node: ast.AST) -> str | None:
@@ -271,21 +307,25 @@ def _has_async_cm_decorator(
     return False
 
 
+def _is_async_limiter_name(dotted: str, imports: dict[str, str]) -> bool:
+    parts = dotted.split(".")
+    resolved = dotted
+    if parts[0] in imports:
+        resolved = ".".join([imports[parts[0]], *parts[1:]])
+    if resolved.startswith("threading."):
+        return False
+    return resolved.endswith(("Semaphore", "BoundedSemaphore", "CapacityLimiter"))
+
+
 def _check_limiter_reference(node: ast.AST, imports: dict[str, str]) -> bool:
     for child in ast.walk(node):
         if isinstance(child, ast.Call):
             dotted = expr_to_dotted(child.func)
-            if not dotted:
-                continue
-            parts = dotted.split(".")
-            resolved = dotted
-            if parts[0] in imports:
-                resolved = ".".join([imports[parts[0]], *parts[1:]])
-            if resolved.endswith(("Semaphore", "BoundedSemaphore", "CapacityLimiter")):
+            if dotted and _is_async_limiter_name(dotted, imports):
                 return True
         elif isinstance(child, (ast.Name, ast.Attribute)):
             dotted = expr_to_dotted(child)
-            if dotted and dotted.endswith(("Semaphore", "BoundedSemaphore", "CapacityLimiter")):
+            if dotted and _is_async_limiter_name(dotted, imports):
                 return True
     return False
 
@@ -315,9 +355,6 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._seed_param_types()
         for stmt in self.fn_info.node.body:
             self.visit(stmt)
-        self.fn_info.has_async_limiter = _check_limiter_reference(
-            self.fn_info.node, self.module.imports
-        )
 
     def _seed_param_types(self) -> None:
         args = self.fn_info.node.args
@@ -366,12 +403,41 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             self._bind_target_type(node.target, inferred)
         self.generic_visit(node)
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        return  # Deferred until invoked; only immediately-invoked lambdas run inline.
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            if item.optional_vars is not None:
+                inferred = self._infer_expr_type(item.context_expr)
+                if inferred:
+                    self._bind_target_type(item.optional_vars, inferred)
+        self.generic_visit(node)
+
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         for item in node.items:
             if item.optional_vars is not None:
                 inferred = self._infer_expr_type(item.context_expr)
                 if inferred:
                     self._bind_target_type(item.optional_vars, inferred)
+        self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if not self.fn_info.has_async_limiter:
+            if _is_async_limiter_name(node.id, self.module.imports):
+                self.fn_info.has_async_limiter = True
+            elif (mod_typ := self.module.module_var_types.get(node.id)) and (
+                not mod_typ.startswith("threading.")
+                and mod_typ.endswith(("Semaphore", "BoundedSemaphore", "CapacityLimiter"))
+            ):
+                self.fn_info.has_async_limiter = True
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if not self.fn_info.has_async_limiter:
+            dotted = expr_to_dotted(node)
+            if dotted and _is_async_limiter_name(dotted, self.module.imports):
+                self.fn_info.has_async_limiter = True
         self.generic_visit(node)
 
     def _bind_target_type(self, target: ast.AST, type_name: str) -> None:
@@ -386,6 +452,11 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             self.class_info.attr_types[target.attr] = type_name
 
     def _infer_expr_type(self, expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            left_t = self._infer_expr_type(expr.left)
+            if left_t == "pathlib.Path":
+                return "pathlib.Path"
+            return None
         if not isinstance(expr, ast.Call):
             if isinstance(expr, ast.Name) and expr.id in self.fn_info.local_types:
                 return self.fn_info.local_types[expr.id]
@@ -432,8 +503,15 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             self._except_depth -= 1
 
     def visit_Call(self, node: ast.Call) -> None:
+        # Handle immediately invoked lambdas `(lambda: ...)()` inline when not offloaded.
+        if isinstance(node.func, ast.Lambda) and id(node) not in self._offloaded_nodes:
+            self.visit(node.func.body)
+
         raw = expr_to_dotted(node.func) or "<call>"
         candidates = self._resolve_call_candidates(node.func)
+
+        if not self.fn_info.has_async_limiter and _is_async_limiter_name(raw, self.module.imports):
+            self.fn_info.has_async_limiter = True
 
         offload_idx = self._get_offload_target_index(raw, candidates)
         if offload_idx is not None and len(node.args) > offload_idx:
@@ -470,9 +548,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             if isinstance(node.func.value, ast.Name):
                 receiver_var = node.func.value.id
 
-        snippet = ast.get_source_segment(self.module.source, node) or raw
-        if len(snippet) > 120:
-            snippet = f"{raw}(...)"
+        snippet = extract_snippet(self.module.lines, node, raw)
 
         self.fn_info.calls.append(
             CallSite(
@@ -633,7 +709,8 @@ def index_project(
         _collect_module_symbols(mod, index)
         index.modules[module_name] = mod
 
-    # Resolve sibling imports in non-package subdirectories and __init__.py re-exports.
+    # Resolve star imports, sibling imports, and chained __init__.py re-exports.
+    _resolve_star_imports(index)
     _resolve_sibling_imports(index)
     _resolve_package_reexports(index)
 
@@ -661,13 +738,31 @@ def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:
             )
             for alias in stmt.names:
                 if alias.name == "*":
+                    if base_mod:
+                        mod.star_imports.append(base_mod)
                     continue
                 bound = alias.asname or alias.name
                 target = f"{base_mod}.{alias.name}" if base_mod else alias.name
                 mod.imports[bound] = target
+                mod.public_names.add(bound)
                 if mod.file.name == "__init__.py":
                     mod.reexports[bound] = target
         elif isinstance(stmt, ast.Assign):
+            if (
+                len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "__all__"
+                and isinstance(stmt.value, (ast.List, ast.Tuple, ast.Set))
+            ):
+                all_names = [
+                    elt.value
+                    for elt in stmt.value.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+                mod.dunder_all = tuple(all_names)
+            for assign_target in stmt.targets:
+                if isinstance(assign_target, ast.Name):
+                    mod.public_names.add(assign_target.id)
             if isinstance(stmt.value, ast.Call):
                 raw = expr_to_dotted(stmt.value.func)
                 if raw:
@@ -678,12 +773,15 @@ def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:
         elif isinstance(stmt, ast.AnnAssign):
             ann = _annotation_to_dotted(stmt.annotation)
             if ann and isinstance(stmt.target, ast.Name):
+                mod.public_names.add(stmt.target.id)
                 mod.module_var_types[stmt.target.id] = _resolve_dotted(
                     ann, mod.imports, mod.module_name
                 )
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            mod.public_names.add(stmt.name)
             _register_function(mod, index, stmt, parent_qualname=mod.module_name, class_qual=None)
         elif isinstance(stmt, ast.ClassDef):
+            mod.public_names.add(stmt.name)
             _register_class(mod, index, stmt)
 
 
@@ -757,17 +855,47 @@ def _register_function(
     mod.functions.append(fn_info)
     index.functions[qualname] = fn_info
 
-    # Register nested functions (e.g., helpers inside `async def` passed to `to_thread`).
-    for child in node.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    # Register nested functions anywhere inside this function's own scope (if/try/with/for).
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _register_function(
                 mod,
                 index,
-                child,
+                current,
                 parent_qualname=f"{qualname}.<locals>",
                 class_qual=None,
             )
+            continue
+        if isinstance(current, ast.ClassDef):
+            continue
+        stack.extend(ast.iter_child_nodes(current))
     return fn_info
+
+
+def _resolve_star_imports(index: ProjectIndex) -> None:
+    """Resolve `from mod import *` for project modules respecting `__all__`."""
+    for mod in index.modules.values():
+        for src_mod_name in mod.star_imports:
+            src_mod = index.modules.get(src_mod_name)
+            if src_mod is None:
+                continue
+            exported = (
+                src_mod.dunder_all
+                if src_mod.dunder_all is not None
+                else tuple(n for n in src_mod.public_names if not n.startswith("_"))
+            )
+            for name in exported:
+                if name in mod.imports:
+                    continue
+                if name in src_mod.imports:
+                    target = src_mod.imports[name]
+                else:
+                    target = f"{src_mod_name}.{name}"
+                mod.imports[name] = target
+                if mod.file.name == "__init__.py":
+                    mod.reexports[name] = target
 
 
 def _resolve_sibling_imports(index: ProjectIndex) -> None:
@@ -805,6 +933,18 @@ def _resolve_package_reexports(index: ProjectIndex) -> None:
 
     if not reexport_map:
         return
+
+    # Flatten multi-hop chained re-exports safely (cycle-protected).
+    for key in list(reexport_map):
+        cur = reexport_map[key]
+        seen = {key}
+        for _ in range(10):
+            if cur in reexport_map and cur not in seen:
+                seen.add(cur)
+                cur = reexport_map[cur]
+            else:
+                break
+        reexport_map[key] = cur
 
     for mod in index.modules.values():
         for alias, target in list(mod.imports.items()):

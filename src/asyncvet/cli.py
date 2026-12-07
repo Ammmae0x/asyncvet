@@ -40,8 +40,8 @@ def _build_parser() -> argparse.ArgumentParser:
     check_p.add_argument(
         "paths",
         nargs="*",
-        default=["."],
-        help="Files or directories to scan (default: current directory).",
+        default=None,
+        help="Files or directories to scan (default: config `include` or current directory).",
     )
     check_p.add_argument(
         "--config",
@@ -103,7 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
     base_p.add_argument(
         "paths",
         nargs="*",
-        default=["."],
+        default=None,
         help="Files or directories to scan.",
     )
     base_p.add_argument(
@@ -185,16 +185,35 @@ def _merge_cli_overrides(config: AsyncVetConfig, args: argparse.Namespace) -> As
     )
 
 
-def _cmd_check(args: argparse.Namespace) -> int:
-    targets = tuple(Path(p) for p in args.paths)
+def _resolve_targets_and_config(
+    raw_paths: Sequence[str] | None,
+    config_path: Path | None,
+) -> tuple[tuple[Path, ...], AsyncVetConfig] | None:
+    if raw_paths:
+        targets = tuple(Path(p) for p in raw_paths)
+        missing = [p for p in targets if not p.exists()]
+        if missing:
+            for m in missing:
+                print(f"error: path does not exist: {m}", file=sys.stderr)
+            return None
+        config = load_config(targets[0].resolve(), config_path)
+        return targets, config
+
+    config = load_config(Path.cwd().resolve(), config_path)
+    targets = tuple(Path(p) for p in config.include) if config.include else (Path("."),)
     missing = [p for p in targets if not p.exists()]
     if missing:
         for m in missing:
-            print(f"error: path does not exist: {m}", file=sys.stderr)
-        return 2
+            print(f"error: configured include path does not exist: {m}", file=sys.stderr)
+        return None
+    return targets, config
 
-    start = targets[0].resolve()
-    config = load_config(start, args.config)
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
+        return 2
+    targets, config = resolved
     config = _merge_cli_overrides(config, args)
 
     report = analyze_paths(targets, config=config)
@@ -227,15 +246,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_baseline(args: argparse.Namespace) -> int:
-    targets = tuple(Path(p) for p in args.paths)
-    missing = [p for p in targets if not p.exists()]
-    if missing:
-        for m in missing:
-            print(f"error: path does not exist: {m}", file=sys.stderr)
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
         return 2
-
-    start = targets[0].resolve()
-    config = load_config(start, args.config)
+    targets, config = resolved
     report = analyze_paths(targets, config=config)
     count = write_baseline(args.output, report.diagnostics, root=report.root)
     print(f"Wrote {count} baseline entry(s) to {args.output}")
