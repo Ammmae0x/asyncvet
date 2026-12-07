@@ -244,6 +244,12 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "Offload TAR operations via `await asyncio.to_thread(...)`.",
             "filesystem",
         ),
+        BlockingSignature(
+            "tarfile.TarFile",
+            "opens a TAR archive synchronously on the event loop",
+            "Offload TAR operations via `await asyncio.to_thread(...)`.",
+            "filesystem",
+        ),
         # DB / Cache / SDKs / Crypto
         BlockingSignature(
             "sqlite3.connect",

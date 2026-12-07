@@ -245,3 +245,30 @@ async def all_async_or_offloaded(url: str, async_sess: AsyncSession) -> None:
 """
     )
     assert report.diagnostics == ()
+
+
+def test_tarfile_class_constructor_direct_transitive_and_offloaded(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import tarfile
+
+def open_tar_sync(path: str) -> tarfile.TarFile:
+    return tarfile.TarFile(path)
+
+async def bad_tar(path: str) -> None:
+    tf = tarfile.TarFile(path)
+    _ = tf
+    _tf2 = open_tar_sync(path)
+
+async def good_tar(path: str) -> None:
+    await asyncio.to_thread(tarfile.TarFile, path)
+    await asyncio.to_thread(open_tar_sync, path)
+"""
+    )
+    assert [(d.rule_id, d.symbol) for d in report.diagnostics] == [
+        ("AV001", "tarfile.TarFile"),
+        ("AV002", "tarfile.TarFile"),
+    ]
