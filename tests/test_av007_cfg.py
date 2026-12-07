@@ -148,3 +148,76 @@ async def safe_suppress_and_structured_concurrency() -> None:
     )
     assert [d.rule_id for d in report.diagnostics] == ["AV007", "AV007"]
     assert [d.location.line for d in report.diagnostics] == [8, 12]
+
+
+def test_unsafe_deferred_reraise_global_finally_and_branch_edge_cases(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+
+global_saved: BaseException | None = None
+
+async def finally_clobbers_saved() -> None:
+    saved: BaseException | None = None
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        saved = exc
+    finally:
+        saved = None
+    if saved is not None:
+        raise saved
+
+async def global_holder_swallows() -> None:
+    global global_saved
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError as exc:
+        global_saved = exc
+    if global_saved is not None:
+        raise global_saved
+
+async def nonlocal_holder_swallows() -> None:
+    saved: BaseException | None = None
+    async def inner() -> None:
+        nonlocal saved
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as exc:
+            saved = exc
+        if saved is not None:
+            raise saved
+    await inner()
+
+async def compound_and_condition(flag: bool) -> None:
+    saved: BaseException | None = None
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        saved = exc
+    if flag and saved is not None:
+        raise saved
+
+async def raises_different_exception() -> None:
+    saved: BaseException | None = None
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        saved = exc
+    if saved is not None:
+        raise RuntimeError("lost cancel")
+
+async def handler_has_return() -> None:
+    saved: BaseException | None = None
+    try:
+        await asyncio.sleep(0)
+    except BaseException as exc:
+        saved = exc
+        return
+    if saved is not None:
+        raise saved
+"""
+    )
+    assert [d.rule_id for d in report.diagnostics] == ["AV007"] * 6

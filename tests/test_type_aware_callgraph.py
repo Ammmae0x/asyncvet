@@ -284,3 +284,74 @@ async def offloaded_partial_clean(url: str) -> object:
         ("AV002", "builtins.open"),
         ("AV002", "requests.get"),
     ]
+
+
+def test_incomplete_abc_subclass_excluded_and_inherited_protocol_members_matched(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "contracts.py").write_text(
+        """
+from abc import ABC, abstractmethod
+from typing import Protocol
+
+class StoreABC(ABC):
+    @abstractmethod
+    def save(self) -> None: ...
+
+    @abstractmethod
+    def ready(self) -> bool: ...
+
+class StoreProto(Protocol):
+    def save(self) -> None: ...
+    def ready(self) -> bool: ...
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "providers.py").write_text(
+        """
+import asyncio
+import time
+from contracts import StoreABC
+
+async def bg() -> None:
+    await asyncio.sleep(0)
+
+class IncompleteABC(StoreABC):
+    # Leaves ready() unimplemented — abstract class, must NOT be dispatched as concrete!
+    def save(self) -> None:
+        asyncio.run(bg())
+
+class SafeConcreteABC(StoreABC):
+    def save(self) -> None:
+        pass
+
+    def ready(self) -> bool:
+        return True
+
+class ReadyMixin:
+    def ready(self) -> bool:
+        return True
+
+class InheritedBlockingProto(ReadyMixin):
+    def save(self) -> None:
+        time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "entry.py").write_text(
+        """
+from contracts import StoreABC, StoreProto
+
+async def run_abc(store: StoreABC) -> None:
+    store.save()
+
+async def run_proto(store: StoreProto) -> None:
+    store.save()
+""",
+        encoding="utf-8",
+    )
+
+    report = analyze_paths([tmp_path], root=tmp_path)
+    assert [(d.rule_id, d.symbol) for d in report.diagnostics] == [
+        ("AV002", "time.sleep"),
+    ]

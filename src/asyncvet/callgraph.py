@@ -110,6 +110,27 @@ def _find_method_in_class_or_bases(
     return None
 
 
+def _has_unimplemented_abstract_methods(cls_info: ClassInfo, index: ProjectIndex) -> bool:
+    """Return True if *cls_info* leaves any inherited `@abstractmethod` unimplemented."""
+    required_abstract: set[str] = set()
+    visited: set[str] = set()
+    queue: deque[ClassInfo] = deque([cls_info])
+    while queue:
+        cur = queue.popleft()
+        if cur.qualname in visited:
+            continue
+        visited.add(cur.qualname)
+        if not cur.is_protocol:
+            required_abstract.update(cur.abstract_methods)
+        for base_qual in cur.bases:
+            base_cls = index.classes.get(base_qual)
+            if base_cls is not None and base_qual not in visited:
+                queue.append(base_cls)
+    return any(
+        _find_method_in_class_or_bases(cls_info, m, index) is None for m in required_abstract
+    )
+
+
 def _concrete_interface_implementors(
     cls_info: ClassInfo,
     method_name: str,
@@ -120,7 +141,7 @@ def _concrete_interface_implementors(
     if cls_info.is_protocol:
         for impl_qual in index.protocol_implementors.get(cls_info.qualname, ()):
             impl_cls = index.classes.get(impl_qual)
-            if impl_cls is None:
+            if impl_cls is None or _has_unimplemented_abstract_methods(impl_cls, index):
                 continue
             fn = _find_method_in_class_or_bases(impl_cls, method_name, index)
             if fn is not None and fn.qualname not in seen_fn:
@@ -141,7 +162,11 @@ def _concrete_interface_implementors(
         sub_cls = index.classes.get(sub_qual)
         if sub_cls is None:
             continue
-        if method_name in sub_cls.methods and method_name not in sub_cls.abstract_methods:
+        if (
+            method_name in sub_cls.methods
+            and method_name not in sub_cls.abstract_methods
+            and not _has_unimplemented_abstract_methods(sub_cls, index)
+        ):
             fn = index.functions.get(sub_cls.methods[method_name])
             if fn is not None and fn.qualname not in seen_fn:
                 seen_fn.add(fn.qualname)

@@ -1283,9 +1283,21 @@ def _stmt_can_exit_outer_flow(stmt: ast.stmt) -> bool:
     return False
 
 
+def _collect_store_or_del_names(stmts: list[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for stmt in stmts:
+        for node in _walk_own_scope(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
+    return names
+
+
 def _is_deferred_reraise_guaranteed(
     handler: ast.ExceptHandler,
     trailing_slices: tuple[list[ast.stmt], ...],
+    *,
+    finalbody: list[ast.stmt] = (),  # type: ignore[assignment]
+    external_names: frozenset[str] = frozenset(),
 ) -> bool:
     """Return True if *handler* unconditionally saves its exception and guarantees re-raise."""
     if any(_stmt_can_exit_outer_flow(s) for s in handler.body):
@@ -1314,9 +1326,16 @@ def _is_deferred_reraise_guaranteed(
             elif h_stmt.target.id in aliases:
                 aliases.discard(h_stmt.target.id)
 
-    outer_holders = aliases - ({handler.name} if handler.name else set())
+    outer_holders = aliases - ({handler.name} if handler.name else set()) - external_names
     if not outer_holders:
         return False
+
+    if finalbody:
+        if any(_stmt_can_exit_outer_flow(s) for s in finalbody):
+            return False
+        outer_holders -= _collect_store_or_del_names(finalbody)
+        if not outer_holders:
+            return False
 
     for block in trailing_slices:
         for stmt in block:
@@ -1384,7 +1403,12 @@ def _check_cancellation_and_retries(
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
-    _ = scope_nodes
+    external_names = frozenset(
+        name
+        for node in scope_nodes
+        if isinstance(node, (ast.Global, ast.Nonlocal))
+        for name in node.names
+    )
     if fn.node is None:
         return
     _check_cancellation_block(
@@ -1394,6 +1418,7 @@ def _check_cancellation_and_retries(
         fn,
         config,
         trailing_slices=(),
+        external_names=external_names,
         occ_tracker=occ_tracker,
         raw_sink=raw_sink,
     )
@@ -1407,6 +1432,7 @@ def _check_cancellation_block(
     config: AsyncVetConfig,
     *,
     trailing_slices: tuple[list[ast.stmt], ...],
+    external_names: frozenset[str] = frozenset(),
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
@@ -1446,6 +1472,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=next_trailing,
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1459,6 +1486,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=next_trailing,
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1469,6 +1497,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=next_trailing,
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1482,6 +1511,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=(),
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1492,6 +1522,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=next_trailing,
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1506,6 +1537,7 @@ def _check_cancellation_block(
                     fn,
                     config,
                     trailing_slices=next_trailing,
+                    external_names=external_names,
                     occ_tracker=occ_tracker,
                     raw_sink=raw_sink,
                 )
@@ -1564,7 +1596,12 @@ def _check_cancellation_block(
                 if (
                     catches_cancel
                     and not _block_always_terminates_by_raise(handler.body)
-                    and not _is_deferred_reraise_guaranteed(handler, next_trailing)
+                    and not _is_deferred_reraise_guaranteed(
+                        handler,
+                        next_trailing,
+                        finalbody=list(node.finalbody),
+                        external_names=external_names,
+                    )
                 ):
                     exc_label = (
                         extract_snippet(mod.lines, handler.type, "CancelledError")
@@ -1658,6 +1695,7 @@ def _check_cancellation_block(
                     fn,
                     config,
                     trailing_slices=next_trailing,
+                    external_names=external_names,
                     occ_tracker=occ_tracker,
                     raw_sink=raw_sink,
                 )
@@ -1669,6 +1707,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=next_trailing,
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1679,6 +1718,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=next_trailing,
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
@@ -1689,6 +1729,7 @@ def _check_cancellation_block(
                 fn,
                 config,
                 trailing_slices=(),
+                external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
             )
