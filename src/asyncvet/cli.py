@@ -1,0 +1,299 @@
+"""Command-line interface for `asyncvet`."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from asyncvet import __version__
+from asyncvet.analyzer import analyze_paths
+from asyncvet.baseline import BaselineError, filter_by_baseline, load_baseline, write_baseline
+from asyncvet.config import DEFAULT_CONFIG_TEMPLATE, AsyncVetConfig, ConfigError, load_config
+from asyncvet.formatters import format_github, format_json, format_sarif, format_text
+from asyncvet.models import Severity
+from asyncvet.rules import RULES, get_rule
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="asyncvet",
+        description=(
+            "Inter-procedural static call-graph analyzer and runtime event-loop guard "
+            "for async Python."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"asyncvet {__version__}",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # check
+    check_p = subparsers.add_parser(
+        "check",
+        help="Analyze Python files or directories for async concurrency & blocking hazards.",
+    )
+    check_p.add_argument(
+        "paths",
+        nargs="*",
+        default=["."],
+        help="Files or directories to scan (default: current directory).",
+    )
+    check_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to asyncvet.toml or pyproject.toml.",
+    )
+    check_p.add_argument(
+        "--format",
+        choices=("text", "json", "sarif", "github"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    check_p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write formatted report to a file instead of stdout.",
+    )
+    check_p.add_argument(
+        "--fail-on",
+        choices=("error", "warning", "info"),
+        default=None,
+        help="Minimum severity that causes exit code 1 (default: from config or warning).",
+    )
+    check_p.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        help="Maximum call-graph depth for transitive blocking checks.",
+    )
+    check_p.add_argument(
+        "--select",
+        default=None,
+        help="Comma-separated rule IDs to enable (e.g. AV001,AV002).",
+    )
+    check_p.add_argument(
+        "--ignore",
+        default=None,
+        help="Comma-separated rule IDs to ignore.",
+    )
+    check_p.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Path to JSON baseline file to suppress known pre-existing diagnostics.",
+    )
+    check_p.add_argument(
+        "--strict-parse",
+        action="store_true",
+        help="Exit with code 2 if any Python file fails UTF-8 decoding or AST parsing.",
+    )
+
+    # baseline
+    base_p = subparsers.add_parser(
+        "baseline",
+        help="Generate a deterministic JSON baseline file from current diagnostics.",
+    )
+    base_p.add_argument(
+        "paths",
+        nargs="*",
+        default=["."],
+        help="Files or directories to scan.",
+    )
+    base_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to configuration file.",
+    )
+    base_p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path(".asyncvet-baseline.json"),
+        help="Baseline output path (default: .asyncvet-baseline.json).",
+    )
+
+    # rules
+    subparsers.add_parser("rules", help="List all built-in static rules.")
+
+    # explain
+    explain_p = subparsers.add_parser(
+        "explain",
+        help="Show detailed documentation and examples for a rule ID (e.g. AV002).",
+    )
+    explain_p.add_argument("rule_id", help="Rule identifier such as AV001 or AV002.")
+
+    # init
+    init_p = subparsers.add_parser(
+        "init",
+        help="Create a starter asyncvet.toml (or print configuration snippet).",
+    )
+    init_p.add_argument(
+        "--output",
+        type=Path,
+        default=Path("asyncvet.toml"),
+        help="Target config file path (default: asyncvet.toml).",
+    )
+    init_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing file if it already exists.",
+    )
+
+    return parser
+
+
+def _merge_cli_overrides(config: AsyncVetConfig, args: argparse.Namespace) -> AsyncVetConfig:
+    select = config.select
+    if getattr(args, "select", None):
+        select = tuple(r.strip().upper() for r in args.select.split(",") if r.strip())
+
+    ignore = config.ignore
+    if getattr(args, "ignore", None):
+        extra = tuple(r.strip().upper() for r in args.ignore.split(",") if r.strip())
+        ignore = tuple(dict.fromkeys([*ignore, *extra]))
+
+    max_depth = config.max_depth
+    if getattr(args, "max_depth", None) is not None:
+        if args.max_depth < 0 or args.max_depth > 64:
+            raise ConfigError("--max-depth must be between 0 and 64.")
+        max_depth = args.max_depth
+
+    fail_on = config.fail_on
+    if getattr(args, "fail_on", None) is not None:
+        fail_on = Severity(args.fail_on)
+
+    return AsyncVetConfig(
+        include=config.include,
+        exclude=config.exclude,
+        select=select,
+        ignore=ignore,
+        per_file_ignores=config.per_file_ignores,
+        max_depth=max_depth,
+        fail_on=fail_on,
+        extra_blocking_calls=config.extra_blocking_calls,
+        safe_calls=config.safe_calls,
+        offload_functions=config.offload_functions,
+        max_file_size_bytes=config.max_file_size_bytes,
+    )
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    targets = tuple(Path(p) for p in args.paths)
+    missing = [p for p in targets if not p.exists()]
+    if missing:
+        for m in missing:
+            print(f"error: path does not exist: {m}", file=sys.stderr)
+        return 2
+
+    start = targets[0].resolve()
+    config = load_config(start, args.config)
+    config = _merge_cli_overrides(config, args)
+
+    report = analyze_paths(targets, config=config)
+    diagnostics = report.diagnostics
+
+    if args.baseline is not None:
+        fingerprints = load_baseline(args.baseline)
+        diagnostics = filter_by_baseline(diagnostics, fingerprints)
+
+    if args.format == "text":
+        rendered = format_text(report, diagnostics)
+    elif args.format == "json":
+        rendered = format_json(report, diagnostics)
+    elif args.format == "sarif":
+        rendered = format_sarif(report, diagnostics)
+    else:
+        rendered = format_github(report, diagnostics)
+
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    elif rendered:
+        print(rendered)
+
+    if args.strict_parse and report.parse_errors:
+        return 2
+
+    failing = [d for d in diagnostics if d.severity.rank >= config.fail_on.rank]
+    return 1 if failing else 0
+
+
+def _cmd_baseline(args: argparse.Namespace) -> int:
+    targets = tuple(Path(p) for p in args.paths)
+    missing = [p for p in targets if not p.exists()]
+    if missing:
+        for m in missing:
+            print(f"error: path does not exist: {m}", file=sys.stderr)
+        return 2
+
+    start = targets[0].resolve()
+    config = load_config(start, args.config)
+    report = analyze_paths(targets, config=config)
+    count = write_baseline(args.output, report.diagnostics, root=report.root)
+    print(f"Wrote {count} baseline entry(s) to {args.output}")
+    return 0
+
+
+def _cmd_rules() -> int:
+    for rule in RULES:
+        print(f"{rule.id:<6} [{rule.severity.value:<7}] {rule.name:<34} {rule.summary}")
+    return 0
+
+
+def _cmd_explain(rule_id: str) -> int:
+    spec = get_rule(rule_id)
+    if spec is None:
+        print(f"error: unknown rule '{rule_id}'. Run `asyncvet rules` to list all rules.", file=sys.stderr)
+        return 2
+    print(f"{spec.id}: {spec.name} [{spec.severity.value}] ({spec.category.value})")
+    print(f"\nSummary:\n  {spec.summary}")
+    print(f"\nWhy it matters:\n  {spec.explanation}")
+    print("\nBad:")
+    for line in spec.bad_example.splitlines():
+        print(f"  {line}")
+    print("\nGood:")
+    for line in spec.good_example.splitlines():
+        print(f"  {line}")
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    if args.output.exists() and not args.force:
+        print(
+            f"error: {args.output} already exists (pass --force to overwrite).",
+            file=sys.stderr,
+        )
+        return 2
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(DEFAULT_CONFIG_TEMPLATE, encoding="utf-8")
+    print(f"Created {args.output}")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning POSIX exit code."""
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        if args.command == "check":
+            return _cmd_check(args)
+        if args.command == "baseline":
+            return _cmd_baseline(args)
+        if args.command == "rules":
+            return _cmd_rules()
+        if args.command == "explain":
+            return _cmd_explain(args.rule_id)
+        if args.command == "init":
+            return _cmd_init(args)
+    except (ConfigError, BaselineError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 2

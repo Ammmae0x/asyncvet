@@ -1,0 +1,422 @@
+"""Built-in knowledge base of blocking calls, offload wrappers, and concurrency primitives."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class BlockingSignature:
+    """Descriptor for a known blocking standard-library or third-party callable."""
+
+    qualified_name: str
+    summary: str
+    suggestion: str
+    category: str = "io"
+
+
+def _build_blocking_signatures() -> dict[str, BlockingSignature]:
+    sigs: list[BlockingSignature] = [
+        BlockingSignature(
+            "time.sleep",
+            "blocks the entire event loop thread for the sleep duration",
+            "Use `await asyncio.sleep(...)` instead.",
+            "sleep",
+        ),
+        BlockingSignature(
+            "builtins.open",
+            "performs synchronous disk I/O on the event loop thread",
+            "Wrap file I/O with `await asyncio.to_thread(...)` or use `aiofiles`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "io.open",
+            "performs synchronous disk I/O on the event loop thread",
+            "Wrap file I/O with `await asyncio.to_thread(...)` or use `aiofiles`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "builtins.input",
+            "blocks the event loop waiting for standard input",
+            "Read stdin asynchronously or offload with `await asyncio.to_thread(input, ...)`.",
+            "io",
+        ),
+        # urllib
+        BlockingSignature(
+            "urllib.request.urlopen",
+            "performs synchronous HTTP/network I/O on the event loop",
+            "Use an async HTTP client such as `httpx.AsyncClient` or `aiohttp`.",
+            "network",
+        ),
+        BlockingSignature(
+            "urllib.request.urlretrieve",
+            "performs synchronous network and disk I/O on the event loop",
+            "Stream downloads with `httpx.AsyncClient` or offload via `asyncio.to_thread`.",
+            "network",
+        ),
+        # socket
+        BlockingSignature(
+            "socket.create_connection",
+            "performs blocking DNS resolution and TCP connect on the event loop",
+            "Use `await asyncio.open_connection(...)` or `loop.create_connection(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "socket.getaddrinfo",
+            "performs synchronous DNS resolution that can stall the event loop",
+            "Use `await loop.getaddrinfo(...)` instead.",
+            "network",
+        ),
+        BlockingSignature(
+            "socket.gethostbyname",
+            "performs synchronous DNS resolution that can stall the event loop",
+            "Use `await loop.getaddrinfo(...)` instead.",
+            "network",
+        ),
+        BlockingSignature(
+            "socket.gethostbyaddr",
+            "performs synchronous reverse DNS lookup on the event loop",
+            "Use `await loop.getnameinfo(...)` instead.",
+            "network",
+        ),
+        # subprocess / os process execution
+        BlockingSignature(
+            "subprocess.run",
+            "blocks the event loop until the child process exits",
+            "Use `await asyncio.create_subprocess_exec(...)` or `await asyncio.to_thread(...)`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "subprocess.call",
+            "blocks the event loop until the child process exits",
+            "Use `await asyncio.create_subprocess_exec(...)`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "subprocess.check_call",
+            "blocks the event loop until the child process exits",
+            "Use `await asyncio.create_subprocess_exec(...)`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "subprocess.check_output",
+            "blocks the event loop while reading subprocess output",
+            "Use `await asyncio.create_subprocess_exec(...)` and `await proc.communicate()`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "subprocess.Popen.communicate",
+            "blocks the event loop waiting for child process I/O",
+            "Use `await asyncio.create_subprocess_exec(...)` and `await proc.communicate()`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "subprocess.Popen.wait",
+            "blocks the event loop waiting for child process termination",
+            "Use `await asyncio.create_subprocess_exec(...)` and `await proc.wait()`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "os.system",
+            "blocks the event loop in a shell subprocess",
+            "Use `await asyncio.create_subprocess_exec(...)`.",
+            "subprocess",
+        ),
+        BlockingSignature(
+            "os.popen",
+            "opens a blocking pipe to a shell subprocess",
+            "Use `await asyncio.create_subprocess_exec(...)`.",
+            "subprocess",
+        ),
+        # pathlib / shutil / glob / os filesystem
+        BlockingSignature(
+            "pathlib.Path.read_text",
+            "performs synchronous file read on the event loop",
+            "Use `await asyncio.to_thread(path.read_text, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pathlib.Path.read_bytes",
+            "performs synchronous file read on the event loop",
+            "Use `await asyncio.to_thread(path.read_bytes)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pathlib.Path.write_text",
+            "performs synchronous file write on the event loop",
+            "Use `await asyncio.to_thread(path.write_text, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pathlib.Path.write_bytes",
+            "performs synchronous file write on the event loop",
+            "Use `await asyncio.to_thread(path.write_bytes, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pathlib.Path.open",
+            "opens a synchronous file handle on the event loop",
+            "Use `await asyncio.to_thread(...)` or `aiofiles`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "os.walk",
+            "synchronously traverses directories on the event loop",
+            "Offload directory traversal via `await asyncio.to_thread(lambda: list(os.walk(...)))`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "os.scandir",
+            "synchronously scans a directory on the event loop",
+            "Offload directory scanning via `await asyncio.to_thread(...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "glob.glob",
+            "synchronously scans filesystem entries on the event loop",
+            "Offload `glob.glob` via `await asyncio.to_thread(glob.glob, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.copy",
+            "performs synchronous file copy on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.copy, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.copy2",
+            "performs synchronous file copy on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.copy2, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.copyfile",
+            "performs synchronous file copy on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.copyfile, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.copytree",
+            "performs synchronous recursive directory copy on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.copytree, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.rmtree",
+            "performs synchronous recursive directory deletion on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.rmtree, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "shutil.move",
+            "performs synchronous file move on the event loop",
+            "Offload with `await asyncio.to_thread(shutil.move, ...)`.",
+            "filesystem",
+        ),
+        # DB / Cache / SDKs / Crypto
+        BlockingSignature(
+            "sqlite3.connect",
+            "opens a synchronous SQLite connection on the event loop",
+            "Use `aiosqlite` or offload SQLite work via `await asyncio.to_thread(...)`.",
+            "database",
+        ),
+        BlockingSignature(
+            "psycopg2.connect",
+            "opens a blocking PostgreSQL connection on the event loop",
+            "Use an async driver like `asyncpg` or `psycopg` (`AsyncConnection`).",
+            "database",
+        ),
+        BlockingSignature(
+            "pymongo.MongoClient",
+            "uses synchronous socket I/O on the event loop",
+            "Use `motor.motor_asyncio.AsyncIOMotorClient` or PyMongo's `AsyncMongoClient`.",
+            "database",
+        ),
+        BlockingSignature(
+            "redis.Redis",
+            "creates a synchronous Redis client whose commands block the event loop",
+            "Use `redis.asyncio.Redis` instead.",
+            "database",
+        ),
+        BlockingSignature(
+            "redis.StrictRedis",
+            "creates a synchronous Redis client whose commands block the event loop",
+            "Use `redis.asyncio.Redis` instead.",
+            "database",
+        ),
+        BlockingSignature(
+            "redis.from_url",
+            "creates a synchronous Redis client whose commands block the event loop",
+            "Use `redis.asyncio.from_url(...)` instead.",
+            "database",
+        ),
+        BlockingSignature(
+            "boto3.client",
+            "creates a synchronous AWS SDK client that blocks on network calls",
+            "Use `aioboto3` or offload boto3 calls via `await asyncio.to_thread(...)`.",
+            "sdk",
+        ),
+        BlockingSignature(
+            "boto3.resource",
+            "creates a synchronous AWS SDK resource that blocks on network calls",
+            "Use `aioboto3` or offload calls via `await asyncio.to_thread(...)`.",
+            "sdk",
+        ),
+        BlockingSignature(
+            "paramiko.SSHClient.connect",
+            "performs blocking SSH handshake on the event loop",
+            "Use `asyncssh` or offload via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "paramiko.SSHClient.exec_command",
+            "performs blocking SSH command execution on the event loop",
+            "Use `asyncssh` or offload via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "hashlib.pbkdf2_hmac",
+            "runs CPU-intensive key derivation directly on the event loop",
+            "Offload CPU-heavy hashing via `await asyncio.to_thread(hashlib.pbkdf2_hmac, ...)`.",
+            "cpu",
+        ),
+        BlockingSignature(
+            "hashlib.scrypt",
+            "runs CPU-intensive key derivation directly on the event loop",
+            "Offload CPU-heavy hashing via `await asyncio.to_thread(hashlib.scrypt, ...)`.",
+            "cpu",
+        ),
+        BlockingSignature(
+            "bcrypt.hashpw",
+            "runs CPU-intensive password hashing directly on the event loop",
+            "Offload via `await asyncio.to_thread(bcrypt.hashpw, ...)`.",
+            "cpu",
+        ),
+        BlockingSignature(
+            "bcrypt.checkpw",
+            "runs CPU-intensive password verification directly on the event loop",
+            "Offload via `await asyncio.to_thread(bcrypt.checkpw, ...)`.",
+            "cpu",
+        ),
+    ]
+
+    for method in ("get", "post", "put", "patch", "delete", "head", "options", "request"):
+        sigs.append(
+            BlockingSignature(
+                f"requests.{method}",
+                "performs synchronous HTTP I/O on the event loop",
+                "Use `httpx.AsyncClient` or `aiohttp.ClientSession` instead.",
+                "network",
+            )
+        )
+        sigs.append(
+            BlockingSignature(
+                f"requests.Session.{method}",
+                "performs synchronous HTTP I/O via `requests.Session` on the event loop",
+                "Use `httpx.AsyncClient` or `aiohttp.ClientSession` instead.",
+                "network",
+            )
+        )
+        sigs.append(
+            BlockingSignature(
+                f"httpx.{method}",
+                "performs synchronous HTTP I/O via top-level `httpx` call on the event loop",
+                "Use `async with httpx.AsyncClient() as client:` and `await client."
+                f"{method}(...)`.",
+                "network",
+            )
+        )
+        sigs.append(
+            BlockingSignature(
+                f"httpx.Client.{method}",
+                "performs synchronous HTTP I/O via `httpx.Client` on the event loop",
+                f"Use `httpx.AsyncClient` and `await client.{method}(...)`.",
+                "network",
+            )
+        )
+
+    sigs.append(
+        BlockingSignature(
+            "requests.Session.send",
+            "performs synchronous HTTP I/O via `requests.Session.send` on the event loop",
+            "Use `httpx.AsyncClient` or `aiohttp.ClientSession` instead.",
+            "network",
+        )
+    )
+    sigs.append(
+        BlockingSignature(
+            "httpx.Client.send",
+            "performs synchronous HTTP I/O via `httpx.Client.send` on the event loop",
+            "Use `httpx.AsyncClient` instead.",
+            "network",
+        )
+    )
+
+    return {sig.qualified_name: sig for sig in sigs}
+
+
+BLOCKING_SIGNATURES: dict[str, BlockingSignature] = _build_blocking_signatures()
+
+# Callables that safely offload a synchronous function to a worker thread/executor.
+# Maps qualified name (or method suffix) -> 0-based positional index of target callable arg.
+OFFLOAD_CALLABLES: dict[str, int] = {
+    "asyncio.to_thread": 0,
+    "asyncio.AbstractEventLoop.run_in_executor": 1,
+    "anyio.to_thread.run_sync": 0,
+    "starlette.concurrency.run_in_threadpool": 0,
+    "fastapi.concurrency.run_in_threadpool": 0,
+    "asgiref.sync.sync_to_async": 0,
+}
+
+OFFLOAD_METHOD_NAMES: dict[str, int] = {
+    "run_in_executor": 1,
+}
+
+# Blocking iterator calls checked by AV012 when used as the direct iterable of `for ... in ...`.
+BLOCKING_ITERATOR_CALLS: dict[str, str] = {
+    "os.walk": "Iterate directory trees in a worker thread via `await asyncio.to_thread(...)`.",
+    "os.scandir": "Scan directories in a worker thread via `await asyncio.to_thread(...)`.",
+    "glob.glob": "Collect glob matches in a worker thread via `await asyncio.to_thread(...)`.",
+    "glob.iglob": "Collect glob matches in a worker thread via `await asyncio.to_thread(...)`.",
+    "pathlib.Path.glob": "Offload `Path.glob` via `await asyncio.to_thread(lambda: list(p.glob(...)))`.",
+    "pathlib.Path.rglob": "Offload `Path.rglob` via `await asyncio.to_thread(lambda: list(p.rglob(...)))`.",
+    "pathlib.Path.iterdir": "Offload `Path.iterdir` via `await asyncio.to_thread(...)`.",
+    "fileinput.input": "Read files asynchronously or offload via `await asyncio.to_thread(...)`.",
+    "builtins.open": "Iterating a synchronous file handle blocks the event loop; use `aiofiles` or `asyncio.to_thread`.",
+    "io.open": "Iterating a synchronous file handle blocks the event loop; use `aiofiles` or `asyncio.to_thread`.",
+}
+
+# Synchronous lock constructors flagged by AV003 when acquired inside async def.
+SYNC_LOCK_TYPES: frozenset[str] = frozenset(
+    {
+        "threading.Lock",
+        "threading.RLock",
+        "threading.Semaphore",
+        "threading.BoundedSemaphore",
+        "threading.Condition",
+    }
+)
+
+# Async-safe semaphore / limiter names recognized by AV006.
+ASYNC_LIMITER_NAMES: frozenset[str] = frozenset(
+    {
+        "Semaphore",
+        "BoundedSemaphore",
+        "CapacityLimiter",
+        "asyncio.Semaphore",
+        "asyncio.BoundedSemaphore",
+        "anyio.CapacityLimiter",
+    }
+)
+
+# Nested event-loop entry points flagged by AV004.
+NESTED_LOOP_FUNCTIONS: frozenset[str] = frozenset({"asyncio.run"})
+NESTED_LOOP_METHODS: frozenset[str] = frozenset({"run_until_complete", "run_forever"})
+
+# Decorators whose `async def` functions return an async context manager rather than a coroutine.
+ASYNC_CM_DECORATORS: frozenset[str] = frozenset(
+    {
+        "asynccontextmanager",
+        "contextlib.asynccontextmanager",
+    }
+)

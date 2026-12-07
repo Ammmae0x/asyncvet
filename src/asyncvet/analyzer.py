@@ -1,0 +1,862 @@
+"""Main static analysis pipeline running rules `AV001` through `AV012`."""
+
+from __future__ import annotations
+
+import ast
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+from asyncvet.callgraph import (
+    find_transitive_blocking_calls,
+    is_nested_loop_call,
+    resolve_blocking_signature,
+    resolve_project_callees,
+)
+from asyncvet.config import AsyncVetConfig, load_config
+from asyncvet.indexer import (
+    CallSite,
+    FunctionInfo,
+    ModuleInfo,
+    ProjectIndex,
+    discover_python_files,
+    expr_to_dotted,
+    index_project,
+)
+from asyncvet.models import (
+    AnalysisReport,
+    CallHop,
+    Diagnostic,
+    Location,
+    compute_fingerprint,
+)
+from asyncvet.rules import RULE_MAP
+from asyncvet.signatures import BLOCKING_ITERATOR_CALLS, SYNC_LOCK_TYPES
+
+
+def analyze_paths(
+    targets: Sequence[Path],
+    *,
+    config: AsyncVetConfig | None = None,
+    root: Path | None = None,
+) -> AnalysisReport:
+    """Analyze Python files and directories under *targets* and return `AnalysisReport`."""
+    started = time.perf_counter()
+    resolved_targets = tuple(t.resolve() for t in targets) if targets else (Path.cwd().resolve(),)
+
+    if root is not None:
+        project_root = root.resolve()
+    elif len(resolved_targets) == 1:
+        first = resolved_targets[0]
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    active_config = config if config is not None else load_config(project_root)
+    files = discover_python_files(resolved_targets, project_root, active_config)
+    index = index_project(files, project_root, active_config)
+
+    diagnostics = _run_all_rules(index, active_config)
+    diagnostics.sort(key=lambda d: d.sort_key())
+
+    duration_ms = (time.perf_counter() - started) * 1000.0
+    return AnalysisReport(
+        diagnostics=tuple(diagnostics),
+        files_scanned=index.files_scanned,
+        functions_indexed=len(index.functions),
+        parse_errors=tuple(index.parse_errors),
+        duration_ms=duration_ms,
+        root=project_root,
+    )
+
+
+def _emit(
+    diagnostics: list[Diagnostic],
+    *,
+    rule_id: str,
+    mod: ModuleInfo,
+    line: int,
+    col: int,
+    end_line: int | None,
+    end_col: int | None,
+    message: str,
+    symbol: str | None,
+    suggestion: str | None,
+    expression: str,
+    config: AsyncVetConfig,
+    call_chain: tuple[CallHop, ...] = (),
+) -> None:
+    if not config.is_rule_enabled(rule_id, mod.rel_posix):
+        return
+    if mod.suppressions.is_suppressed(line, rule_id):
+        return
+
+    spec = RULE_MAP[rule_id]
+    loc = Location(
+        file=mod.file,
+        line=line,
+        col=col,
+        end_line=end_line,
+        end_col=end_col,
+    )
+    fingerprint = compute_fingerprint(mod.rel_posix, rule_id, symbol, expression)
+    diagnostics.append(
+        Diagnostic(
+            rule_id=spec.id,
+            rule_name=spec.name,
+            message=message,
+            severity=spec.severity,
+            category=spec.category,
+            location=loc,
+            symbol=symbol,
+            suggestion=suggestion,
+            call_chain=call_chain,
+            fingerprint=fingerprint,
+        )
+    )
+
+
+def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnostic]:
+    diagnostics: list[Diagnostic] = []
+    extra_blocking = frozenset(config.extra_blocking_calls)
+    safe_calls = frozenset(config.safe_calls)
+
+    for mod in index.modules.values():
+        for fn in mod.functions:
+            if not fn.is_async:
+                continue
+
+            _check_direct_calls(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                extra_blocking=extra_blocking,
+                safe_calls=safe_calls,
+            )
+            _check_sync_locks_and_iterators_and_tasks(diagnostics, mod, fn, config)
+            _check_cancellation_and_retries(diagnostics, mod, fn, config)
+
+    # Inter-procedural rules AV002 & transitive AV004.
+    blk_hits, loop_hits = find_transitive_blocking_calls(
+        index,
+        max_depth=config.max_depth,
+        extra_blocking=extra_blocking,
+        safe_calls=safe_calls,
+    )
+    for hit in blk_hits:
+        mod = index.modules[hit.async_fn.module_name]
+        suggestion = (
+            hit.signature.suggestion
+            if hit.signature is not None
+            else "Offload synchronous work using `await asyncio.to_thread(...)`."
+        )
+        _emit(
+            diagnostics,
+            rule_id="AV002",
+            mod=mod,
+            line=hit.entry_call.line,
+            col=hit.entry_call.col,
+            end_line=hit.entry_call.end_line,
+            end_col=hit.entry_call.end_col,
+            message=(
+                f"Transitive blocking call `{hit.blocking_name}` reachable from "
+                f"`{hit.async_fn.name}` via `{hit.entry_call.callee_raw}`"
+            ),
+            symbol=hit.blocking_name,
+            suggestion=suggestion,
+            expression=f"{hit.entry_call.expression}->{hit.blocking_name}",
+            config=config,
+            call_chain=hit.chain,
+        )
+
+    for loop_hit in loop_hits:
+        mod = index.modules[loop_hit.async_fn.module_name]
+        _emit(
+            diagnostics,
+            rule_id="AV004",
+            mod=mod,
+            line=loop_hit.entry_call.line,
+            col=loop_hit.entry_call.col,
+            end_line=loop_hit.entry_call.end_line,
+            end_col=loop_hit.entry_call.end_col,
+            message=(
+                f"Nested event-loop call `{loop_hit.loop_call_name}` reachable from "
+                f"`{loop_hit.async_fn.name}` via `{loop_hit.entry_call.callee_raw}`"
+            ),
+            symbol=loop_hit.loop_call_name,
+            suggestion="Await the underlying coroutine directly instead of starting a new loop.",
+            expression=f"{loop_hit.entry_call.expression}->{loop_hit.loop_call_name}",
+            config=config,
+            call_chain=loop_hit.chain,
+        )
+
+    return diagnostics
+
+
+def _check_direct_calls(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+    *,
+    extra_blocking: frozenset[str],
+    safe_calls: frozenset[str],
+) -> None:
+    cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
+    has_limiter = fn.has_async_limiter or (cls_info.has_async_limiter if cls_info else False)
+
+    for call in fn.calls:
+        if call.is_offloaded:
+            continue
+
+        # AV004 direct nested event loop call
+        loop_name = is_nested_loop_call(call)
+        if loop_name is not None:
+            _emit(
+                diagnostics,
+                rule_id="AV004",
+                mod=mod,
+                line=call.line,
+                col=call.col,
+                end_line=call.end_line,
+                end_col=call.end_col,
+                message=f"Nested event-loop call `{loop_name}` inside async function `{fn.name}`",
+                symbol=loop_name,
+                suggestion="Use `await ...` directly instead of starting an event loop.",
+                expression=call.expression,
+                config=config,
+            )
+            continue
+
+        # AV001 direct blocking call (avoid double-firing with AV012 when it's a for-iter call)
+        if not (call.in_for_iter and _matches_blocking_iterator(call)):
+            blk = resolve_blocking_signature(call, extra_blocking, safe_calls)
+            if blk is not None:
+                matched_name, sig = blk
+                detail = sig.summary if sig else "performs blocking work on the event loop"
+                suggestion = (
+                    sig.suggestion
+                    if sig
+                    else "Wrap blocking work with `await asyncio.to_thread(...)`."
+                )
+                _emit(
+                    diagnostics,
+                    rule_id="AV001",
+                    mod=mod,
+                    line=call.line,
+                    col=call.col,
+                    end_line=call.end_line,
+                    end_col=call.end_col,
+                    message=f"Direct blocking call `{matched_name}` ({detail}) in `{fn.name}`",
+                    symbol=matched_name,
+                    suggestion=suggestion,
+                    expression=call.expression,
+                    config=config,
+                )
+
+        # AV011 unawaited coroutine call (bare statement calling project async def)
+        if call.is_bare_stmt and not call.is_awaited and not call.is_returned:
+            for target_fn in resolve_project_callees(call, index):
+                if (
+                    target_fn.is_async
+                    and not target_fn.is_async_generator
+                    and not target_fn.is_async_context_manager
+                ):
+                    _emit(
+                        diagnostics,
+                        rule_id="AV011",
+                        mod=mod,
+                        line=call.line,
+                        col=call.col,
+                        end_line=call.end_line,
+                        end_col=call.end_col,
+                        message=(
+                            f"Coroutine `{target_fn.qualname}` called without `await` "
+                            "or task scheduling"
+                        ),
+                        symbol=target_fn.qualname,
+                        suggestion=(
+                            f"Await `{call.callee_raw}(...)` or schedule it via "
+                            "`asyncio.create_task(...)`."
+                        ),
+                        expression=call.expression,
+                        config=config,
+                    )
+                    break
+
+    # AV006 unbounded asyncio.gather(*...)
+    _check_unbounded_gather(diagnostics, mod, fn, has_limiter, config)
+
+
+def _matches_blocking_iterator(call: CallSite) -> str | None:
+    for cand in call.resolved_candidates:
+        if cand in BLOCKING_ITERATOR_CALLS:
+            return cand
+    return None
+
+
+def _check_unbounded_gather(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    has_limiter: bool,
+    config: AsyncVetConfig,
+) -> None:
+    if has_limiter:
+        return
+
+    for node in _walk_own_scope(fn.node):
+        if not isinstance(node, ast.Call):
+            continue
+        raw = expr_to_dotted(node.func)
+        if not raw:
+            continue
+        resolved = raw
+        head = raw.split(".")[0]
+        if head in mod.imports:
+            resolved = ".".join([mod.imports[head], *raw.split(".")[1:]])
+        if resolved != "asyncio.gather" and raw != "gather":
+            continue
+
+        # Only flag dynamic `*starred` fan-outs (e.g. `gather(*tasks)`, `gather(*(f(x) for x))`).
+        starred_args = [arg for arg in node.args if isinstance(arg, ast.Starred)]
+        if not starred_args:
+            continue
+
+        expr = (ast.get_source_segment(mod.source, node) or raw).splitlines()[0]
+        _emit(
+            diagnostics,
+            rule_id="AV006",
+            mod=mod,
+            line=node.lineno,
+            col=node.col_offset + 1,
+            end_line=getattr(node, "end_lineno", None),
+            end_col=getattr(node, "end_col_offset", None),
+            message=(
+                f"Unbounded `asyncio.gather` fan-out in `{fn.name}` without a "
+                "`Semaphore` or `CapacityLimiter`"
+            ),
+            symbol="asyncio.gather",
+            suggestion="Guard dynamic fan-out with `asyncio.Semaphore(limit)` or a worker pool.",
+            expression=expr,
+            config=config,
+        )
+
+
+def _check_sync_locks_and_iterators_and_tasks(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+) -> None:
+    cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
+    sync_lock_vars: set[str] = set()
+    sync_lock_attrs: set[str] = set()
+    blocking_iter_vars: set[str] = set()
+
+    for name, typ in mod.module_var_types.items():
+        if typ in SYNC_LOCK_TYPES:
+            sync_lock_vars.add(name)
+    for name, typ in fn.local_types.items():
+        if typ in SYNC_LOCK_TYPES:
+            sync_lock_vars.add(name)
+        elif typ in {"builtins.open", "io.open"}:
+            blocking_iter_vars.add(name)
+    if cls_info is not None:
+        for attr, typ in cls_info.attr_types.items():
+            if typ in SYNC_LOCK_TYPES:
+                sync_lock_attrs.add(attr)
+
+    def _is_sync_lock_expr(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Name) and expr.id in sync_lock_vars:
+            return expr.id
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id == "self"
+            and expr.attr in sync_lock_attrs
+        ):
+            return f"self.{expr.attr}"
+        if isinstance(expr, ast.Call):
+            dotted = expr_to_dotted(expr.func)
+            if dotted:
+                head = dotted.split(".")[0]
+                resolved = (
+                    ".".join([mod.imports[head], *dotted.split(".")[1:]])
+                    if head in mod.imports
+                    else dotted
+                )
+                if resolved in SYNC_LOCK_TYPES:
+                    return resolved
+        return None
+
+    for node in _walk_own_scope(fn.node):
+        # Track open() variables for AV012
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            raw = expr_to_dotted(node.value.func)
+            if raw in {"open", "io.open"}:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        blocking_iter_vars.add(target.id)
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                lock_name = _is_sync_lock_expr(item.context_expr)
+                if lock_name is not None:
+                    _emit(
+                        diagnostics,
+                        rule_id="AV003",
+                        mod=mod,
+                        line=item.context_expr.lineno,
+                        col=item.context_expr.col_offset + 1,
+                        end_line=getattr(item.context_expr, "end_lineno", None),
+                        end_col=getattr(item.context_expr, "end_col_offset", None),
+                        message=(
+                            f"Synchronous lock `{lock_name}` acquired via `with` in "
+                            f"async function `{fn.name}`"
+                        ),
+                        symbol=lock_name,
+                        suggestion="Replace `threading.Lock` with `asyncio.Lock` + `async with`.",
+                        expression=f"with {lock_name}",
+                        config=config,
+                    )
+                if (
+                    isinstance(item.context_expr, ast.Call)
+                    and expr_to_dotted(item.context_expr.func) in {"open", "io.open"}
+                    and isinstance(item.optional_vars, ast.Name)
+                ):
+                    blocking_iter_vars.add(item.optional_vars.id)
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "acquire"
+                and (lock_name := _is_sync_lock_expr(node.func.value)) is not None
+            ):
+                _emit(
+                    diagnostics,
+                    rule_id="AV003",
+                    mod=mod,
+                    line=node.lineno,
+                    col=node.col_offset + 1,
+                    end_line=getattr(node, "end_lineno", None),
+                    end_col=getattr(node, "end_col_offset", None),
+                    message=(
+                        f"Synchronous lock `{lock_name}.acquire()` called inside "
+                        f"async function `{fn.name}`"
+                    ),
+                    symbol=lock_name,
+                    suggestion="Use `async with asyncio.Lock():` instead.",
+                    expression=f"{lock_name}.acquire()",
+                    config=config,
+                )
+        elif isinstance(node, ast.For):
+            _check_blocking_for_iter(diagnostics, mod, fn, node.iter, blocking_iter_vars, config)
+        elif isinstance(node, ast.comprehension):
+            _check_blocking_for_iter(diagnostics, mod, fn, node.iter, blocking_iter_vars, config)
+
+    _check_dangling_tasks(diagnostics, mod, fn, config)
+
+
+def _check_blocking_for_iter(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    iter_expr: ast.AST,
+    blocking_iter_vars: set[str],
+    config: AsyncVetConfig,
+) -> None:
+    if isinstance(iter_expr, ast.Call):
+        for call in fn.calls:
+            if call.line == iter_expr.lineno and call.col == iter_expr.col_offset + 1:
+                if call.is_offloaded:
+                    return
+                matched = _matches_blocking_iterator(call)
+                if matched is not None:
+                    _emit(
+                        diagnostics,
+                        rule_id="AV012",
+                        mod=mod,
+                        line=call.line,
+                        col=call.col,
+                        end_line=call.end_line,
+                        end_col=call.end_col,
+                        message=f"Blocking iterator `{matched}` traversed in `{fn.name}`",
+                        symbol=matched,
+                        suggestion=BLOCKING_ITERATOR_CALLS[matched],
+                        expression=call.expression,
+                        config=config,
+                    )
+                return
+    elif isinstance(iter_expr, ast.Name) and iter_expr.id in blocking_iter_vars:
+        _emit(
+            diagnostics,
+            rule_id="AV012",
+            mod=mod,
+            line=iter_expr.lineno,
+            col=iter_expr.col_offset + 1,
+            end_line=getattr(iter_expr, "end_lineno", None),
+            end_col=getattr(iter_expr, "end_col_offset", None),
+            message=f"Blocking file/stream iterator `{iter_expr.id}` traversed in `{fn.name}`",
+            symbol=iter_expr.id,
+            suggestion=BLOCKING_ITERATOR_CALLS["builtins.open"],
+            expression=iter_expr.id,
+            config=config,
+        )
+
+
+def _is_create_task_call(node: ast.AST, mod: ModuleInfo) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    raw = expr_to_dotted(node.func)
+    if not raw:
+        return False
+    if raw == "create_task":
+        return "create_task" in mod.imports
+    if raw.endswith(".create_task"):
+        # Exclude `TaskGroup.create_task` (`tg.create_task`) when obvious? `TaskGroup` holds refs.
+        head = raw.split(".")[0]
+        if head in {"tg", "group", "task_group"}:
+            return False
+        return True
+    return False
+
+
+def _check_dangling_tasks(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+) -> None:
+    # Skip functions whose own `TaskGroup` context manages task references.
+    tg_vars: set[str] = set()
+    for node in _walk_own_scope(fn.node):
+        if isinstance(node, ast.AsyncWith):
+            for item in node.items:
+                if (
+                    isinstance(item.context_expr, ast.Call)
+                    and (expr_to_dotted(item.context_expr.func) or "").endswith("TaskGroup")
+                    and isinstance(item.optional_vars, ast.Name)
+                ):
+                    tg_vars.add(item.optional_vars.id)
+
+    def _is_dangling_call(call: ast.Call) -> bool:
+        if not _is_create_task_call(call, mod):
+            return False
+        if (
+            isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id in tg_vars
+        ):
+            return False
+        return True
+
+    # 1. Bare `asyncio.create_task(...)` statement.
+    for node in _walk_own_scope(fn.node):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            if _is_dangling_call(node.value):
+                _emit(
+                    diagnostics,
+                    rule_id="AV005",
+                    mod=mod,
+                    line=node.value.lineno,
+                    col=node.value.col_offset + 1,
+                    end_line=getattr(node.value, "end_lineno", None),
+                    end_col=getattr(node.value, "end_col_offset", None),
+                    message=(
+                        f"Dangling `create_task` in `{fn.name}`: Task reference is discarded "
+                        "and may be garbage-collected"
+                    ),
+                    symbol="asyncio.create_task",
+                    suggestion=(
+                        "Store tasks in a set (`tasks.add(t); t.add_done_callback(tasks.discard)`), "
+                        "await them, or use `asyncio.TaskGroup`."
+                    ),
+                    expression=ast.get_source_segment(mod.source, node.value) or "create_task(...)",
+                    config=config,
+                )
+
+    # 2. Assigned to a local variable: check loop overwrite or unretained local.
+    assigned_tasks: list[tuple[str, ast.Call, ast.stmt | None]] = []
+    loop_parent_map: dict[int, ast.For | ast.While] = {}
+    for node in _walk_own_scope(fn.node):
+        if isinstance(node, (ast.For, ast.While)):
+            for child in node.body:
+                for inner in _walk_own_scope(child):
+                    loop_parent_map[id(inner)] = node
+
+    for node in _walk_own_scope(fn.node):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and _is_dangling_call(node.value)
+        ):
+            assigned_tasks.append((node.targets[0].id, node.value, loop_parent_map.get(id(node))))
+
+    for var_name, call_node, enclosing_loop in assigned_tasks:
+        search_root: ast.AST = enclosing_loop if enclosing_loop is not None else fn.node
+        if not _is_task_var_retained(var_name, search_root, in_loop=enclosing_loop is not None):
+            detail = (
+                f"Task `{var_name}` overwritten in loop without saving/awaiting"
+                if enclosing_loop is not None
+                else f"Task `{var_name}` is never awaited or retained in a strong reference"
+            )
+            _emit(
+                diagnostics,
+                rule_id="AV005",
+                mod=mod,
+                line=call_node.lineno,
+                col=call_node.col_offset + 1,
+                end_line=getattr(call_node, "end_lineno", None),
+                end_col=getattr(call_node, "end_col_offset", None),
+                message=f"{detail} in `{fn.name}`",
+                symbol="asyncio.create_task",
+                suggestion=(
+                    "Keep a strong reference (`tasks.add(task)`) or await the task before "
+                    "reassignment."
+                ),
+                expression=f"{var_name} = create_task(...)",
+                config=config,
+            )
+
+
+def _is_task_var_retained(var_name: str, scope: ast.AST, *, in_loop: bool) -> bool:
+    for node in _walk_own_scope(scope):
+        if isinstance(node, ast.Await):
+            if _contains_name(node.value, var_name):
+                return True
+        elif isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)) and not in_loop:
+            if node.value is not None and _contains_name(node.value, var_name):
+                return True
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, (ast.Attribute, ast.Subscript)) and _contains_name(
+                    node.value, var_name
+                ):
+                    return True
+            if (
+                not in_loop
+                and isinstance(node.value, (ast.List, ast.Set, ast.Tuple, ast.Dict))
+                and _contains_name(node.value, var_name)
+            ):
+                return True
+        elif isinstance(node, ast.Call):
+            # Ignore `task.add_done_callback(...)` itself (does NOT retain a strong reference!).
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == var_name
+                and node.func.attr == "add_done_callback"
+            ):
+                continue
+            for arg in node.args:
+                if _contains_name(arg, var_name):
+                    return True
+            for kw in node.keywords:
+                if _contains_name(kw.value, var_name):
+                    return True
+    return False
+
+
+def _contains_name(node: ast.AST, target: str) -> bool:
+    return any(isinstance(n, ast.Name) and n.id == target for n in ast.walk(node))
+
+
+def _check_cancellation_and_retries(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+) -> None:
+    for node in _walk_own_scope(fn.node):
+        if isinstance(node, ast.Try):
+            # AV009: return/break/continue inside finally
+            for fin_stmt in node.finalbody:
+                for inner in _walk_own_scope(fin_stmt):
+                    if isinstance(inner, (ast.Return, ast.Break, ast.Continue)):
+                        kw = type(inner).__name__.lower()
+                        _emit(
+                            diagnostics,
+                            rule_id="AV009",
+                            mod=mod,
+                            line=inner.lineno,
+                            col=inner.col_offset + 1,
+                            end_line=getattr(inner, "end_lineno", None),
+                            end_col=getattr(inner, "end_col_offset", None),
+                            message=(
+                                f"`{kw}` inside `finally` block of async function `{fn.name}` "
+                                "silently suppresses `CancelledError`"
+                            ),
+                            symbol=kw,
+                            suggestion=f"Move `{kw}` outside `finally` so exceptions propagate.",
+                            expression=kw,
+                            config=config,
+                        )
+                    elif fn.is_async_generator and isinstance(inner, (ast.Yield, ast.YieldFrom)):
+                        _emit(
+                            diagnostics,
+                            rule_id="AV010",
+                            mod=mod,
+                            line=inner.lineno,
+                            col=inner.col_offset + 1,
+                            end_line=getattr(inner, "end_lineno", None),
+                            end_col=getattr(inner, "end_col_offset", None),
+                            message=(
+                                f"`yield` inside `finally` of async generator `{fn.name}` "
+                                "breaks `aclose()` cleanup"
+                            ),
+                            symbol="yield",
+                            suggestion="Perform non-yielding cleanup in `finally`.",
+                            expression="yield",
+                            config=config,
+                        )
+
+            for handler in node.handlers:
+                catches_cancel = _handler_catches_cancellation(handler, mod)
+                if catches_cancel and not _block_always_terminates_by_raise(handler.body):
+                    exc_label = (
+                        ast.get_source_segment(mod.source, handler.type)
+                        if handler.type
+                        else "BaseException"
+                    ) or "CancelledError"
+                    _emit(
+                        diagnostics,
+                        rule_id="AV007",
+                        mod=mod,
+                        line=handler.lineno,
+                        col=handler.col_offset + 1,
+                        end_line=getattr(handler, "end_lineno", None),
+                        end_col=getattr(handler, "end_col_offset", None),
+                        message=(
+                            f"Async handler `{fn.name}` catches `{exc_label}` without "
+                            "unconditionally re-raising"
+                        ),
+                        symbol=exc_label,
+                        suggestion="Always end cancellation handlers with `raise`.",
+                        expression=f"except {exc_label}",
+                        config=config,
+                    )
+
+                if catches_cancel and fn.is_async_generator:
+                    for h_stmt in handler.body:
+                        for inner in _walk_own_scope(h_stmt):
+                            if isinstance(inner, (ast.Yield, ast.YieldFrom)):
+                                _emit(
+                                    diagnostics,
+                                    rule_id="AV010",
+                                    mod=mod,
+                                    line=inner.lineno,
+                                    col=inner.col_offset + 1,
+                                    end_line=getattr(inner, "end_lineno", None),
+                                    end_col=getattr(inner, "end_col_offset", None),
+                                    message=(
+                                        f"`yield` inside cancellation handler of async generator "
+                                        f"`{fn.name}`"
+                                    ),
+                                    symbol="yield",
+                                    suggestion="Clean up and `raise` instead of yielding.",
+                                    expression="yield",
+                                    config=config,
+                                )
+
+                # AV008: recursive self-await inside except block
+                for h_stmt in handler.body:
+                    for inner in _walk_own_scope(h_stmt):
+                        if isinstance(inner, ast.Await) and isinstance(inner.value, ast.Call):
+                            if _is_self_recursive_call(inner.value, fn):
+                                _emit(
+                                    diagnostics,
+                                    rule_id="AV008",
+                                    mod=mod,
+                                    line=inner.lineno,
+                                    col=inner.col_offset + 1,
+                                    end_line=getattr(inner, "end_lineno", None),
+                                    end_col=getattr(inner, "end_col_offset", None),
+                                    message=(
+                                        f"Recursive `await {fn.name}(...)` retry inside `except` "
+                                        "can exhaust the coroutine stack"
+                                    ),
+                                    symbol=fn.qualname,
+                                    suggestion=(
+                                        "Replace recursive retries with an iterative `while` / "
+                                        "`for attempt in range(max_retries):` loop."
+                                    ),
+                                    expression=(
+                                        ast.get_source_segment(mod.source, inner)
+                                        or f"await {fn.name}(...)"
+                                    ).splitlines()[0],
+                                    config=config,
+                                )
+
+
+def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -> bool:
+    if handler.type is None:
+        return True  # bare `except:` catches BaseException including CancelledError
+    nodes = (
+        list(handler.type.elts)
+        if isinstance(handler.type, ast.Tuple)
+        else [handler.type]
+    )
+    for exc_node in nodes:
+        dotted = expr_to_dotted(exc_node)
+        if not dotted:
+            continue
+        if dotted in {"BaseException", "CancelledError", "asyncio.CancelledError"}:
+            return True
+        head = dotted.split(".")[0]
+        if head in mod.imports:
+            resolved = ".".join([mod.imports[head], *dotted.split(".")[1:]])
+            if resolved in {"asyncio.CancelledError", "asyncio.exceptions.CancelledError"}:
+                return True
+    return False
+
+
+def _block_always_terminates_by_raise(stmts: list[ast.stmt]) -> bool:
+    """Return True if every execution path through *stmts* ends with `raise`."""
+    if not stmts:
+        return False
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+            return False
+        if isinstance(stmt, ast.If):
+            if (
+                stmt.orelse
+                and _block_always_terminates_by_raise(stmt.body)
+                and _block_always_terminates_by_raise(stmt.orelse)
+            ):
+                return True
+        if isinstance(stmt, ast.Try):
+            body_ok = _block_always_terminates_by_raise(stmt.body)
+            handlers_ok = all(_block_always_terminates_by_raise(h.body) for h in stmt.handlers)
+            if body_ok and handlers_ok:
+                return True
+    return False
+
+
+def _is_self_recursive_call(call: ast.Call, fn: FunctionInfo) -> bool:
+    if fn.class_qualname is None:
+        return isinstance(call.func, ast.Name) and call.func.id == fn.name
+    return (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id in {"self", "cls"}
+        and call.func.attr == fn.name
+    )
+
+
+def _walk_own_scope(root: ast.AST) -> list[ast.AST]:
+    """Yield AST nodes within the current function scope without entering nested defs/classes."""
+    visited: list[ast.AST] = []
+    stack: list[ast.AST] = list(ast.iter_child_nodes(root))
+    while stack:
+        current = stack.pop()
+        visited.append(current)
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        stack.extend(ast.iter_child_nodes(current))
+    return visited

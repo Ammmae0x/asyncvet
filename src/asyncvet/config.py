@@ -1,0 +1,271 @@
+"""Configuration loading and tokenizer-safe inline suppression parsing."""
+
+from __future__ import annotations
+
+import fnmatch
+import io
+import re
+import tokenize
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from asyncvet.models import Severity
+
+DEFAULT_EXCLUDES: tuple[str, ...] = (
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+    "node_modules",
+)
+
+DEFAULT_MAX_DEPTH = 8
+DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+_RULE_ID_RE = re.compile(r"\bAV\d{3}\b", re.IGNORECASE)
+_ASYNCVET_IGNORE_RE = re.compile(
+    r"#\s*asyncvet\s*:\s*ignore(?:\s*\[([^\]]+)\])?",
+    re.IGNORECASE,
+)
+_NOQA_RE = re.compile(
+    r"#\s*noqa(?:\s*:\s*([^\r\n#]+))?",
+    re.IGNORECASE,
+)
+
+
+class ConfigError(ValueError):
+    """Raised when configuration loading or validation fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncVetConfig:
+    """Runtime configuration for static analysis."""
+
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = DEFAULT_EXCLUDES
+    select: tuple[str, ...] = ()
+    ignore: tuple[str, ...] = ()
+    per_file_ignores: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    max_depth: int = DEFAULT_MAX_DEPTH
+    fail_on: Severity = Severity.WARNING
+    extra_blocking_calls: tuple[str, ...] = ()
+    safe_calls: tuple[str, ...] = ()
+    offload_functions: tuple[str, ...] = ()
+    max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
+
+    def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
+        """Return True if *rule_id* is active for *rel_posix_path*."""
+        rule_upper = rule_id.upper()
+        if self.select and rule_upper not in {r.upper() for r in self.select}:
+            return False
+        if rule_upper in {r.upper() for r in self.ignore}:
+            return False
+        for pattern, rules in self.per_file_ignores.items():
+            if fnmatch.fnmatch(rel_posix_path, pattern) and (
+                "*" in rules or rule_upper in {r.upper() for r in rules}
+            ):
+                return False
+        return True
+
+    def is_excluded(self, rel_posix_path: str, name: str) -> bool:
+        """Return True if *rel_posix_path* or path component *name* matches excludes."""
+        for pattern in self.exclude:
+            if name == pattern or fnmatch.fnmatch(rel_posix_path, pattern):
+                return True
+            if any(fnmatch.fnmatch(part, pattern) for part in rel_posix_path.split("/")):
+                return True
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class LineSuppressions:
+    """Inline rule suppressions indexed by 1-based source line number."""
+
+    ignore_all_lines: frozenset[int]
+    ignore_rules_by_line: dict[int, frozenset[str]]
+
+    def is_suppressed(self, line: int, rule_id: str) -> bool:
+        """Return True if *rule_id* is suppressed on *line*."""
+        if line in self.ignore_all_lines:
+            return True
+        rules = self.ignore_rules_by_line.get(line)
+        return bool(rules and rule_id.upper() in rules)
+
+
+def parse_inline_suppressions(source: str) -> LineSuppressions:
+    """Parse `# asyncvet: ignore[...]` and `# noqa: AVxxx` comments using tokenize.
+
+    Using Python's tokenizer prevents `# asyncvet: ignore` inside string literals
+    or multi-line docstrings from accidentally suppressing diagnostics.
+    """
+    ignore_all: set[int] = set()
+    by_line: dict[int, set[str]] = {}
+
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        for tok in tokens:
+            if tok.type != tokenize.COMMENT:
+                continue
+            comment = tok.string
+            line = tok.start[0]
+
+            av_match = _ASYNCVET_IGNORE_RE.search(comment)
+            if av_match:
+                bracket = av_match.group(1)
+                if bracket is None:
+                    ignore_all.add(line)
+                else:
+                    ids = {m.upper() for m in _RULE_ID_RE.findall(bracket)}
+                    if ids:
+                        by_line.setdefault(line, set()).update(ids)
+                continue
+
+            noqa_match = _NOQA_RE.search(comment)
+            if noqa_match:
+                codes = noqa_match.group(1)
+                if codes is not None:
+                    ids = {m.upper() for m in _RULE_ID_RE.findall(codes)}
+                    if ids:
+                        by_line.setdefault(line, set()).update(ids)
+    except (tokenize.TokenError, IndentationError):
+        # Malformed Python source will be reported as a syntax error by ast.parse.
+        pass
+
+    return LineSuppressions(
+        ignore_all_lines=frozenset(ignore_all),
+        ignore_rules_by_line={k: frozenset(v) for k, v in by_line.items()},
+    )
+
+
+def _as_str_tuple(value: Any, key: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"Configuration key '{key}' must be a list of strings.")
+    return tuple(item.strip() for item in value if item.strip())
+
+
+def _parse_per_file_ignores(value: Any) -> dict[str, tuple[str, ...]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("Configuration key 'per-file-ignores' must be a table.")
+    parsed: dict[str, tuple[str, ...]] = {}
+    for pattern, rules in value.items():
+        if not isinstance(pattern, str):
+            raise ConfigError("All keys in 'per-file-ignores' must be strings.")
+        parsed[pattern] = _as_str_tuple(rules, f"per-file-ignores.{pattern}")
+    return parsed
+
+
+def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
+    exclude_raw = raw.get("exclude")
+    exclude = DEFAULT_EXCLUDES if exclude_raw is None else _as_str_tuple(exclude_raw, "exclude")
+
+    extend_exclude = _as_str_tuple(raw.get("extend-exclude"), "extend-exclude")
+    if extend_exclude:
+        exclude = tuple(dict.fromkeys([*exclude, *extend_exclude]))
+
+    max_depth_raw = raw.get("max-depth", DEFAULT_MAX_DEPTH)
+    if not isinstance(max_depth_raw, int) or max_depth_raw < 0 or max_depth_raw > 64:
+        raise ConfigError("Configuration key 'max-depth' must be an integer between 0 and 64.")
+
+    fail_on_raw = raw.get("fail-on", Severity.WARNING.value)
+    if not isinstance(fail_on_raw, str):
+        raise ConfigError("Configuration key 'fail-on' must be a string ('error', 'warning', 'info').")
+    try:
+        fail_on = Severity(fail_on_raw.lower())
+    except ValueError as exc:
+        raise ConfigError(
+            f"Invalid 'fail-on' severity {fail_on_raw!r}; expected error, warning, or info."
+        ) from exc
+
+    max_size_raw = raw.get("max-file-size-bytes", DEFAULT_MAX_FILE_SIZE_BYTES)
+    if not isinstance(max_size_raw, int) or max_size_raw <= 0:
+        raise ConfigError("Configuration key 'max-file-size-bytes' must be a positive integer.")
+
+    return AsyncVetConfig(
+        include=_as_str_tuple(raw.get("include"), "include"),
+        exclude=exclude,
+        select=_as_str_tuple(raw.get("select"), "select"),
+        ignore=_as_str_tuple(raw.get("ignore"), "ignore"),
+        per_file_ignores=_parse_per_file_ignores(raw.get("per-file-ignores")),
+        max_depth=max_depth_raw,
+        fail_on=fail_on,
+        extra_blocking_calls=_as_str_tuple(raw.get("extra-blocking-calls"), "extra-blocking-calls"),
+        safe_calls=_as_str_tuple(raw.get("safe-calls"), "safe-calls"),
+        offload_functions=_as_str_tuple(raw.get("offload-functions"), "offload-functions"),
+        max_file_size_bytes=max_size_raw,
+    )
+
+
+def find_config_file(start: Path) -> Path | None:
+    """Locate the nearest `asyncvet.toml`, `.asyncvet.toml`, or `pyproject.toml`."""
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+
+    for directory in (current, *current.parents):
+        for candidate in ("asyncvet.toml", ".asyncvet.toml"):
+            path = directory / candidate
+            if path.is_file():
+                return path
+        pyproject = directory / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                raise ConfigError(f"Failed to parse {pyproject}: {exc}") from exc
+            tool = data.get("tool")
+            if isinstance(tool, dict) and "asyncvet" in tool:
+                return pyproject
+    return None
+
+
+def load_config(start: Path, config_path: Path | None = None) -> AsyncVetConfig:
+    """Load `AsyncVetConfig` from *config_path* or auto-discovered config file."""
+    target = config_path or find_config_file(start)
+    if target is None:
+        return AsyncVetConfig()
+
+    if not target.is_file():
+        raise ConfigError(f"Configuration file not found: {target}")
+
+    try:
+        data = tomllib.loads(target.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"Failed to read configuration {target}: {exc}") from exc
+
+    if target.name == "pyproject.toml":
+        tool = data.get("tool", {})
+        if not isinstance(tool, dict):
+            return AsyncVetConfig()
+        raw = tool.get("asyncvet", {})
+    else:
+        raw = data
+
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Expected a TOML table in {target}.")
+    return _parse_config_dict(raw)
+
+
+DEFAULT_CONFIG_TEMPLATE = """\
+# asyncvet configuration (see https://github.com/Ammmae0x/asyncvet)
+[tool.asyncvet]
+max-depth = 8
+fail-on = "warning"
+extend-exclude = []
+ignore = []
+extra-blocking-calls = []
+safe-calls = []
+offload-functions = []
+"""
