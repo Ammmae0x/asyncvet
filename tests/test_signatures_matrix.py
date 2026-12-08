@@ -272,3 +272,116 @@ async def good_tar(path: str) -> None:
         ("AV001", "tarfile.TarFile"),
         ("AV002", "tarfile.TarFile"),
     ]
+
+
+def test_issue_17_grpc_dns_ldap_sftp_direct_and_transitive_positive(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import dns.resolver
+import grpc
+import ldap3
+import paramiko
+
+def sync_rpc_and_transfer(host: str, transport: object) -> None:
+    grpc.insecure_channel(f"{host}:50051")
+    grpc.secure_channel(f"{host}:50051", None)
+
+    dns.resolver.resolve(host, "A")
+    dns.resolver.query(host, "A")
+    resolver = dns.resolver.Resolver()
+    resolver.resolve(host, "AAAA")
+    resolver.query(host, "MX")
+    default_resolver = dns.resolver.get_default_resolver()
+    default_resolver.resolve(host, "TXT")
+
+    server = ldap3.Server(host)
+    ldap3.Connection(server, auto_bind=True)
+
+    ssh = paramiko.SSHClient()
+    sftp = ssh.open_sftp()
+    sftp.get("/remote/a", "/local/a")
+    sftp.put("/local/b", "/remote/b")
+    sftp.listdir("/remote")
+
+    sftp2 = paramiko.SFTPClient.from_transport(transport)
+    sftp2.get("/remote/c", "/local/c")
+
+async def direct_calls(host: str, sftp: paramiko.SFTPClient) -> None:
+    grpc.insecure_channel(f"{host}:50051")
+    grpc.secure_channel(f"{host}:50051", None)
+    dns.resolver.resolve(host, "A")
+    dns.resolver.query(host, "A")
+    server = ldap3.Server(host)
+    ldap3.Connection(server, auto_bind=True)
+    sftp.get("/remote/a", "/local/a")
+    sftp.put("/local/b", "/remote/b")
+    sftp.listdir("/remote")
+
+async def transitive_calls(host: str, transport: object) -> None:
+    sync_rpc_and_transfer(host, transport)
+"""
+    )
+    direct = {(d.rule_id, d.symbol) for d in report.diagnostics if d.rule_id == "AV001"}
+    transitive = {(d.rule_id, d.symbol) for d in report.diagnostics if d.rule_id == "AV002"}
+
+    expected_direct = {
+        ("AV001", "grpc.insecure_channel"),
+        ("AV001", "grpc.secure_channel"),
+        ("AV001", "dns.resolver.resolve"),
+        ("AV001", "dns.resolver.query"),
+        ("AV001", "ldap3.Server"),
+        ("AV001", "ldap3.Connection"),
+        ("AV001", "paramiko.SFTPClient.get"),
+        ("AV001", "paramiko.SFTPClient.put"),
+        ("AV001", "paramiko.SFTPClient.listdir"),
+    }
+    assert expected_direct <= direct
+
+    expected_transitive = {
+        ("AV002", "grpc.insecure_channel"),
+        ("AV002", "grpc.secure_channel"),
+        ("AV002", "dns.resolver.resolve"),
+        ("AV002", "dns.resolver.query"),
+        ("AV002", "dns.resolver.Resolver.resolve"),
+        ("AV002", "dns.resolver.Resolver.query"),
+        ("AV002", "ldap3.Server"),
+        ("AV002", "ldap3.Connection"),
+        ("AV002", "paramiko.SFTPClient.get"),
+        ("AV002", "paramiko.SFTPClient.put"),
+        ("AV002", "paramiko.SFTPClient.listdir"),
+    }
+    assert expected_transitive <= transitive
+
+
+def test_issue_17_async_counterparts_and_offloads_clean(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import dns.asyncresolver
+import dns.resolver
+import grpc
+import grpc.aio
+import ldap3
+import paramiko
+
+async def clean_calls(host: str, sftp: paramiko.SFTPClient) -> None:
+    _ch1 = grpc.aio.insecure_channel(f"{host}:50051")
+    _ch2 = grpc.aio.secure_channel(f"{host}:50051", None)
+    await dns.asyncresolver.resolve(host, "A")
+    ares = dns.asyncresolver.Resolver()
+    await ares.resolve(host, "AAAA")
+
+    await asyncio.to_thread(grpc.insecure_channel, f"{host}:50051")
+    await asyncio.to_thread(dns.resolver.resolve, host, "A")
+    await asyncio.to_thread(ldap3.Server, host)
+    await asyncio.to_thread(ldap3.Connection, host)
+    await asyncio.to_thread(sftp.get, "/remote/a", "/local/a")
+    await asyncio.to_thread(sftp.put, "/local/b", "/remote/b")
+    await asyncio.to_thread(sftp.listdir, "/remote")
+"""
+    )
+    assert report.diagnostics == ()

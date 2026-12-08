@@ -490,6 +490,9 @@ _KNOWN_FACTORY_RETURN_TYPES: dict[str, str] = {
     "kafka.KafkaProducer.send": "kafka.producer.future.FutureRecordMetadata",
     "sqlalchemy.create_engine": "sqlalchemy.engine.Engine",
     "sqlalchemy.engine.Engine.connect": "sqlalchemy.engine.Connection",
+    "paramiko.SSHClient.open_sftp": "paramiko.SFTPClient",
+    "paramiko.SFTPClient.from_transport": "paramiko.SFTPClient",
+    "dns.resolver.get_default_resolver": "dns.resolver.Resolver",
 }
 
 
