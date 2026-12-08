@@ -122,3 +122,36 @@ async def test_guard_nested_and_record_mode(tmp_path: Path) -> None:
     assert len(outer.violations) == 1
     # Verify stdlib functions are fully restored after exit
     time.sleep(0.001)
+
+
+async def test_guard_blocks_sync_dns_lookups_on_event_loop() -> None:
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_gethostbyname = socket.gethostbyname
+    orig_gethostbyaddr = socket.gethostbyaddr
+
+    with pytest.raises(BlockingCallError, match=r"socket\.getaddrinfo"):
+        async with loop_guard():
+            socket.getaddrinfo("127.0.0.1", 80)
+
+    with pytest.raises(BlockingCallError, match=r"socket\.gethostbyname"):
+        async with loop_guard():
+            socket.gethostbyname("127.0.0.1")
+
+    with pytest.raises(BlockingCallError, match=r"socket\.gethostbyaddr"):
+        async with loop_guard():
+            socket.gethostbyaddr("127.0.0.1")
+
+    assert socket.getaddrinfo is orig_getaddrinfo
+    assert socket.gethostbyname is orig_gethostbyname
+    assert socket.gethostbyaddr is orig_gethostbyaddr
+
+
+async def test_guard_allows_async_and_offloaded_dns_lookups() -> None:
+    loop = asyncio.get_running_loop()
+    async with loop_guard():
+        via_loop = await loop.getaddrinfo("127.0.0.1", 80)
+        via_thread = await asyncio.to_thread(socket.getaddrinfo, "127.0.0.1", 80)
+        via_name = await asyncio.to_thread(socket.gethostbyname, "127.0.0.1")
+    assert via_loop
+    assert via_thread
+    assert via_name == "127.0.0.1"

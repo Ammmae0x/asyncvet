@@ -7,6 +7,7 @@ import builtins
 import concurrent.futures
 import contextlib
 import contextvars
+import socket
 import sqlite3
 import threading
 import time
@@ -153,6 +154,57 @@ async def test_monkeypatch_before_guard_is_preserved_and_restored(
     assert len(g.violations) == 1
     assert calls == [0.003]
     assert time.sleep is fake_sleep
+
+
+async def test_dns_monkeypatch_composition_recursion_guard_and_unguarded_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[object]:
+        calls.append(("getaddrinfo", host))
+        # Simulate nested DNS call inside a recorded wrapper: _IN_HOOK prevents recursion/duplicates
+        return [("ok", host, port)]
+
+    def fake_gethostbyname(host: str) -> str:
+        calls.append(("gethostbyname", host))
+        socket.getaddrinfo(host, 80)
+        return "127.0.0.1"
+
+    def fake_gethostbyaddr(ip: str) -> tuple[str, list[str], list[str]]:
+        calls.append(("gethostbyaddr", ip))
+        return ("localhost", [], [ip])
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "gethostbyname", fake_gethostbyname)
+    monkeypatch.setattr(socket, "gethostbyaddr", fake_gethostbyaddr)
+
+    g_record = loop_guard(block_io=True, mode="record")
+    g_off = loop_guard(block_io=False, mode="record")
+
+    async def guarded_task() -> None:
+        async with g_record:
+            assert socket.gethostbyname("example.invalid") == "127.0.0.1"
+            assert socket.gethostbyaddr("127.0.0.1")[0] == "localhost"
+
+    async def unguarded_task() -> None:
+        async with g_off:
+            assert socket.getaddrinfo("other.invalid", 443) == [("ok", "other.invalid", 443)]
+
+    await asyncio.gather(guarded_task(), unguarded_task())
+
+    # Nested getaddrinfo inside fake_gethostbyname must not record a duplicate violation
+    assert len(g_record.violations) == 2
+    assert "socket.gethostbyname" in g_record.violations[0].message
+    assert "socket.gethostbyaddr" in g_record.violations[1].message
+    assert g_off.violations == []
+    assert ("gethostbyname", "example.invalid") in calls
+    assert ("getaddrinfo", "example.invalid") in calls
+    assert ("getaddrinfo", "other.invalid") in calls
+    assert socket.getaddrinfo is fake_getaddrinfo
+    assert socket.gethostbyname is fake_gethostbyname
+    assert socket.gethostbyaddr is fake_gethostbyaddr
+    assert guard_mod._PATCH_REFCOUNT == 0
 
 
 async def test_allow_paths_enforces_resolved_directory_boundaries(tmp_path: Path) -> None:
