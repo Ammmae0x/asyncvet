@@ -78,7 +78,7 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 - **`AV004` (`nested-event-loop-run`, error)**: `asyncio.run`, `loop.run_until_complete`, or `loop.run_forever` called directly or transitively from `async def`.
 - **`AV005` (`dangling-background-task`, warning)**: `create_task()` discarded, overwritten in a loop, or bound to a local variable never awaited or strongly retained.
 - **`AV006` (`unbounded-concurrency-gather`, warning)**: Dynamic `asyncio.gather(*...)` fan-out in a function/class without a `Semaphore` or `CapacityLimiter`.
-- **`AV007` (`cancelled-error-swallowed`, error)**: `CancelledError` or `BaseException` caught in `async def` without unconditionally re-raising. The rule recognizes simple `asyncio.current_task().cancelling()` re-raise guards for cleanup of a cancelled child.
+- **`AV007` (`cancelled-error-swallowed`, error)**: `CancelledError` or `BaseException` caught in `async def` without unconditionally re-raising. The rule recognizes simple `asyncio.current_task().cancelling()` re-raise guards for cleanup of a cancelled child. It also recognizes direct exit-protocol delegation in an async context-manager wrapper.
 - **`AV008` (`recursive-async-retry`, warning)**: Self-recursive `await fn(...)` or `await self.fn(...)` inside an `except` block.
 - **`AV009` (`return-in-async-finally`, error)**: `return`, `break`, or `continue` in `finally` of an `async def`.
 - **`AV010` (`yield-in-async-cancel-or-finally`, error)**: `yield` inside `finally` or `CancelledError` handler of an async generator.
