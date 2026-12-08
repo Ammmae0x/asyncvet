@@ -19,9 +19,13 @@ REQUIRED_FILES: tuple[str, ...] = (
     "CHANGELOG.md",
     "ROADMAP.md",
     "SUPPORT.md",
+    "AGENTS.md",
     "src/asyncvet/cache.py",
+    "src/asyncvet/cfg.py",
+    "src/asyncvet/fixer.py",
     "src/asyncvet/graph.py",
     "src/asyncvet/lsp.py",
+    "src/asyncvet/profiler.py",
     ".gitignore",
     ".pre-commit-hooks.yaml",
     "action.yml",
@@ -39,6 +43,9 @@ REQUIRED_FILES: tuple[str, ...] = (
     "docs/TROUBLESHOOTING.md",
     "docs/EDITOR_INTEGRATION.md",
     "docs/rules/AV013.md",
+    "docs/rules/AV015.md",
+    "docs/rules/AV016.md",
+    "docs/rules/AV017.md",
     "docs/REAL_WORLD_VALIDATION.md",
     "docs/RELEASING.md",
     "docs/GOOD_FIRST_ISSUES.md",
@@ -77,7 +84,18 @@ def main() -> int:
     # 3. Rule documentation parity across README.md and docs/API_REFERENCE.md
     readme = (root / "README.md").read_text(encoding="utf-8")
     api_ref = (root / "docs/API_REFERENCE.md").read_text(encoding="utf-8")
-    for subcmd in ("check", "baseline", "rules", "explain", "graph", "lsp", "init", "doctor"):
+    for subcmd in (
+        "check",
+        "fix",
+        "baseline",
+        "rules",
+        "explain",
+        "graph",
+        "lsp",
+        "trace",
+        "init",
+        "doctor",
+    ):
         if subcmd not in api_ref:
             errors.append(f"CLI subcommand '{subcmd}' missing from docs/API_REFERENCE.md")
     for rule in RULES:

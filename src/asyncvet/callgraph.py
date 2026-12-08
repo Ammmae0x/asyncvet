@@ -207,6 +207,30 @@ def _concrete_interface_implementors(
     return impl_fns
 
 
+def _resolve_callback_callees(
+    call: CallSite,
+    callee_fn: FunctionInfo,
+    index: ProjectIndex,
+) -> list[FunctionInfo]:
+    """Return project functions passed into synchronous callback parameters of *callee_fn*."""
+    if not callee_fn.invoked_param_names or not call.arg_callables:
+        return []
+    invoked = set(callee_fn.invoked_param_names)
+    pos_to_name = {idx: name for idx, name in enumerate(callee_fn.param_names)}
+    matched: list[FunctionInfo] = []
+    seen: set[str] = set()
+    for pos_idx, kw_name, arg_cands in call.arg_callables:
+        param_name = kw_name if kw_name is not None else pos_to_name.get(pos_idx)
+        if param_name is None or param_name not in invoked:
+            continue
+        for cand in arg_cands:
+            target = index.functions.get(cand)
+            if target is not None and target.qualname not in seen:
+                seen.add(target.qualname)
+                matched.append(target)
+    return matched
+
+
 def _resolve_callees_cached(
     call: CallSite,
     index: ProjectIndex,
@@ -359,6 +383,9 @@ def find_transitive_blocking_calls(
                 if next_fn.is_async:
                     continue
                 sync_reverse_edges.setdefault(next_fn.qualname, set()).add(sync_fn.qualname)
+                for cb_fn in _resolve_callback_callees(call, next_fn, index):
+                    if not cb_fn.is_async:
+                        sync_reverse_edges.setdefault(cb_fn.qualname, set()).add(sync_fn.qualname)
 
     dist_to_sink: dict[str, int] = dict.fromkeys(direct_sink_fns, 1)
     rev_queue: deque[str] = deque(direct_sink_fns)
@@ -393,7 +420,13 @@ def find_transitive_blocking_calls(
             direct_sync_targets = [
                 fn for fn in _callees(entry_call) if not fn.is_async and fn.qualname in dist_to_sink
             ]
-            if not direct_sync_targets:
+            callback_seed_hops: list[tuple[FunctionInfo, FunctionInfo]] = []
+            for raw_callee in _callees(entry_call):
+                if raw_callee.invoked_param_names and entry_call.arg_callables:
+                    for cb_fn in _resolve_callback_callees(entry_call, raw_callee, index):
+                        if not cb_fn.is_async and cb_fn.qualname in dist_to_sink:
+                            callback_seed_hops.append((raw_callee, cb_fn))
+            if not direct_sync_targets and not callback_seed_hops:
                 continue
 
             entry_hop = CallHop(
@@ -427,6 +460,21 @@ def find_transitive_blocking_calls(
                     )
                     initial_hops = (entry_hop, impl_hop)
                 queue.append((target, initial_hops, 1))
+            for wrapper_fn, cb_target in callback_seed_hops:
+                if cb_target.qualname in visited:
+                    continue
+                visited.add(cb_target.qualname)
+                wrapper_hop = CallHop(
+                    symbol=wrapper_fn.qualname,
+                    kind="sync",
+                    location=Location(
+                        file=wrapper_fn.file,
+                        line=wrapper_fn.line,
+                        col=wrapper_fn.col,
+                    ),
+                    expression=f"callback via {wrapper_fn.name}(...)",
+                )
+                queue.append((cb_target, (entry_hop, wrapper_hop), 2))
 
             found_blocking_terminal: set[tuple[str, int, int, str]] = set()
             found_loop_terminal: set[tuple[str, int, int, str]] = set()
@@ -509,25 +557,41 @@ def find_transitive_blocking_calls(
 
                     if depth < max_depth:
                         for next_fn in _callees(call):
-                            if next_fn.is_async or next_fn.qualname in visited:
-                                continue
-                            req_dist = dist_to_sink.get(next_fn.qualname)
-                            if req_dist is None or depth + req_dist > max_depth:
-                                continue
-                            visited.add(next_fn.qualname)
-                            next_hop = CallHop(
-                                symbol=current_fn.qualname,
-                                kind="sync",
-                                location=Location(
-                                    file=current_fn.file,
-                                    line=call.line,
-                                    col=call.col,
-                                    end_line=call.end_line,
-                                    end_col=call.end_col,
-                                ),
-                                expression=call.expression,
-                            )
-                            queue.append((next_fn, (*hops, next_hop), depth + 1))
+                            if not next_fn.is_async and next_fn.qualname not in visited:
+                                req_dist = dist_to_sink.get(next_fn.qualname)
+                                if req_dist is not None and depth + req_dist <= max_depth:
+                                    visited.add(next_fn.qualname)
+                                    next_hop = CallHop(
+                                        symbol=current_fn.qualname,
+                                        kind="sync",
+                                        location=Location(
+                                            file=current_fn.file,
+                                            line=call.line,
+                                            col=call.col,
+                                            end_line=call.end_line,
+                                            end_col=call.end_col,
+                                        ),
+                                        expression=call.expression,
+                                    )
+                                    queue.append((next_fn, (*hops, next_hop), depth + 1))
+                            for cb_fn in _resolve_callback_callees(call, next_fn, index):
+                                if cb_fn.is_async or cb_fn.qualname in visited:
+                                    continue
+                                req_dist = dist_to_sink.get(cb_fn.qualname)
+                                if req_dist is None or depth + req_dist > max_depth:
+                                    continue
+                                visited.add(cb_fn.qualname)
+                                cb_hop = CallHop(
+                                    symbol=next_fn.qualname,
+                                    kind="sync",
+                                    location=Location(
+                                        file=next_fn.file,
+                                        line=next_fn.line,
+                                        col=next_fn.col,
+                                    ),
+                                    expression=f"callback via {next_fn.name}(...)",
+                                )
+                                queue.append((cb_fn, (*hops, cb_hop), depth + 1))
 
     return blocking_hits, nested_loop_hits
 
@@ -546,6 +610,8 @@ def compute_impacted_scope(
                 continue
             for callee in resolve_project_callees(call, index):
                 reverse_edges.setdefault(callee.qualname, set()).add(caller_fn.qualname)
+                for cb_fn in _resolve_callback_callees(call, callee, index):
+                    reverse_edges.setdefault(cb_fn.qualname, set()).add(caller_fn.qualname)
 
     impacted: set[str] = {
         fn.qualname for fn in index.functions.values() if fn.rel_posix in changed_rel_paths

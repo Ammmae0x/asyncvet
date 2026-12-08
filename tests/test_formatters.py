@@ -43,7 +43,7 @@ async def endpoint() -> None:
     sarif = json.loads(format_sarif(report, report.diagnostics))
     assert sarif["version"] == "2.1.0"
     run = sarif["runs"][0]
-    assert len(run["tool"]["driver"]["rules"]) == 13
+    assert len(run["tool"]["driver"]["rules"]) == 16
     res = run["results"][0]
     assert res["ruleId"] == "AV002"
     assert len(res["codeFlows"][0]["threadFlows"][0]["locations"]) == 2
@@ -202,3 +202,111 @@ def test_format_statistics_sorting_and_json(tmp_path: Path) -> None:
     assert [row["count"] for row in stat_json["statistics"]] == [2, 1, 1]
     assert stat_json["summary"]["baselined_suppressed"] == 3
     assert "No diagnostics found" in format_statistics(report, ())
+
+
+def test_format_markdown_summary_escaping_and_clean_state(tmp_path: Path) -> None:
+    from asyncvet.formatters import format_markdown
+    from asyncvet.models import AnalysisReport, CallHop, Category, Diagnostic, Location, Severity
+
+    src_file = tmp_path / "weird|file`name.py"
+    hop_loc = Location(file=src_file, line=12, col=5)
+    diags = (
+        Diagnostic(
+            rule_id="AV002",
+            rule_name="transitive-blocking-call",
+            message="Reachable `requests|get` in `handler`",
+            severity=Severity.ERROR,
+            category=Category.BLOCKING_IO,
+            location=Location(file=src_file, line=5, col=3),
+            symbol="requests.get",
+            call_chain=(
+                CallHop(
+                    symbol="app.handler",
+                    location=Location(file=src_file, line=5, col=3),
+                    expression="sync_step()",
+                    kind="async",
+                ),
+                CallHop(
+                    symbol="requests.get",
+                    location=hop_loc,
+                    expression="requests.get(url)",
+                    kind="blocking",
+                ),
+            ),
+        ),
+    )
+    report = AnalysisReport(diagnostics=diags, files_scanned=2, functions_indexed=4, root=tmp_path)
+    md = format_markdown(report, diags)
+    assert "| Files | Functions | Errors | Warnings | Info |" in md
+    assert "| 2 | 4 | 1 | 0 | 0 |" in md
+    assert "AV002" in md
+    assert "\\|" in md
+    assert "app.handler" in md and "requests.get" in md
+
+    clean_md = format_markdown(report, ())
+    assert "No diagnostics found" in clean_md
+
+
+def test_format_html_complete_structure_and_strict_xss_escaping(tmp_path: Path) -> None:
+    from asyncvet.formatters import format_html
+    from asyncvet.models import AnalysisReport, CallHop, Category, Diagnostic, Location, Severity
+
+    xss_file = tmp_path / '<script>alert("f")</script>.py'
+    diags = (
+        Diagnostic(
+            rule_id="AV002",
+            rule_name="transitive-blocking-call",
+            message='Bad <script>alert(1)</script> "><img src=x onerror=alert(1)>',
+            severity=Severity.ERROR,
+            category=Category.BLOCKING_IO,
+            location=Location(file=xss_file, line=2, col=5),
+            symbol='<script>alert("sym")</script>',
+            suggestion='Use `await` instead of "><img src=x onerror=alert(1)>',
+            call_chain=(
+                CallHop(
+                    symbol="<script>alert(1)</script>",
+                    location=Location(file=xss_file, line=2, col=5),
+                    expression='call("<script>alert(1)</script>")',
+                    kind="async",
+                ),
+                CallHop(
+                    symbol="time.sleep",
+                    location=Location(file=xss_file, line=6, col=5),
+                    expression='"><img src=x onerror=alert(1)>',
+                    kind="blocking",
+                ),
+            ),
+        ),
+    )
+    # Write a malicious line on disk (if valid on platform) or test snippet escaping directly.
+    safe_file = tmp_path / "bad_snippet.py"
+    safe_file.write_text(
+        'async def x() -> None:\n    tag = "<script>alert(1)</script>"; "></script>"\n',
+        encoding="utf-8",
+    )
+    diags_with_file = (
+        diags[0],
+        Diagnostic(
+            rule_id="AV001",
+            rule_name="direct-blocking-call",
+            message='Snippet xss "><img src=x onerror=alert(1)>',
+            severity=Severity.WARNING,
+            category=Category.BLOCKING_IO,
+            location=Location(file=safe_file, line=2, col=5),
+            symbol="time.sleep",
+        ),
+    )
+    report = AnalysisReport(
+        diagnostics=diags_with_file, files_scanned=2, functions_indexed=3, root=tmp_path
+    )
+    doc = format_html(report, diags_with_file)
+    assert doc.lstrip().startswith("<!DOCTYPE html>")
+    assert "prefers-color-scheme" in doc
+    assert "data-severity=" in doc and "data-rule=" in doc
+    assert "AV002" in doc and "AV001" in doc
+    assert "<script>alert(1)</script>" not in doc
+    assert '<script>alert("sym")</script>' not in doc
+    assert '<script>alert("f")</script>' not in doc
+    assert "<img src=x onerror=alert(1)>" not in doc
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in doc
+    assert "&quot;&gt;&lt;img" in doc or "&#x27;" in doc or "&lt;img" in doc

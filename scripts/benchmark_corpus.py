@@ -45,6 +45,8 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
         ("anyio (pkg)", corpus_root / "anyio" / "src" / "anyio", corpus_root / "anyio"),
         ("litestar (pkg)", corpus_root / "litestar" / "litestar", corpus_root / "litestar"),
         ("pydantic-ai (pkg)", pydantic_pkg, pydantic_root),
+        ("textual (pkg)", corpus_root / "textual" / "src" / "textual", corpus_root / "textual"),
+        ("strawberry (pkg)", corpus_root / "strawberry" / "strawberry", corpus_root / "strawberry"),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
 

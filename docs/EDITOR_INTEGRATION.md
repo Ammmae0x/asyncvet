@@ -8,7 +8,14 @@ asyncvet lsp
 python -m asyncvet lsp
 ```
 
-Once configured, your editor maintains a persistent in-memory `ProjectIndex` across edits and displays inline squiggles for `AV001`–`AV013` with sub-second incremental latency as you type (`didOpen` / `didChange` re-parses only the edited buffer, `~1.5 ms` median on a 180-file workspace), along with reverse-call-graph transitive caller updates and `relatedInformation` links pointing to synchronous helpers on save (`didSave`).
+Once configured, your editor maintains a persistent in-memory `ProjectIndex` across edits and displays inline squiggles for `AV001`–`AV013` and `AV015`–`AV016` with sub-second incremental latency as you type (`didOpen` / `didChange` re-parses only the edited buffer, `~1.5 ms` median on a 180-file workspace), along with reverse-call-graph transitive caller updates and `relatedInformation` links pointing to synchronous helpers on save (`didSave`).
+
+In addition to push diagnostics, `asyncvet lsp` exposes interactive IDE capabilities:
+
+- **`textDocument/hover` (`hoverProvider`)**: Displays call signatures, `async`/`sync` callee classification, multi-hop blocking chains, or rule summaries + documentation links at the cursor position.
+- **`textDocument/inlayHint` (`inlayHintProvider`)**: Shows inline blocking-hop hints (`/* ⚠ blocks via ... */`) on `AV002`/`AV004` calls and `/* ✓ offloaded */` hints on thread-offloaded calls (`asyncio.to_thread`, `run_in_executor`, `run_in_threadpool`, `sync_to_async`, or `offload-functions`). Disable offloaded hints via `initializationOptions: { "inlayHints": { "offloaded": false } }`.
+- **`workspace/executeCommand` (`executeCommandProvider`)**: Executes `asyncvet.blockingGraph` (optionally scoped to a URI argument) and returns a Mermaid flowchart of the detected blocking call chains.
+- **`$/cancelRequest`**: Safely cancels pending LSP requests with JSON-RPC error code `-32800` (`RequestCancelled`).
 
 > **Security, Stability & Performance Notes**: Messages over `stdio` are strictly bounded (`16 MiB` max payload), mid-keystroke `SyntaxError` states preserve the last valid workspace index without crashing or stalling keystrokes, unsaved in-memory editor buffers never overwrite the on-disk `.asyncvet_cache/` until `didSave`, out-of-workspace/non-Python URIs are ignored safely, and `--debug` logs strictly to `stderr`.
 

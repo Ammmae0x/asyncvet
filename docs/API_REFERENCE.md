@@ -7,7 +7,7 @@
 Scans Python files or directories and prints diagnostics.
 
 - `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
-- `--format {text,json,sarif,github,gitlab}`: Output format (default `text`).
+- `--format {text,json,sarif,github,gitlab,markdown,html}`: Output format (default `text`).
 - `--statistics`: Emit a sorted diagnostic frequency breakdown by rule ID (text or JSON when paired with `--format json`).
 - `--output PATH`: Write formatted output to a file instead of stdout.
 - `--fail-on {error,warning,info}`: Minimum severity triggering exit code `1`.
@@ -20,11 +20,24 @@ Scans Python files or directories and prints diagnostics.
 - `--cache-dir PATH`: Override the incremental JSON cache directory (default `.asyncvet_cache`) and enable caching.
 - `--no-cache`: Bypass and do not read/write the incremental JSON cache for this run.
 - `--strict-parse`: Exit with code `2` if any target file fails UTF-8 decoding or AST parsing.
+- `--fix`: Apply semantics-safe, format-preserving auto-fixes before reporting remaining diagnostics.
+- `--diff`: Print unified diffs for computed auto-fixes (implies dry-run when used without `--fix`).
 
 **Exit Codes**:
 - `0`: Clean (no diagnostics at or above `--fail-on`).
 - `1`: One or more diagnostics at or above `--fail-on`.
 - `2`: Invalid CLI arguments, missing path, invalid config/baseline, or parse error with `--strict-parse`.
+
+### `asyncvet fix [PATHS...] [OPTIONS]`
+
+Applies semantics-safe, format-preserving auto-fixes (preserving CRLF/LF line endings, comments, and suppression comments, skipping shadowed bindings, and validating every edit with `ast.parse` prior to atomic `os.replace`).
+
+- `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
+- `--select AV001,AV011`: Comma-separated allowlist of rule IDs.
+- `--ignore AV007`: Comma-separated rule IDs to ignore.
+- `--dry-run`: Compute safe auto-fixes without modifying any files on disk.
+- `--diff`: Print unified diffs for computed fixes.
+- `--json`: Output structured JSON fix report.
 
 ### `asyncvet baseline [PATHS...] [-o .asyncvet-baseline.json]`
 
@@ -32,11 +45,11 @@ Generates a deterministic, sorted JSON baseline of current findings.
 
 ### `asyncvet rules`
 
-Lists all built-in rules (`AV001`–`AV013`) with severity and one-line summary.
+Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV017`) with severity and one-line summary.
 
 ### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any rule ID (`AV001`–`AV013`). Exits `2` listing all valid rule IDs on unknown input.
+Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV017`). Exits `2` listing all valid rule IDs on unknown input.
 
 ### `asyncvet graph [PATHS...] [OPTIONS]`
 
@@ -51,7 +64,16 @@ Visualizes inter-procedural blocking chains (or bounded project call graphs) in 
 
 ### `asyncvet lsp [--config PATH] [--debug]`
 
-Starts the zero-dependency JSON-RPC 2.0 `stdio` Language Server supporting `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`, `shutdown`, and `exit`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md).
+Starts the zero-dependency JSON-RPC 2.0 `stdio` Language Server supporting `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`, `textDocument/hover`, `textDocument/inlayHint`, `workspace/executeCommand` (`asyncvet.blockingGraph`), `$/cancelRequest`, `shutdown`, and `exit`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md).
+
+### `asyncvet trace [OPTIONS] [--] <SCRIPT | -m MODULE> [ARGS...]`
+
+Runs a target Python script or module under the zero-dependency `EventLoopTracer` flight recorder and reports event-loop stalls exceeding `--threshold-ms`.
+
+- `--threshold-ms FLOAT`: Minimum stall duration in milliseconds to record (default `50.0`).
+- `--sample-interval-ms FLOAT`: Sampler polling interval in milliseconds (default `10.0`).
+- `--trace-out PATH`: Write Chrome DevTools (`chrome://tracing`) / Perfetto (`ui.perfetto.dev`) trace JSON to `PATH`.
+- `--json`: Output a structured JSON stall & hotspot report instead of the terminal summary.
 
 ### `asyncvet init [--output asyncvet.toml] [--force] [--detect]`
 
@@ -70,7 +92,7 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 
 ---
 
-## Rule Reference (`AV001`–`AV013`)
+## Rule Reference (`AV001`–`AV013`, `AV015`–`AV017`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -85,6 +107,9 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 - **`AV011` (`unawaited-coroutine-call`, error)**: Project-indexed `async def` coroutine called as a bare statement without `await` or task scheduling.
 - **`AV012` (`blocking-iterator-in-async`, warning)**: Synchronous `for` traversal over `os.walk`, `os.scandir`, `glob`, `Path.glob`/`rglob`/`iterdir`, or open file handles inside `async def`.
 - **`AV013` (`sync-lock-held-across-await`, error)**: Synchronous threading lock (`Lock`, `RLock`, `Semaphore`, `BoundedSemaphore`, `Condition`) held via `with lock:` or `lock.acquire()` across `await`, `async with`, or `async for` inside `async def` ([docs/rules/AV013.md](rules/AV013.md)).
+- **`AV015` (`unawaited-coroutine`, error)**: Coroutine object bound to a variable, stored on `self` or in a local container, or discarded without being awaited, passed to `create_task`/`ensure_future`/`gather`/`wait`/`TaskGroup`, or returned ([docs/rules/AV015.md](rules/AV015.md)).
+- **`AV016` (`async-loop-without-yield`, warning)**: Unbounded `while` loop in an `async def` whose body contains no `await`, `async for`, `async with`, or `yield` across any path, starving the event loop ([docs/rules/AV016.md](rules/AV016.md)).
+- **`AV017` (`unclosed-async-resource`, warning)**: Known async client/session/connection constructor (`aiohttp.ClientSession`, `httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, `asyncpg.connect`/`create_pool`) created inside `async def` without `async with`, guaranteed `.close()`/`.aclose()` cleanup, or ownership transfer ([docs/rules/AV017.md](rules/AV017.md)).
 
 ---
 
@@ -107,6 +132,14 @@ for diag in report.diagnostics:
   - `BlockingCallError`
   - `EventLoopLagError`
   - `TaskLeakError`
+
+### Flight Recorder API (`asyncvet.profiler`)
+
+Exported directly from `asyncvet`:
+
+- `EventLoopTracer(threshold_ms=50.0, sample_interval_ms=10.0)`: Context / lifecycle recorder capturing event-loop stalls and stack frames.
+- `trace_loop(threshold_ms=50.0, sample_interval_ms=10.0)`: Async context manager yielding an active `EventLoopTracer`.
+- `TraceReport`, `StallEvent`, `HotspotStat`: Immutable report dataclasses (`TraceReport.to_dict()`, `write_trace_json(report, path)`).
 
 ### Pytest Plugin Options & Markers
 

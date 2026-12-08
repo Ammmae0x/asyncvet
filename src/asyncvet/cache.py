@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = "2.3"
+CACHE_SCHEMA_VERSION = "2.5"
 _RACY_MTIME_GUARD_NS = 2_000_000_000
 
 

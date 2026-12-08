@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from asyncvet import __version__
 from asyncvet.analyzer import analyze_paths
@@ -30,10 +31,13 @@ from asyncvet.config import (
     find_config_file,
     load_config,
 )
+from asyncvet.fixer import fix_paths
 from asyncvet.formatters import (
     format_github,
     format_gitlab,
+    format_html,
     format_json,
+    format_markdown,
     format_sarif,
     format_statistics,
     format_statistics_json,
@@ -49,6 +53,7 @@ from asyncvet.graph import (
 from asyncvet.indexer import discover_python_files, index_project
 from asyncvet.lsp import run_lsp_server
 from asyncvet.models import Severity
+from asyncvet.profiler import HotspotStat, StallEvent, TraceReport, write_trace_json
 from asyncvet.rules import RULES, get_rule
 
 
@@ -87,7 +92,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "sarif", "github", "gitlab"),
+        choices=("text", "json", "sarif", "github", "gitlab", "markdown", "html"),
         default="text",
         help="Output format (default: text).",
     )
@@ -156,6 +161,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strict-parse",
         action="store_true",
         help="Exit with code 2 if any Python file fails UTF-8 decoding or AST parsing.",
+    )
+    check_p.add_argument(
+        "--fix",
+        action="store_true",
+        help="Apply safe, format-preserving auto-fixes before reporting remaining issues.",
+    )
+    check_p.add_argument(
+        "--diff",
+        action="store_true",
+        help="Print unified diffs for safe auto-fixes (implies dry-run when used without --fix).",
     )
 
     # baseline
@@ -306,6 +321,83 @@ def _build_parser() -> argparse.ArgumentParser:
         "--debug",
         action="store_true",
         help="Log LSP debug diagnostics to stderr (keeps stdout pure JSON-RPC).",
+    )
+
+    # trace
+    trace_p = subparsers.add_parser(
+        "trace",
+        help="Run a Python script or module while recording event-loop stalls.",
+    )
+    trace_p.add_argument(
+        "--threshold-ms",
+        type=float,
+        default=50.0,
+        help="Minimum stall duration in milliseconds to record (default: 50.0).",
+    )
+    trace_p.add_argument(
+        "--sample-interval-ms",
+        type=float,
+        default=10.0,
+        help="Sampler polling interval in milliseconds (default: 10.0).",
+    )
+    trace_p.add_argument(
+        "--trace-out",
+        type=Path,
+        default=None,
+        help="Write Chrome DevTools / Perfetto trace JSON to this file.",
+    )
+    trace_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured JSON stall report instead of terminal summary.",
+    )
+    trace_p.add_argument(
+        "target_args",
+        nargs=argparse.REMAINDER,
+        help="Target script path or `-m module [args...]` (optionally after `--`).",
+    )
+
+    # fix
+    fix_p = subparsers.add_parser(
+        "fix",
+        help="Apply semantics-safe, format-preserving auto-fixes.",
+    )
+    fix_p.add_argument(
+        "paths",
+        nargs="*",
+        default=None,
+        help="Files or directories to fix (default: config `include` or current directory).",
+    )
+    fix_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to asyncvet.toml or pyproject.toml.",
+    )
+    fix_p.add_argument(
+        "--select",
+        default=None,
+        help="Comma-separated rule IDs to enable.",
+    )
+    fix_p.add_argument(
+        "--ignore",
+        default=None,
+        help="Comma-separated rule IDs to ignore.",
+    )
+    fix_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute safe auto-fixes without modifying any files on disk.",
+    )
+    fix_p.add_argument(
+        "--diff",
+        action="store_true",
+        help="Print unified diffs for computed fixes.",
+    )
+    fix_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured JSON fix report.",
     )
 
     return parser
@@ -484,8 +576,29 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if getattr(args, "changed_since", None) is not None:
         changed_rel_paths = _git_changed_rel_paths(args.changed_since, project_root)
 
+    apply_fix = bool(getattr(args, "fix", False))
+    show_diff = bool(getattr(args, "diff", False))
+    fix_report = None
+    if apply_fix or show_diff:
+        fix_report = fix_paths(
+            targets,
+            config=config,
+            root=project_root,
+            dry_run=(not apply_fix),
+        )
+        if show_diff:
+            for res in fix_report.file_results:
+                if res.diff:
+                    print(res.diff, end="" if res.diff.endswith("\n") else "\n")
+
     report = analyze_paths(targets, config=config, root=project_root)
     diagnostics = report.diagnostics
+    if apply_fix and fix_report is not None:
+        summary_msg = (
+            f"Fixed {fix_report.total_applied} issue(s) across "
+            f"{fix_report.files_modified} file(s); {len(diagnostics)} remaining."
+        )
+        print(summary_msg, file=sys.stdout if args.format == "text" else sys.stderr)
 
     if changed_rel_paths is not None and report._index is not None:
         impacted_fns = compute_impacted_scope(
@@ -550,6 +663,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         rendered = format_sarif(report, diagnostics)
     elif args.format == "gitlab":
         rendered = format_gitlab(report, diagnostics)
+    elif args.format == "markdown":
+        rendered = format_markdown(
+            report,
+            diagnostics,
+            baseline_suppressed=baseline_suppressed,
+            baseline_resolved=baseline_resolved,
+        )
+    elif args.format == "html":
+        rendered = format_html(
+            report,
+            diagnostics,
+            baseline_suppressed=baseline_suppressed,
+            baseline_resolved=baseline_resolved,
+        )
     else:
         rendered = format_github(report, diagnostics)
 
@@ -761,6 +888,143 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trace(args: argparse.Namespace) -> int:
+    import tempfile
+
+    if args.threshold_ms <= 0 or args.sample_interval_ms <= 0:
+        print("error: --threshold-ms and --sample-interval-ms must be positive.", file=sys.stderr)
+        return 2
+
+    target_tokens = list(args.target_args)
+    if target_tokens and target_tokens[0] == "--":
+        target_tokens = target_tokens[1:]
+    if not target_tokens:
+        print(
+            "error: missing target script or `-m <module>` after `asyncvet trace`.",
+            file=sys.stderr,
+        )
+        return 2
+
+    mode = "script"
+    if target_tokens[0] == "-m":
+        target_tokens = target_tokens[1:]
+        mode = "module"
+        if not target_tokens:
+            print("error: missing module name after `-m`.", file=sys.stderr)
+            return 2
+
+    fd, ipc_path_str = tempfile.mkstemp(prefix="asyncvet-trace-ipc-", suffix=".json")
+    import os
+
+    os.close(fd)
+    ipc_path = Path(ipc_path_str)
+    try:
+        cmd = [
+            sys.executable,
+            "-m",
+            "asyncvet._trace_runner",
+            str(ipc_path),
+            str(args.threshold_ms),
+            str(args.sample_interval_ms),
+            mode,
+            *target_tokens,
+        ]
+        # Stream script output cleanly to stderr when --json is active so stdout stays pure JSON.
+        completed = subprocess.run(  # noqa: S603
+            cmd,
+            stdout=sys.stderr if args.json else None,
+            stderr=None,
+            check=False,
+        )
+        payload: dict[str, Any] = {}
+        if ipc_path.is_file():
+            raw = ipc_path.read_text(encoding="utf-8").strip()
+            if raw:
+                payload = json.loads(raw)
+
+        stalls = tuple(
+            StallEvent(
+                start_offset_ms=float(s["start_offset_ms"]),
+                duration_ms=float(s["duration_ms"]),
+                top_frame=str(s["top_frame"]),
+                frames=tuple(str(f) for f in s["frames"]),
+                task_count=int(s["task_count"]),
+            )
+            for s in payload.get("stalls", ())
+        )
+        hotspots = tuple(
+            HotspotStat(
+                function=str(h["function"]),
+                location=str(h["location"]),
+                count=int(h["count"]),
+                total_ms=float(h["total_ms"]),
+                max_ms=float(h["max_ms"]),
+                p95_ms=float(h["p95_ms"]),
+            )
+            for h in payload.get("hotspots", ())
+        )
+        report = TraceReport(
+            threshold_ms=float(payload.get("threshold_ms", args.threshold_ms)),
+            sample_interval_ms=float(payload.get("sample_interval_ms", args.sample_interval_ms)),
+            elapsed_ms=float(payload.get("elapsed_ms", 0.0)),
+            stalls=stalls,
+            hotspots=hotspots,
+            task_count_start=int(payload.get("task_count_start", 0)),
+            task_count_end=int(payload.get("task_count_end", 0)),
+            task_count_delta=int(payload.get("task_count_delta", 0)),
+        )
+        if args.trace_out is not None:
+            write_trace_json(args.trace_out, report)
+
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.format_text())
+        return completed.returncode
+    finally:
+        ipc_path.unlink(missing_ok=True)
+
+
+def _cmd_fix(args: argparse.Namespace) -> int:
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
+        return 2
+    targets, config = resolved
+    config = _merge_cli_overrides(config, args, default_use_cache=False)
+
+    if len(targets) == 1:
+        first = targets[0].resolve()
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    fix_report = fix_paths(
+        targets,
+        config=config,
+        root=project_root,
+        dry_run=bool(args.dry_run),
+    )
+    remaining_report = analyze_paths(targets, config=config, root=project_root)
+
+    if args.diff and not args.json:
+        for res in fix_report.file_results:
+            if res.diff:
+                print(res.diff, end="" if res.diff.endswith("\n") else "\n")
+
+    if args.json:
+        payload = fix_report.to_dict()
+        payload["remaining_diagnostics"] = len(remaining_report.diagnostics)
+        print(json.dumps(payload, indent=2))
+    else:
+        verb = "Would fix" if fix_report.dry_run else "Fixed"
+        print(
+            f"{verb} {fix_report.total_applied} issue(s) across "
+            f"{fix_report.files_modified} file(s); "
+            f"{len(remaining_report.diagnostics)} remaining."
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning POSIX exit code."""
     parser = _build_parser()
@@ -782,6 +1046,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_graph(args)
         if args.command == "lsp":
             return run_lsp_server(config_path=args.config, debug=bool(args.debug))
+        if args.command == "trace":
+            return _cmd_trace(args)
+        if args.command == "fix":
+            return _cmd_fix(args)
     except (ConfigError, BaselineError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -686,3 +686,59 @@ ASYNC_CM_DECORATORS: frozenset[str] = frozenset(
         "contextlib.asynccontextmanager",
     }
 )
+
+# Async client/session/connection/pool constructors tracked by AV017 for resource closure.
+ASYNC_RESOURCE_CONSTRUCTORS: dict[str, str] = {
+    "aiohttp.ClientSession": (
+        "Open sessions with `async with aiohttp.ClientSession() as session:` "
+        "or call `await session.close()`."
+    ),
+    "aiohttp.client.ClientSession": (
+        "Open sessions with `async with aiohttp.ClientSession() as session:` "
+        "or call `await session.close()`."
+    ),
+    "httpx.AsyncClient": (
+        "Open clients with `async with httpx.AsyncClient() as client:` "
+        "or call `await client.aclose()`."
+    ),
+    "httpx._client.AsyncClient": (
+        "Open clients with `async with httpx.AsyncClient() as client:` "
+        "or call `await client.aclose()`."
+    ),
+    "aiosqlite.connect": (
+        "Open connections with `async with aiosqlite.connect(...) as db:` "
+        "or call `await db.close()`."
+    ),
+    "aiosqlite.core.connect": (
+        "Open connections with `async with aiosqlite.connect(...) as db:` "
+        "or call `await db.close()`."
+    ),
+    "websockets.connect": (
+        "Open connections with `async with websockets.connect(...) as ws:` "
+        "or call `await ws.close()`."
+    ),
+    "websockets.client.connect": (
+        "Open connections with `async with websockets.connect(...) as ws:` "
+        "or call `await ws.close()`."
+    ),
+    "websockets.asyncio.client.connect": (
+        "Open connections with `async with websockets.connect(...) as ws:` "
+        "or call `await ws.close()`."
+    ),
+    "asyncpg.connect": (
+        "Open connections with `async with asyncpg.connect(...) as conn:` "
+        "or call `await conn.close()`."
+    ),
+    "asyncpg.connection.connect": (
+        "Open connections with `async with asyncpg.connect(...) as conn:` "
+        "or call `await conn.close()`."
+    ),
+    "asyncpg.create_pool": (
+        "Manage pools with `async with asyncpg.create_pool(...) as pool:` "
+        "or call `await pool.close()`."
+    ),
+    "asyncpg.pool.create_pool": (
+        "Manage pools with `async with asyncpg.create_pool(...) as pool:` "
+        "or call `await pool.close()`."
+    ),
+}

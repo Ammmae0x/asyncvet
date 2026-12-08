@@ -75,8 +75,8 @@ def test_cli_doctor_text_json_and_invalid_config(
     payload = json.loads(capsys.readouterr().out)
     assert payload["asyncvet_version"] == __version__
     assert payload["config_valid"] is True
-    assert payload["rules"]["total"] == 13
-    assert payload["rules"]["enabled"] == 12
+    assert payload["rules"]["total"] == 16
+    assert payload["rules"]["enabled"] == 15
     assert isinstance(payload["pytest11_plugin"], dict)
     assert "hints" in payload
 
@@ -247,3 +247,26 @@ def test_cli_init_detect_preserves_opt_in_and_force(
     result = tomllib.loads(target.read_text(encoding="utf-8"))
     assert result["max-depth"] == 10
     assert result["extend-exclude"] == [".nox", ".tox", "htmlcov"]
+
+
+def test_cli_format_markdown_and_html(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    app = tmp_path / "web.py"
+    app.write_text(
+        "import time\nasync def run() -> None:\n    time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    assert main(["check", "--no-cache", str(app), "--format", "markdown"]) == 1
+    md_out = capsys.readouterr().out
+    assert "| Files | Functions |" in md_out
+    assert "AV001" in md_out
+
+    html_out = tmp_path / "audit.html"
+    assert (
+        main(["check", "--no-cache", str(app), "--format", "html", "--output", str(html_out)]) == 1
+    )
+    assert html_out.is_file()
+    html_text = html_out.read_text(encoding="utf-8")
+    assert html_text.lstrip().startswith("<!DOCTYPE html>")
+    assert "AV001" in html_text

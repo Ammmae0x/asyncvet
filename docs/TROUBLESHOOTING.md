@@ -50,3 +50,35 @@ Run `asyncvet doctor` (or `asyncvet doctor --json`) to inspect which config file
 ## Debugging Editor Integration (`asyncvet lsp`)
 
 If editor diagnostics do not appear when running `asyncvet lsp`, launch the server with `asyncvet lsp --debug` (or point your editor configuration's command arguments to `["lsp", "--debug"]`). All LSP debug messages are written strictly to `stderr` so `stdout` remains pure JSON-RPC 2.0, and unsaved editor buffers never pollute `.asyncvet_cache`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md) for Neovim, Helix, Zed, and VS Code configurations.
+
+## Understanding `AV015` (Unawaited Coroutines Stored or Passed Along)
+
+`AV015` tracks coroutine objects created from `async def` functions and bound to locals, attributes, or containers when control flow can leave the function or overwrite the binding without `await`, task scheduling (`create_task`, `ensure_future`, `gather`, `wait`, `TaskGroup.create_task`), returning the coroutine to a caller, or `.close()`. If a custom helper consumes coroutine objects safely, prefer returning the coroutine directly or awaiting it explicitly, or suppress the intentional handoff line with `# asyncvet: ignore[AV015]`.
+
+## Busy-Wait `while` Loops Inside `async def` (`AV016`)
+
+`AV016` flags unbounded `while` loops inside `async def` whose body has no `await`, `async for`, `async with`, or `yield` across any execution path. Bounded progress loops that directly advance a loop-condition cursor (such as `idx += 1`, `.pop()`, or `.popitem()`) or exit cleanly on every iteration are excluded. If an `async def` intentionally delegates condition-variable mutation to a helper method inside a short bounded loop (such as an eviction helper `self._pop(...)`), either yield briefly with `await asyncio.sleep(0)` if the loop can grow large, or annotate with `# asyncvet: ignore[AV016]` and a short rationale.
+
+## Live Event-Loop Stall Tracing (`asyncvet trace`)
+
+Use `asyncvet trace` to catch runtime stalls that only appear under production-like payloads or third-party C/native extensions:
+
+```bash
+asyncvet trace --threshold-ms 25 --trace-out stall-trace.json -- your_app.py
+```
+
+Open `stall-trace.json` in Chrome (`chrome://tracing`) or Perfetto (`https://ui.perfetto.dev`) to inspect exact stall windows, stack frames, and task-count deltas without installing any extra Python dependencies.
+
+## Handling `AV017` (`unclosed-async-resource`)
+
+`AV017` flags known async network/database resources (`aiohttp.ClientSession`, `httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, `asyncpg.connect`/`create_pool`) created in an `async def` when control flow can exit or overwrite the binding without `async with`, explicit `await resource.close()` / `aclose()`, or ownership escape (`return`, `self.*`, `nonlocal`/`global` assignment). Prefer `async with ... as client:` or `try: ... finally: await client.aclose()`. For intentional unclosed-resource fixtures in test suites, annotate `# asyncvet: ignore[AV017]`.
+
+## Surgical Auto-Fixes (`asyncvet fix`)
+
+Preview proposed edits without modifying files first using:
+
+```bash
+asyncvet fix src/ --dry-run --diff
+```
+
+If an expected transform is skipped automatically, check whether `# asyncvet: ignore[...]` / `# noqa: AV...` suppresses that line or whether a local variable/parameter shadows `asyncio`. All rewrites preserve existing CRLF/LF newlines and inline comments and are validated with `ast.parse()` before atomic replacement.

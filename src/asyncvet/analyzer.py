@@ -1,4 +1,4 @@
-"""Main static analysis pipeline running rules `AV001` through `AV013`."""
+"""Main static analysis pipeline running rules `AV001`-`AV013` and `AV015`-`AV017`."""
 
 from __future__ import annotations
 
@@ -14,12 +14,20 @@ from asyncvet.callgraph import (
     resolve_blocking_signature,
     resolve_project_callees,
 )
+from asyncvet.cfg import (
+    ControlFlowGraph,
+    build_cfg,
+    detect_back_edges,
+    reachable_blocks,
+    solve_forward_dataflow,
+)
 from asyncvet.config import AsyncVetConfig, load_config
 from asyncvet.indexer import (
     CallSite,
     FunctionInfo,
     ModuleInfo,
     ProjectIndex,
+    _is_coroutine_producer,
     discover_python_files,
     expr_to_dotted,
     extract_snippet,
@@ -35,7 +43,11 @@ from asyncvet.models import (
     compute_fingerprint,
 )
 from asyncvet.rules import RULE_MAP
-from asyncvet.signatures import BLOCKING_ITERATOR_CALLS, SYNC_LOCK_TYPES
+from asyncvet.signatures import (
+    ASYNC_RESOURCE_CONSTRUCTORS,
+    BLOCKING_ITERATOR_CALLS,
+    SYNC_LOCK_TYPES,
+)
 
 
 def analyze_paths(
@@ -204,9 +216,27 @@ def analyze_index(
             )
             has_import_create_task = any(v == "asyncio.create_task" for v in mod.imports.values())
             has_import_gather = any(v == "asyncio.gather" for v in mod.imports.values())
+            mod_resource_aliases = frozenset(
+                k for k, v in mod.imports.items() if v in ASYNC_RESOURCE_CONSTRUCTORS
+            )
+            has_resource_import = bool(mod_resource_aliases) or any(
+                v.split(".", maxsplit=1)[0]
+                in {"aiohttp", "httpx", "aiosqlite", "websockets", "asyncpg"}
+                for v in mod.imports.values()
+            )
             for fn in mod.functions:
                 if not fn.is_async or fn.node is None:
                     continue
+                fn_cfg: ControlFlowGraph | None = None
+
+                def _get_cfg(
+                    fn_node: ast.FunctionDef | ast.AsyncFunctionDef = fn.node,
+                ) -> ControlFlowGraph:
+                    nonlocal fn_cfg
+                    if fn_cfg is None:
+                        fn_cfg = build_cfg(fn_node)
+                    return fn_cfg
+
                 (
                     scope_nodes,
                     has_gather_hint,
@@ -215,12 +245,17 @@ def analyze_index(
                     has_async_with,
                     has_try,
                     has_for_or_comp,
+                    has_while,
                     has_acquire_call,
                     has_sync_lock_ctor,
+                    has_async_suspension,
+                    has_async_resource_hint,
                 ) = _scan_own_scope_summary(
                     fn.node,
                     has_import_create_task=has_import_create_task,
                     has_import_gather=has_import_gather,
+                    has_resource_import=has_resource_import,
+                    mod_resource_aliases=mod_resource_aliases,
                 )
                 has_limiter = _has_async_limiter_for_fn(mod, fn)
                 if not has_limiter and has_gather_hint:
@@ -246,6 +281,8 @@ def analyze_index(
                     has_acquire_call=has_acquire_call,
                     has_sync_lock_ctor=has_sync_lock_ctor,
                     has_create_task_hint=has_create_task_hint,
+                    has_async_suspension=has_async_suspension,
+                    get_cfg=_get_cfg,
                     occ_tracker=occ_tracker,
                     raw_sink=raw_intra,
                 )
@@ -256,6 +293,26 @@ def analyze_index(
                         fn,
                         config,
                         scope_nodes=scope_nodes,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_intra,
+                    )
+                if has_while:
+                    _check_async_loop_without_yield(
+                        diagnostics,
+                        mod,
+                        fn,
+                        config,
+                        get_cfg=_get_cfg,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_intra,
+                    )
+                if has_async_resource_hint:
+                    _check_unclosed_async_resources(
+                        diagnostics,
+                        mod,
+                        fn,
+                        config,
+                        get_cfg=_get_cfg,
                         occ_tracker=occ_tracker,
                         raw_sink=raw_intra,
                     )
@@ -286,6 +343,14 @@ def analyze_index(
             )
 
         for fn in mod.functions:
+            _check_unawaited_coroutines_cfg(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                occ_tracker=occ_tracker,
+            )
             if not fn.is_async:
                 continue
             _check_direct_calls(
@@ -477,6 +542,123 @@ def _check_direct_calls(
                     break
 
 
+def _emit_av015(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    *,
+    line: int,
+    col: int,
+    end_line: int | None,
+    end_col: int | None,
+    callee_raw: str,
+    symbol: str,
+    expression: str,
+    var_name: str | None,
+    config: AsyncVetConfig,
+    occ_tracker: dict[tuple[str, str, str, str, str], int],
+) -> None:
+    msg = (
+        f"Coroutine variable `{var_name}` from `{symbol}` may go unawaited along a "
+        f"control-flow path in `{fn.name}`"
+        if var_name
+        else f"Coroutine from `{symbol}` called without `await` or task scheduling in `{fn.name}`"
+    )
+    _emit(
+        diagnostics,
+        rule_id="AV015",
+        mod=mod,
+        line=line,
+        col=col,
+        end_line=end_line,
+        end_col=end_col,
+        message=msg,
+        symbol=symbol,
+        suggestion=(
+            f"Await `{callee_raw}(...)` directly, return/yield it, or schedule it via "
+            "`asyncio.create_task(...)`."
+        ),
+        expression=expression,
+        config=config,
+        enclosing_qualname=fn.qualname,
+        occ_tracker=occ_tracker,
+    )
+
+
+def _resolves_to_coro_producer(
+    candidates: tuple[str, ...],
+    index: ProjectIndex,
+) -> FunctionInfo | None:
+    for cand in candidates:
+        target_fn = index.functions.get(cand)
+        if target_fn is not None and _is_coroutine_producer(target_fn):
+            return target_fn
+    return None
+
+
+def _check_unawaited_coroutines_cfg(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+    *,
+    occ_tracker: dict[tuple[str, str, str, str, str], int],
+) -> None:
+    """Emit `AV015` for stored/dropped coroutine variables and bare `-> Coroutine` sync calls."""
+    seen_locs: set[tuple[int, int]] = set()
+    for drop in fn.coro_var_drops:
+        target_fn = _resolves_to_coro_producer(drop.resolved_candidates, index)
+        if target_fn is None:
+            continue
+        loc_key = (drop.line, drop.col)
+        if loc_key in seen_locs:
+            continue
+        seen_locs.add(loc_key)
+        _emit_av015(
+            diagnostics,
+            mod,
+            fn,
+            line=drop.line,
+            col=drop.col,
+            end_line=drop.end_line,
+            end_col=drop.end_col,
+            callee_raw=drop.callee_raw,
+            symbol=target_fn.qualname,
+            expression=drop.expression,
+            var_name=drop.var_name,
+            config=config,
+            occ_tracker=occ_tracker,
+        )
+
+    for call in fn.calls:
+        if call.is_bare_stmt and not call.is_awaited and not call.is_returned:
+            for target_fn in resolve_project_callees(call, index):
+                # Async def bare statements inside `async def` are covered by AV011.
+                if fn.is_async and target_fn.is_async:
+                    break
+                if _is_coroutine_producer(target_fn):
+                    loc_key = (call.line, call.col)
+                    if loc_key not in seen_locs:
+                        seen_locs.add(loc_key)
+                        _emit_av015(
+                            diagnostics,
+                            mod,
+                            fn,
+                            line=call.line,
+                            col=call.col,
+                            end_line=call.end_line,
+                            end_col=call.end_col,
+                            callee_raw=call.callee_raw,
+                            symbol=target_fn.qualname,
+                            expression=call.expression,
+                            var_name=None,
+                            config=config,
+                            occ_tracker=occ_tracker,
+                        )
+                    break
+
+
 def _matches_blocking_iterator(call: CallSite) -> str | None:
     for cand in call.resolved_candidates:
         if cand in BLOCKING_ITERATOR_CALLS:
@@ -560,6 +742,432 @@ def _check_unbounded_gather(
         )
 
 
+_ASYNC_RESOURCE_SUFFIXES: frozenset[str] = frozenset(
+    {"ClientSession", "AsyncClient", "connect", "create_pool"}
+)
+_RESOURCE_CLOSE_METHODS: frozenset[str] = frozenset(
+    {"close", "aclose", "terminate", "shutdown", "release", "__aexit__", "__exit__"}
+)
+_READONLY_INSPECT_CALLS: frozenset[str] = frozenset(
+    {"print", "repr", "str", "type", "id", "len", "isinstance", "issubclass", "bool"}
+)
+
+
+def _match_async_resource_ctor(
+    call: ast.Call,
+    mod: ModuleInfo,
+    param_names: set[str],
+) -> str | None:
+    raw = expr_to_dotted(call.func)
+    if not raw:
+        return None
+    head = raw.split(".", maxsplit=1)[0]
+    if head in param_names or head not in mod.imports:
+        return None
+    resolved = _resolve_dotted_in_mod(raw, mod)
+    if resolved in ASYNC_RESOURCE_CONSTRUCTORS:
+        return resolved
+    return None
+
+
+def _collect_external_and_closure_names(fn_node: ast.AST) -> tuple[set[str], set[str]]:
+    """Return `(closure_load_names, nonlocal_or_global_names)` for *fn_node*'s own scope."""
+    load_names: set[str] = set()
+    ext_names: set[str] = set()
+    nested: list[ast.AST] = []
+    stack: list[ast.AST] = list(getattr(fn_node, "body", ()))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nested.append(cur)
+            continue
+        if isinstance(cur, ast.ClassDef):
+            continue
+        if isinstance(cur, (ast.Global, ast.Nonlocal)):
+            ext_names.update(cur.names)
+        for child in ast.iter_child_nodes(cur):
+            stack.append(child)
+    for closure in nested:
+        for node in ast.walk(closure):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                load_names.add(node.id)
+    return load_names, ext_names
+
+
+def _consume_resource_names_in_expr(
+    expr: ast.AST,
+    active: dict[str, set[int]],
+) -> None:
+    if not active:
+        return
+    stack: list[ast.AST] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.attr in _RESOURCE_CLOSE_METHODS:
+                active.pop(node.value.id, None)
+            elif not isinstance(node.value, ast.Name):
+                stack.append(node.value)
+            continue
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                if node.func.attr in _RESOURCE_CLOSE_METHODS or (
+                    node.func.attr in {"append", "add", "extend", "insert", "update", "setdefault"}
+                ):
+                    pass
+                else:
+                    # Method invocation (`await session.get(...)`) does NOT close it;
+                    # attribute close checks handle `session.close()`.
+                    pass
+                if node.func.attr in _RESOURCE_CLOSE_METHODS:
+                    active.pop(node.func.value.id, None)
+            else:
+                stack.append(node.func)
+
+            raw_callee = expr_to_dotted(node.func) or ""
+            is_readonly = raw_callee in _READONLY_INSPECT_CALLS
+            for arg in node.args:
+                if isinstance(arg, ast.Name):
+                    if not is_readonly:
+                        active.pop(arg.id, None)
+                elif isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name):
+                    if not is_readonly:
+                        active.pop(arg.value.id, None)
+                else:
+                    stack.append(arg)
+            for kw in node.keywords:
+                if isinstance(kw.value, ast.Name):
+                    if not is_readonly:
+                        active.pop(kw.value.id, None)
+                else:
+                    stack.append(kw.value)
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+
+
+def _check_unclosed_async_resources(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+    *,
+    get_cfg: Callable[[], ControlFlowGraph] | None = None,
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
+) -> None:
+    """Emit `AV017` when an async client/connection/pool opens outside `async with` and leaks."""
+    if fn.node is None:
+        return
+    # Fast check: module must import a head used by any constructor in ASYNC_RESOURCE_CONSTRUCTORS.
+    param_names = {
+        a.arg for a in (*fn.node.args.posonlyargs, *fn.node.args.args, *fn.node.args.kwonlyargs)
+    }
+    closure_vars, ext_vars = _collect_external_and_closure_names(fn.node)
+    skip_vars = closure_vars | ext_vars
+    bare_leaks: list[tuple[ast.Call, str]] = []
+    candidates: dict[int, tuple[str, ast.Call, str]] = {}
+
+    def _scan_stmts_shallow(stmts: Sequence[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Expr):
+                val = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
+                if isinstance(val, ast.Call):
+                    ctor = _match_async_resource_ctor(val, mod, param_names)
+                    if ctor is not None:
+                        bare_leaks.append((val, ctor))
+                for sub in ast.walk(stmt.value):
+                    if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                        sub_val = sub.value.value if isinstance(sub.value, ast.Await) else sub.value
+                        if isinstance(sub_val, ast.Call):
+                            ctor = _match_async_resource_ctor(sub_val, mod, param_names)
+                            if ctor is not None and sub.target.id not in skip_vars:
+                                candidates[id(sub.value)] = (sub.target.id, sub_val, ctor)
+                continue
+            if isinstance(stmt, ast.Assign):
+                val = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
+                if (
+                    isinstance(val, ast.Call)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                ):
+                    tname = stmt.targets[0].id
+                    ctor = _match_async_resource_ctor(val, mod, param_names)
+                    if ctor is not None and tname not in skip_vars:
+                        candidates[id(stmt.value)] = (tname, val, ctor)
+                continue
+            if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                val = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
+                if isinstance(val, ast.Call) and isinstance(stmt.target, ast.Name):
+                    tname = stmt.target.id
+                    ctor = _match_async_resource_ctor(val, mod, param_names)
+                    if ctor is not None and tname not in skip_vars:
+                        candidates[id(stmt.value)] = (tname, val, ctor)
+                continue
+            if isinstance(stmt, ast.If):
+                for sub in ast.walk(stmt.test):
+                    if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                        sub_val = sub.value.value if isinstance(sub.value, ast.Await) else sub.value
+                        if isinstance(sub_val, ast.Call):
+                            ctor = _match_async_resource_ctor(sub_val, mod, param_names)
+                            if ctor is not None and sub.target.id not in skip_vars:
+                                candidates[id(sub.value)] = (sub.target.id, sub_val, ctor)
+                _scan_stmts_shallow(stmt.body)
+                _scan_stmts_shallow(stmt.orelse)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                _scan_stmts_shallow(stmt.body)
+                _scan_stmts_shallow(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                _scan_stmts_shallow(stmt.body)
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                _scan_stmts_shallow(stmt.body)
+                for h in stmt.handlers:
+                    _scan_stmts_shallow(h.body)
+                _scan_stmts_shallow(stmt.orelse)
+                _scan_stmts_shallow(stmt.finalbody)
+            elif isinstance(stmt, ast.Match):
+                for c in stmt.cases:
+                    _scan_stmts_shallow(c.body)
+
+    _scan_stmts_shallow(fn.node.body)
+
+    emitted_locs: set[tuple[int, int]] = set()
+    for call_node, ctor in bare_leaks:
+        loc_key = (call_node.lineno, call_node.col_offset + 1)
+        if loc_key in emitted_locs:
+            continue
+        emitted_locs.add(loc_key)
+        expr = extract_snippet(mod.lines, call_node, ctor).splitlines()[0]
+        _emit(
+            diagnostics,
+            rule_id="AV017",
+            mod=mod,
+            line=call_node.lineno,
+            col=call_node.col_offset + 1,
+            end_line=getattr(call_node, "end_lineno", None),
+            end_col=getattr(call_node, "end_col_offset", None),
+            message=(
+                f"Async resource `{ctor}` created outside `async with` "
+                f"is never closed in `{fn.name}`"
+            ),
+            symbol=ctor,
+            suggestion=ASYNC_RESOURCE_CONSTRUCTORS[ctor],
+            expression=expr,
+            config=config,
+            enclosing_qualname=fn.qualname,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
+        )
+
+    if not candidates:
+        return
+
+    cfg = get_cfg() if get_cfg is not None else build_cfg(fn.node)
+    leaked_ids: set[int] = set()
+
+    def _freeze(d: dict[str, set[int]]) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        return tuple((k, tuple(sorted(v))) for k, v in sorted(d.items()) if v)
+
+    def _thaw(st: tuple[tuple[str, tuple[int, ...]], ...]) -> dict[str, set[int]]:
+        return {k: set(v) for k, v in st}
+
+    def _meet(
+        states: list[tuple[tuple[str, tuple[int, ...]], ...]],
+    ) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        merged: dict[str, set[int]] = {}
+        for st in states:
+            for k, vs in st:
+                merged.setdefault(k, set()).update(vs)
+        return _freeze(merged)
+
+    def _pop_names_in_expr(expr: ast.AST | None, active: dict[str, set[int]]) -> None:
+        if expr is None or not active:
+            return
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Name):
+                active.pop(sub.id, None)
+
+    def _apply_stmt(stmt: ast.stmt, active: dict[str, set[int]]) -> None:
+        if isinstance(stmt, ast.Return):
+            # Keep non-returned active vars propagating through CFG exit / enclosing finally blocks!
+            _pop_names_in_expr(stmt.value, active)
+            return
+        if isinstance(stmt, ast.Raise):
+            if stmt.exc is not None:
+                _consume_resource_names_in_expr(stmt.exc, active)
+            active.clear()
+            return
+        if isinstance(stmt, (ast.Yield, ast.YieldFrom)):
+            _pop_names_in_expr(getattr(stmt, "value", None), active)
+            return
+        if isinstance(stmt, ast.Assign):
+            _consume_resource_names_in_expr(stmt.value, active)
+            val_id = id(stmt.value)
+            alias_ids: set[int] | None = None
+            if isinstance(stmt.value, ast.Name) and stmt.value.id in active:
+                alias_ids = active.pop(stmt.value.id)
+            if not all(isinstance(t, ast.Name) for t in stmt.targets):
+                _pop_names_in_expr(stmt.value, active)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    old_ids = active.get(target.id)
+                    if old_ids:
+                        for old_id in old_ids:
+                            if old_id != val_id and (not alias_ids or old_id not in alias_ids):
+                                leaked_ids.add(old_id)
+                        active.pop(target.id, None)
+                    if alias_ids and target.id not in skip_vars:
+                        active.setdefault(target.id, set()).update(alias_ids)
+                    elif val_id in candidates and candidates[val_id][0] == target.id:
+                        active.setdefault(target.id, set()).add(val_id)
+            return
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _consume_resource_names_in_expr(stmt.value, active)
+                if not isinstance(stmt.target, ast.Name):
+                    _pop_names_in_expr(stmt.value, active)
+            if isinstance(stmt.target, ast.Name):
+                val_id = id(stmt.value) if stmt.value is not None else -1
+                old_ids = active.get(stmt.target.id)
+                if old_ids:
+                    for old_id in old_ids:
+                        if old_id != val_id:
+                            leaked_ids.add(old_id)
+                    active.pop(stmt.target.id, None)
+                if val_id in candidates and candidates[val_id][0] == stmt.target.id:
+                    active.setdefault(stmt.target.id, set()).add(val_id)
+            return
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(sub, (ast.Yield, ast.YieldFrom)) and sub.value is not None:
+                _pop_names_in_expr(sub.value, active)
+            elif isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                _consume_resource_names_in_expr(sub.value, active)
+                val_id = id(sub.value)
+                old_ids = active.get(sub.target.id)
+                if old_ids:
+                    for old_id in old_ids:
+                        if old_id != val_id:
+                            leaked_ids.add(old_id)
+                    active.pop(sub.target.id, None)
+                if val_id in candidates and candidates[val_id][0] == sub.target.id:
+                    active.setdefault(sub.target.id, set()).add(val_id)
+        if not isinstance(
+            stmt,
+            (
+                ast.If,
+                ast.While,
+                ast.For,
+                ast.AsyncFor,
+                ast.With,
+                ast.AsyncWith,
+                ast.Try,
+                ast.TryStar,
+                ast.Match,
+            ),
+        ):
+            _consume_resource_names_in_expr(stmt, active)
+
+    reach = reachable_blocks(cfg)
+    in_states: dict[int, tuple[tuple[str, tuple[int, ...]], ...]] = {}
+    out_states: dict[int, tuple[tuple[str, tuple[int, ...]], ...]] = {}
+    wl: deque[int] = deque(sorted(reach))
+    inq: set[int] = set(reach)
+    budget = max(256, len(reach) * 8)
+    iters = 0
+    while wl and iters < budget:
+        iters += 1
+        bid = wl.popleft()
+        inq.discard(bid)
+        if bid == cfg.entry_id:
+            in_val: tuple[tuple[str, tuple[int, ...]], ...] = ()
+        else:
+            pvals = [
+                out_states[p]
+                for p in cfg.blocks[bid].preds
+                if p in out_states and (p, bid) not in cfg.exc_edges
+            ]
+            in_val = _meet(pvals) if pvals else ()
+        active = _thaw(in_val)
+        for ev_kind, ev_node in cfg.blocks[bid].events:
+            if ev_kind in {"if_test", "match_subject", "match_guard"}:
+                for sub in ast.walk(ev_node):
+                    if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                        _consume_resource_names_in_expr(sub.value, active)
+                        val_id = id(sub.value)
+                        old_ids = active.get(sub.target.id)
+                        if old_ids:
+                            for old_id in old_ids:
+                                if old_id != val_id:
+                                    leaked_ids.add(old_id)
+                            active.pop(sub.target.id, None)
+                        if val_id in candidates and candidates[val_id][0] == sub.target.id:
+                            active.setdefault(sub.target.id, set()).add(val_id)
+                _consume_resource_names_in_expr(ev_node, active)
+            elif ev_kind == "loop_head" and isinstance(ev_node, (ast.For, ast.AsyncFor, ast.While)):
+                test_or_iter = (
+                    ev_node.iter if isinstance(ev_node, (ast.For, ast.AsyncFor)) else ev_node.test
+                )
+                _consume_resource_names_in_expr(test_or_iter, active)
+            elif ev_kind == "with_enter" and isinstance(ev_node, (ast.With, ast.AsyncWith)):
+                for item in ev_node.items:
+                    if isinstance(ev_node, ast.AsyncWith):
+                        _pop_names_in_expr(item.context_expr, active)
+                    else:
+                        _consume_resource_names_in_expr(item.context_expr, active)
+            elif ev_kind == "stmt" and isinstance(ev_node, ast.stmt):
+                _apply_stmt(ev_node, active)
+        out_val = _freeze(active)
+        if bid not in out_states or out_states[bid] != out_val or in_states.get(bid) != in_val:
+            in_states[bid] = in_val
+            out_states[bid] = out_val
+            for succ in cfg.blocks[bid].succs:
+                if succ in reach and succ not in inq:
+                    wl.append(succ)
+                    inq.add(succ)
+
+    for _var, ids in in_states.get(cfg.exit_id, ()):
+        leaked_ids.update(ids)
+
+    for cid in sorted(
+        leaked_ids,
+        key=lambda i: (candidates[i][1].lineno, candidates[i][1].col_offset),
+    ):
+        var_name, call_node, ctor = candidates[cid]
+        loc_key = (call_node.lineno, call_node.col_offset + 1)
+        if loc_key in emitted_locs:
+            continue
+        emitted_locs.add(loc_key)
+        expr = extract_snippet(mod.lines, call_node, ctor).splitlines()[0]
+        _emit(
+            diagnostics,
+            rule_id="AV017",
+            mod=mod,
+            line=call_node.lineno,
+            col=call_node.col_offset + 1,
+            end_line=getattr(call_node, "end_lineno", None),
+            end_col=getattr(call_node, "end_col_offset", None),
+            message=(
+                f"Async resource `{var_name}` from `{ctor}` may remain unclosed along a "
+                f"control-flow path in `{fn.name}`"
+            ),
+            symbol=ctor,
+            suggestion=ASYNC_RESOURCE_CONSTRUCTORS[ctor],
+            expression=expr,
+            config=config,
+            enclosing_qualname=fn.qualname,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
+        )
+
+
 def _check_sync_locks_and_iterators_and_tasks(
     diagnostics: list[Diagnostic],
     mod: ModuleInfo,
@@ -573,6 +1181,8 @@ def _check_sync_locks_and_iterators_and_tasks(
     has_acquire_call: bool = True,
     has_sync_lock_ctor: bool = True,
     has_create_task_hint: bool = True,
+    has_async_suspension: bool = True,
+    get_cfg: Callable[[], ControlFlowGraph] | None = None,
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
@@ -720,13 +1330,14 @@ def _check_sync_locks_and_iterators_and_tasks(
                     raw_sink=raw_sink,
                 )
 
-    if has_lock_candidates and (has_with or has_acquire_call):
+    if has_lock_candidates and has_async_suspension and (has_with or has_acquire_call):
         _check_sync_lock_held_across_await(
             diagnostics,
             mod,
             fn,
             config,
             is_sync_lock_expr=_is_sync_lock_expr,
+            get_cfg=get_cfg,
             occ_tracker=occ_tracker,
             raw_sink=raw_sink,
         )
@@ -748,6 +1359,7 @@ def _check_sync_lock_held_across_await(
     config: AsyncVetConfig,
     *,
     is_sync_lock_expr: Callable[[ast.AST], str | None],
+    get_cfg: Callable[[], ControlFlowGraph] | None = None,
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
@@ -800,7 +1412,7 @@ def _check_sync_lock_held_across_await(
 
     def _scan_expr(
         node: ast.AST,
-        with_locks: tuple[str, ...],
+        with_locks: set[str],
         acquired: set[str],
     ) -> set[str]:
         """Inspect *node* for suspension points & explicit acquire/release, returning new state."""
@@ -810,14 +1422,14 @@ def _check_sync_lock_held_across_await(
 
         if isinstance(node, ast.Await):
             cur_acquired = _scan_expr(node.value, with_locks, cur_acquired)
-            for lock_name in dict.fromkeys([*with_locks, *sorted(cur_acquired)]):
+            for lock_name in sorted(with_locks | cur_acquired):
                 _emit_suspension(node, lock_name, "await")
             return cur_acquired
 
         if isinstance(node, ast.comprehension):
             cur_acquired = _scan_expr(node.iter, with_locks, cur_acquired)
             if node.is_async:
-                for lock_name in dict.fromkeys([*with_locks, *sorted(cur_acquired)]):
+                for lock_name in sorted(with_locks | cur_acquired):
                     _emit_suspension(node.target, lock_name, "async for")
             for elt in (node.target, *node.ifs):
                 cur_acquired = _scan_expr(elt, with_locks, cur_acquired)
@@ -842,158 +1454,286 @@ def _check_sync_lock_held_across_await(
             cur_acquired = _scan_expr(sub_node, with_locks, cur_acquired)
         return cur_acquired
 
-    def _scan_stmts(
-        stmts: Sequence[ast.stmt],
-        with_locks: tuple[str, ...],
-        acquired: set[str],
-    ) -> tuple[set[str], bool]:
-        """Walk *stmts*, returning `(exit_acquired_locks, terminates_always)`."""
-        cur = set(acquired)
-        for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
-                if isinstance(stmt, ast.Return) and stmt.value is not None:
-                    cur = _scan_expr(stmt.value, with_locks, cur)
-                elif isinstance(stmt, ast.Raise):
-                    if stmt.exc is not None:
-                        cur = _scan_expr(stmt.exc, with_locks, cur)
-                    if stmt.cause is not None:
-                        cur = _scan_expr(stmt.cause, with_locks, cur)
-                return cur, True
+    cfg = get_cfg() if get_cfg is not None else build_cfg(fn.node)
+    State = tuple[frozenset[str], frozenset[str]]
+    empty_state: State = (frozenset(), frozenset())
 
-            if isinstance(stmt, ast.With):
-                inner_with = list(with_locks)
-                for item in stmt.items:
-                    cur = _scan_expr(item.context_expr, with_locks, cur)
-                    lock_name = resolve_lock(item.context_expr)
-                    if isinstance(lock_name, str):
-                        inner_with.append(lock_name)
-                cur, body_term = _scan_stmts(stmt.body, tuple(inner_with), cur)
-                if body_term:
-                    return cur, True
-                continue
+    def _meet(states: list[State]) -> State:
+        if not states:
+            return empty_state
+        wl: set[str] = set()
+        acq: set[str] = set()
+        for w_s, a_s in states:
+            wl.update(w_s)
+            acq.update(a_s)
+        return frozenset(wl), frozenset(acq)
 
-            if isinstance(stmt, ast.AsyncWith):
-                active_locks = list(dict.fromkeys([*with_locks, *sorted(cur)]))
-                for item in stmt.items:
-                    cur = _scan_expr(item.context_expr, with_locks, cur)
-                for lock_name in active_locks:
-                    _emit_suspension(stmt, lock_name, "async with")
-                cur, body_term = _scan_stmts(stmt.body, with_locks, cur)
-                if body_term:
-                    return cur, True
-                continue
+    # Pre-index `if lock.acquire():` entry blocks.
+    acquire_guard_by_then: dict[int, str] = {}
+    for blk in cfg.blocks.values():
+        if blk.label == "if_then" and len(blk.preds) == 1:
+            pred = cfg.blocks[blk.preds[0]]
+            for ev_kind, ev_node in reversed(pred.events):
+                if ev_kind == "if_test":
+                    guard_lock = _match_lock_method(ev_node, "acquire")
+                    if guard_lock is not None:
+                        acquire_guard_by_then[blk.block_id] = guard_lock
+                    break
 
-            if isinstance(stmt, ast.AsyncFor):
-                cur = _scan_expr(stmt.iter, with_locks, cur)
-                for lock_name in dict.fromkeys([*with_locks, *sorted(cur)]):
-                    _emit_suspension(stmt, lock_name, "async for")
-                body_after, _ = _scan_stmts(stmt.body, with_locks, cur)
-                else_after, _ = _scan_stmts(stmt.orelse, with_locks, body_after)
-                cur &= body_after
-                if stmt.orelse:
-                    cur &= else_after
-                continue
+    def _transfer(bid: int, in_state: State) -> State:
+        with_locks = set(in_state[0])
+        acquired = set(in_state[1])
+        if bid in acquire_guard_by_then:
+            acquired.add(acquire_guard_by_then[bid])
 
-            if isinstance(stmt, ast.If):
-                acq_test = _match_lock_method(stmt.test, "acquire")
-                if acq_test is None:
-                    cur = _scan_expr(stmt.test, with_locks, cur)
-                    body_start = set(cur)
-                else:
-                    body_start = set(cur)
-                    body_start.add(acq_test)
-                body_after, body_term = _scan_stmts(stmt.body, with_locks, body_start)
-                else_after, else_term = _scan_stmts(stmt.orelse, with_locks, set(cur))
-                if body_term and else_term:
-                    return set(), True
-                if body_term:
-                    cur = else_after
-                elif else_term:
-                    cur = body_after
-                else:
-                    cur = body_after & else_after
-                continue
+        blk = cfg.blocks[bid]
+        for ev_kind, ev_node in blk.events:
+            if ev_kind == "with_enter":
+                if isinstance(ev_node, ast.With):
+                    for item in ev_node.items:
+                        acquired = _scan_expr(item.context_expr, with_locks, acquired)
+                        lname = resolve_lock(item.context_expr)
+                        if isinstance(lname, str):
+                            with_locks.add(lname)
+                elif isinstance(ev_node, ast.AsyncWith):
+                    for lname in sorted(with_locks | acquired):
+                        _emit_suspension(ev_node, lname, "async with")
+                    for item in ev_node.items:
+                        acquired = _scan_expr(item.context_expr, with_locks, acquired)
+            elif ev_kind == "with_exit" and isinstance(ev_node, ast.With):
+                for item in ev_node.items:
+                    lname = resolve_lock(item.context_expr)
+                    if isinstance(lname, str):
+                        with_locks.discard(lname)
+            elif ev_kind in {"if_test", "match_subject", "match_guard"}:
+                if _match_lock_method(ev_node, "acquire") is None:
+                    acquired = _scan_expr(ev_node, with_locks, acquired)
+            elif ev_kind == "loop_head":
+                if isinstance(ev_node, ast.AsyncFor):
+                    acquired = _scan_expr(ev_node.iter, with_locks, acquired)
+                    for lname in sorted(with_locks | acquired):
+                        _emit_suspension(ev_node, lname, "async for")
+                elif isinstance(ev_node, ast.For):
+                    acquired = _scan_expr(ev_node.iter, with_locks, acquired)
+                elif isinstance(ev_node, ast.While):
+                    acquired = _scan_expr(ev_node.test, with_locks, acquired)
+            elif ev_kind == "stmt" and isinstance(ev_node, ast.stmt):
+                if isinstance(ev_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                for child in ast.iter_child_nodes(ev_node):
+                    acquired = _scan_expr(child, with_locks, acquired)
 
-            if isinstance(stmt, (ast.For, ast.While)):
-                cur = _scan_expr(
-                    stmt.iter if isinstance(stmt, ast.For) else stmt.test,
-                    with_locks,
-                    cur,
-                )
-                body_after, _ = _scan_stmts(stmt.body, with_locks, set(cur))
-                else_after, _ = _scan_stmts(stmt.orelse, with_locks, set(cur))
-                cur = (cur & body_after) if stmt.body else cur
-                if stmt.orelse:
-                    cur &= else_after
-                continue
+        return frozenset(with_locks), frozenset(acquired)
 
-            if isinstance(stmt, (ast.Try, ast.TryStar)):
-                body_after, body_term = _scan_stmts(stmt.body, with_locks, set(cur))
-                else_after, else_term = _scan_stmts(stmt.orelse, with_locks, set(body_after))
-                handler_results: list[tuple[set[str], bool]] = []
-                for handler in stmt.handlers:
-                    handler_results.append(_scan_stmts(handler.body, with_locks, set(cur)))
+    solve_forward_dataflow(
+        cfg,
+        initial=empty_state,
+        meet=_meet,
+        transfer=_transfer,
+    )
 
-                normal_exits: list[set[str]] = []
-                if not body_term:
-                    if stmt.orelse:
-                        if not else_term:
-                            normal_exits.append(else_after)
-                    else:
-                        normal_exits.append(body_after)
-                for h_after, h_term in handler_results:
-                    if not h_term:
-                        normal_exits.append(h_after)
 
-                if normal_exits:
-                    post_try = set(normal_exits[0])
-                    for branch_set in normal_exits[1:]:
-                        post_try &= branch_set
-                    all_term = False
-                else:
-                    # Run finally cleanup using locks held entering/exiting body for diagnostics.
-                    post_try = cur | body_after
-                    all_term = True
+_POLLING_ATTR_NAMES: frozenset[str] = frozenset({"empty", "is_set", "poll", "qsize", "full"})
+_CURSOR_MUTATE_METHODS: frozenset[str] = frozenset(
+    {"pop", "popleft", "popitem", "remove", "clear", "discard"}
+)
 
-                if stmt.finalbody:
-                    fin_start = set(post_try)
-                    if not all_term:
-                        # Include locks acquired before `finally:` if released inside `finally:`.
-                        fin_start |= body_after & cur
-                    fin_after, fin_term = _scan_stmts(stmt.finalbody, with_locks, fin_start)
-                    if fin_term or all_term:
-                        return fin_after, True
-                    cur = fin_after
-                elif all_term:
-                    return set(), True
-                else:
-                    cur = post_try
-                continue
 
-            if isinstance(stmt, ast.Match):
-                cur = _scan_expr(stmt.subject, with_locks, cur)
-                fallthroughs: list[set[str]] = []
-                for case in stmt.cases:
-                    c_after, c_term = _scan_stmts(case.body, with_locks, set(cur))
-                    if not c_term:
-                        fallthroughs.append(c_after)
-                if fallthroughs and len(fallthroughs) == len(stmt.cases):
-                    merged = set(fallthroughs[0])
-                    for branch_set in fallthroughs[1:]:
-                        merged &= branch_set
-                    cur = merged
-                elif not fallthroughs and stmt.cases:
-                    return set(), True
-                continue
+def _node_has_async_suspension(root: ast.AST) -> bool:
+    """Return True if *root* has `await`, `async with`, `async for`, or `yield` in scope."""
+    stack: list[ast.AST] = [root]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.Await, ast.AsyncWith, ast.AsyncFor, ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(cur, ast.comprehension) and cur.is_async:
+            return True
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
 
-            # Leaf / simple statement (Expr, Assign, AnnAssign, AugAssign, Delete, Assert, ...)
-            for child in ast.iter_child_nodes(stmt):
-                cur = _scan_expr(child, with_locks, cur)
-        return cur, False
 
-    _scan_stmts(fn.node.body, (), set())
+def _expr_local_cursor_vars(expr: ast.AST) -> tuple[set[str], bool]:
+    """Return `(cursor_targets_in_cond, has_polling_call)` for a `while` condition."""
+    targets: set[str] = set()
+    is_polling_call = False
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Name):
+            targets.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            dotted = expr_to_dotted(node)
+            if dotted:
+                targets.add(dotted)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _POLLING_ATTR_NAMES
+        ):
+            is_polling_call = True
+    return targets, is_polling_call
+
+
+def _loop_mutates_local_cursor(loop_stmt: ast.While, cond_targets: set[str]) -> bool:
+    """Return True if body reassigns/augments/pops any cursor target in *cond_targets*."""
+    if not cond_targets:
+        return False
+    stack: list[ast.AST] = list(loop_stmt.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.AugAssign):
+            dotted = expr_to_dotted(cur.target)
+            if dotted and dotted in cond_targets:
+                return True
+        elif isinstance(cur, ast.Assign):
+            for tgt in cur.targets:
+                dotted = expr_to_dotted(tgt)
+                if dotted and dotted in cond_targets:
+                    return True
+        elif isinstance(cur, ast.NamedExpr) and cur.target.id in cond_targets:
+            return True
+        elif (
+            isinstance(cur, ast.Call)
+            and isinstance(cur.func, ast.Attribute)
+            and cur.func.attr in _CURSOR_MUTATE_METHODS
+        ):
+            recv = expr_to_dotted(cur.func.value)
+            if recv and recv in cond_targets:
+                return True
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _while_loop_cycle_blocks(
+    cfg: ControlFlowGraph,
+    header_id: int,
+    after_loop_id: int,
+    back_sources: set[int],
+) -> set[int]:
+    """Return blocks lying on any path inside the natural cycle of *header_id*."""
+    reach_from_header: set[int] = set()
+    q_fwd: deque[int] = deque()
+    for succ in cfg.blocks[header_id].succs:
+        if succ != after_loop_id:
+            q_fwd.append(succ)
+    while q_fwd:
+        bid = q_fwd.popleft()
+        if bid in reach_from_header or bid == after_loop_id or bid == cfg.exit_id:
+            continue
+        reach_from_header.add(bid)
+        for succ in cfg.blocks[bid].succs:
+            if succ != header_id and succ != after_loop_id and succ not in reach_from_header:
+                q_fwd.append(succ)
+
+    can_reach_back: set[int] = set()
+    q_rev: deque[int] = deque(s for s in back_sources if s in reach_from_header)
+    while q_rev:
+        bid = q_rev.popleft()
+        if bid in can_reach_back:
+            continue
+        can_reach_back.add(bid)
+        for pred in cfg.blocks[bid].preds:
+            if pred in reach_from_header and pred not in can_reach_back:
+                q_rev.append(pred)
+    can_reach_back.add(header_id)
+    return can_reach_back
+
+
+def _check_async_loop_without_yield(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    config: AsyncVetConfig,
+    *,
+    get_cfg: Callable[[], ControlFlowGraph] | None = None,
+    occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
+    raw_sink: list[RawIntraDiagnostic] | None = None,
+) -> None:
+    """Emit `AV016` for non-terminating `while` loops in `async def` lacking any yield point."""
+    if fn.node is None:
+        return
+    cfg = get_cfg() if get_cfg is not None else build_cfg(fn.node)
+    reach = reachable_blocks(cfg)
+    back_edges = detect_back_edges(cfg)
+    back_sources_by_header: dict[int, set[int]] = {}
+    for src, dst in back_edges:
+        if src in reach and dst in reach:
+            back_sources_by_header.setdefault(dst, set()).add(src)
+
+    emitted_lines: set[tuple[int, int]] = set()
+    for header_id, (loop_stmt, after_loop_id) in cfg.loop_headers.items():
+        if not isinstance(loop_stmt, ast.While) or header_id not in reach:
+            continue
+        back_sources = back_sources_by_header.get(header_id)
+        if not back_sources:
+            continue
+
+        cycle_blocks = _while_loop_cycle_blocks(cfg, header_id, after_loop_id, back_sources)
+        has_yield = _node_has_async_suspension(loop_stmt.test)
+        if not has_yield:
+            for bid in cycle_blocks:
+                blk = cfg.blocks[bid]
+                for stmt in blk.stmts:
+                    if _node_has_async_suspension(stmt):
+                        has_yield = True
+                        break
+                if has_yield:
+                    break
+                for ev_kind, ev_node in blk.events:
+                    if ev_kind == "with_enter" and isinstance(ev_node, ast.AsyncWith):
+                        has_yield = True
+                        break
+                    if ev_kind == "loop_head" and isinstance(ev_node, ast.AsyncFor):
+                        has_yield = True
+                        break
+                    if ev_kind in {
+                        "if_test",
+                        "match_subject",
+                        "match_guard",
+                    } and _node_has_async_suspension(ev_node):
+                        has_yield = True
+                        break
+                if has_yield:
+                    break
+        if has_yield:
+            continue
+
+        cond_vars, is_polling = _expr_local_cursor_vars(loop_stmt.test)
+        is_const_true = isinstance(loop_stmt.test, ast.Constant) and bool(loop_stmt.test.value)
+        if (
+            not is_const_true
+            and not is_polling
+            and _loop_mutates_local_cursor(loop_stmt, cond_vars)
+        ):
+            continue
+
+        key = (loop_stmt.lineno, loop_stmt.col_offset + 1)
+        if key in emitted_lines:
+            continue
+        emitted_lines.add(key)
+        expr = extract_snippet(mod.lines, loop_stmt, "while ...")
+        _emit(
+            diagnostics,
+            rule_id="AV016",
+            mod=mod,
+            line=loop_stmt.lineno,
+            col=loop_stmt.col_offset + 1,
+            end_line=getattr(loop_stmt, "end_lineno", None),
+            end_col=getattr(loop_stmt, "end_col_offset", None),
+            message=(
+                f"`while` loop in async function `{fn.name}` has no `await`, "
+                "`async for`, `async with`, or `yield`"
+            ),
+            symbol="while",
+            suggestion="Yield to the event loop with `await asyncio.sleep(0)` or async iteration.",
+            expression=expr,
+            config=config,
+            enclosing_qualname=fn.qualname,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
+        )
 
 
 def _check_blocking_for_iter(
@@ -2545,7 +3285,9 @@ def _scan_own_scope_summary(
     *,
     has_import_create_task: bool,
     has_import_gather: bool,
-) -> tuple[list[ast.AST], bool, bool, bool, bool, bool, bool, bool, bool]:
+    has_resource_import: bool = False,
+    mod_resource_aliases: frozenset[str] = frozenset(),
+) -> tuple[list[ast.AST], bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool]:
     """Walk *root* once, returning scope nodes and lightweight rule-dispatch hints."""
     visited: list[ast.AST] = []
     has_gather = False
@@ -2554,8 +3296,11 @@ def _scan_own_scope_summary(
     has_async_with = False
     has_try = False
     has_for = False
+    has_while = False
     has_acquire = False
     has_lock_ctor = False
+    has_async_suspension = False
+    has_async_resource_hint = False
 
     stack: list[ast.AST] = list(ast.iter_child_nodes(root))
     while stack:
@@ -2565,14 +3310,23 @@ def _scan_own_scope_summary(
         visited.append(current)
         if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        if isinstance(current, ast.With):
+        if isinstance(current, (ast.Await, ast.AsyncFor)):
+            has_async_suspension = True
+        elif isinstance(current, ast.With):
             has_with = True
         elif isinstance(current, ast.AsyncWith):
             has_async_with = True
+            has_async_suspension = True
         elif isinstance(current, (ast.Try, ast.TryStar)):
             has_try = True
-        elif isinstance(current, (ast.For, ast.comprehension)):
+        elif isinstance(current, ast.For):
             has_for = True
+        elif isinstance(current, ast.comprehension):
+            has_for = True
+            if current.is_async:
+                has_async_suspension = True
+        elif isinstance(current, ast.While):
+            has_while = True
         elif isinstance(current, ast.Call):
             fn_expr = current.func
             if isinstance(fn_expr, ast.Attribute):
@@ -2585,6 +3339,8 @@ def _scan_own_scope_summary(
                     has_acquire = True
                 elif attr in _SYNC_LOCK_BASENAMES:
                     has_lock_ctor = True
+                elif has_resource_import and attr in _ASYNC_RESOURCE_SUFFIXES:
+                    has_async_resource_hint = True
             elif isinstance(fn_expr, ast.Name):
                 nid = fn_expr.id
                 if nid == "gather" or has_import_gather:
@@ -2593,6 +3349,10 @@ def _scan_own_scope_summary(
                     has_create_task = True
                 if nid in _SYNC_LOCK_BASENAMES:
                     has_lock_ctor = True
+                if has_resource_import and (
+                    nid in _ASYNC_RESOURCE_SUFFIXES or nid in mod_resource_aliases
+                ):
+                    has_async_resource_hint = True
         for field_name in current._fields:
             val = getattr(current, field_name)
             if isinstance(val, ast.AST):
@@ -2610,8 +3370,11 @@ def _scan_own_scope_summary(
         has_async_with,
         has_try,
         has_for,
+        has_while,
         has_acquire,
         has_lock_ctor,
+        has_async_suspension,
+        has_async_resource_hint,
     )
 
 

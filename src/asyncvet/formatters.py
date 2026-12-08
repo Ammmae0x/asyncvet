@@ -1,7 +1,8 @@
-"""Output formatters: human-readable text, JSON, SARIF 2.1.0, GitHub Actions, GitLab, and stats."""
+"""Output formatters: human-readable text, JSON, SARIF, GitHub, GitLab, Markdown, and HTML."""
 
 from __future__ import annotations
 
+import html
 import json
 import sys
 from pathlib import Path
@@ -412,3 +413,404 @@ def format_statistics_json(
         "statistics": rows,
     }
     return json.dumps(payload, indent=2)
+
+
+def _md_escape(text: str) -> str:
+    cleaned = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    return cleaned.replace("|", "\\|").replace("`", "\\`")
+
+
+def format_markdown(
+    report: AnalysisReport,
+    diagnostics: tuple[Diagnostic, ...],
+    *,
+    baseline_suppressed: int | None = None,
+    baseline_resolved: int | None = None,
+) -> str:
+    """Format diagnostics and executive summary as GitHub-Flavored Markdown."""
+    counts = {s.value: 0 for s in Severity}
+    for diag in diagnostics:
+        counts[diag.severity.value] += 1
+
+    lines: list[str] = [
+        f"## asyncvet Audit Report (`v{__version__}`)",
+        "",
+        "| Files | Functions | Errors | Warnings | Info |",
+        "| ---: | ---: | ---: | ---: | ---: |",
+        (
+            f"| {report.files_scanned} | {report.functions_indexed} | "
+            f"{counts['error']} | {counts['warning']} | {counts['info']} |"
+        ),
+        "",
+    ]
+    if baseline_suppressed is not None:
+        resolved = baseline_resolved or 0
+        lines.append(
+            f"- **Baseline**: suppressed `{baseline_suppressed}` known issue(s), "
+            f"`{resolved}` resolved."
+        )
+        lines.append("")
+
+    if not diagnostics:
+        lines.append("No diagnostics found.")
+        return "\n".join(lines)
+
+    rule_rows = _collect_rule_statistics(diagnostics)
+    lines.extend(
+        [
+            "### Rule Breakdown",
+            "",
+            "| Rule | Name | Severity | Count |",
+            "| :--- | :--- | :--- | ---: |",
+        ]
+    )
+    for row in rule_rows:
+        lines.append(
+            f"| `{row['rule_id']}` | `{_md_escape(str(row['rule_name']))}` | "
+            f"`{row['severity']}` | {row['count']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Diagnostics",
+            "",
+            "| Severity | Rule | Location | Message / Call Chain |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for diag in diagnostics:
+        rel = _md_escape(diag.location.as_posix_rel(report.root))
+        loc = f"`{rel}:{diag.location.line}:{diag.location.col}`"
+        msg = _md_escape(diag.message)
+        if diag.call_chain:
+            hops = " -> ".join(_md_escape(h.symbol) for h in diag.call_chain)
+            msg = f"{msg}<br>Chain: `{hops}`"
+        lines.append(f"| `{diag.severity.value}` | `{diag.rule_id}` | {loc} | {msg} |")
+    return "\n".join(lines)
+
+
+def _read_source_context(
+    file_path: Path,
+    line_no: int,
+    cache: dict[Path, list[str] | None],
+    *,
+    radius: int = 2,
+) -> list[tuple[int, str]]:
+    if file_path not in cache:
+        try:
+            cache[file_path] = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[file_path] = None
+    file_lines = cache[file_path]
+    if not file_lines or line_no < 1 or line_no > len(file_lines):
+        return []
+    start = max(1, line_no - radius)
+    end = min(len(file_lines), line_no + radius)
+    return [(idx, file_lines[idx - 1]) for idx in range(start, end + 1)]
+
+
+def format_html(
+    report: AnalysisReport,
+    diagnostics: tuple[Diagnostic, ...],
+    *,
+    baseline_suppressed: int | None = None,
+    baseline_resolved: int | None = None,
+) -> str:
+    """Format diagnostics as a single-file, offline, XSS-hardened HTML5 audit report."""
+    counts = {s.value: 0 for s in Severity}
+    for diag in diagnostics:
+        counts[diag.severity.value] += 1
+    rule_rows = _collect_rule_statistics(diagnostics)
+    max_rule_count = max((int(r["count"]) for r in rule_rows), default=1)  # type: ignore[call-overload]
+
+    def esc(v: object) -> str:
+        return html.escape(str(v), quote=True)
+
+    line_cache: dict[Path, list[str] | None] = {}
+
+    bar_parts: list[str] = []
+    filter_pills: list[str] = ['<button class="pill active" data-rule-filter="all">All</button>']
+    for row in rule_rows:
+        rid = str(row["rule_id"])
+        rcnt = int(row["count"])  # type: ignore[call-overload]
+        pct = max(4, round((rcnt / max(max_rule_count, 1)) * 100))
+        rsev = str(row["severity"])
+        bar_parts.append(
+            f'<div class="bar-row">'
+            f'<span class="bar-label"><code>{esc(rid)}</code> {esc(row["rule_name"])}</span>'
+            f'<div class="bar-track"><div class="bar-fill sev-{esc(rsev)}" '
+            f'style="width:{pct}%"></div></div>'
+            f'<span class="bar-num">{rcnt}</span>'
+            f"</div>"
+        )
+        filter_pills.append(
+            f'<button class="pill" data-rule-filter="{esc(rid)}">{esc(rid)} ({rcnt})</button>'
+        )
+
+    card_parts: list[str] = []
+    for diag in diagnostics:
+        rel = diag.location.as_posix_rel(report.root)
+        loc_text = f"{rel}:{diag.location.line}:{diag.location.col}"
+        sev = diag.severity.value
+        search_blob = (
+            f"{diag.rule_id} {diag.rule_name} {rel} {diag.message} {diag.symbol or ''}".lower()
+        )
+
+        ctx_rows: list[str] = []
+        for lnum, ltext in _read_source_context(diag.location.file, diag.location.line, line_cache):
+            cls_name = "code-line target" if lnum == diag.location.line else "code-line"
+            ctx_rows.append(
+                f'<div class="{cls_name}"><span class="lno">{lnum}</span>'
+                f"<code>{esc(ltext)}</code></div>"
+            )
+        snippet_html = (
+            f'<details class="snippet"><summary>Source snippet ({esc(loc_text)})</summary>'
+            f'<div class="code-box">{"".join(ctx_rows)}</div></details>'
+            if ctx_rows
+            else ""
+        )
+
+        chain_html = ""
+        if diag.call_chain:
+            hops_html = "".join(
+                f'<span class="hop-pill hop-{esc(h.kind)}">'
+                f"<b>[{esc(h.kind)}]</b> {esc(h.symbol)} "
+                f"({esc(h.location.as_posix_rel(report.root))}:{h.location.line})</span>"
+                for h in diag.call_chain
+            )
+            chain_html = f'<div class="chain">{hops_html}</div>'
+
+        sugg_html = (
+            f'<div class="help"><strong>Fix hint:</strong> {esc(diag.suggestion)}</div>'
+            if diag.suggestion
+            else ""
+        )
+
+        card_parts.append(
+            f'<article class="diag-card" data-severity="{esc(sev)}" '
+            f'data-rule="{esc(diag.rule_id)}" data-search="{esc(search_blob)}">'
+            f'<header class="diag-head">'
+            f'<span class="badge sev-{esc(sev)}">{esc(sev.upper())}</span>'
+            f'<span class="rule-tag">{esc(diag.rule_id)} &middot; {esc(diag.rule_name)}</span>'
+            f'<span class="loc">{esc(loc_text)}</span>'
+            f"</header>"
+            f'<p class="msg">{esc(diag.message)}</p>'
+            f"{chain_html}{sugg_html}{snippet_html}"
+            f"</article>"
+        )
+
+    baseline_html = (
+        f'<div class="baseline-note">Baseline: suppressed {baseline_suppressed} known issue(s), '
+        f"{baseline_resolved or 0} resolved.</div>"
+        if baseline_suppressed is not None
+        else ""
+    )
+    empty_html = '<div class="empty">No diagnostics found. Event loop checks look clean!</div>'
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>asyncvet Audit Report ({esc(__version__)})</title>
+<style>
+:root {{
+  --bg: #f8fafc; --fg: #0f172a; --muted: #475569; --card: #ffffff;
+  --border: #e2e8f0; --code-bg: #f1f5f9; --hit: #fef2f2;
+  --err: #dc2626; --warn: #d97706; --info: #2563eb; --accent: #0f766e;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0b1120; --fg: #e2e8f0; --muted: #94a3b8; --card: #111827;
+    --border: #1e293b; --code-bg: #0f172a; --hit: #3f1d24;
+    --err: #f87171; --warn: #fbbf24; --info: #60a5fa; --accent: #2dd4bf;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: var(--bg); color: var(--fg); line-height: 1.5; }}
+.wrap {{ max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; }}
+h1 {{ margin: 0 0 4px; font-size: 1.6rem; }}
+.sub {{ color: var(--muted); font-size: 0.92rem; margin-bottom: 18px; }}
+.kpis {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+  margin-bottom: 20px;
+}}
+.kpi {{
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}}
+.kpi .val {{ font-size: 1.5rem; font-weight: 700; }}
+.kpi .lbl {{
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}}
+.panel {{
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 18px;
+}}
+.bar-row {{
+  display: grid;
+  grid-template-columns: 230px 1fr 44px;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+  font-size: 0.88rem;
+}}
+.bar-track {{ background: var(--code-bg); border-radius: 6px; height: 10px; overflow: hidden; }}
+.bar-fill {{ height: 100%; border-radius: 6px; }}
+.bar-fill.sev-error, .badge.sev-error {{ background: var(--err); color: #fff; }}
+.bar-fill.sev-warning, .badge.sev-warning {{ background: var(--warn); color: #111; }}
+.bar-fill.sev-info, .badge.sev-info {{ background: var(--info); color: #fff; }}
+.bar-num {{ text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }}
+.controls {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }}
+.search {{ flex: 1 1 240px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--card); color: var(--fg); }}
+.pill {{ border: 1px solid var(--border); background: var(--card); color: var(--fg);
+  padding: 6px 10px; border-radius: 999px; cursor: pointer; font-size: 0.82rem; }}
+.pill.active {{
+  background: var(--accent);
+  color: #042f2e;
+  border-color: var(--accent);
+  font-weight: 600;
+}}
+.diag-card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 12px; }}
+.diag-card.hidden {{ display: none; }}
+.diag-head {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }}
+.badge {{ padding: 2px 8px; border-radius: 6px; font-size: 0.74rem; font-weight: 700; }}
+.rule-tag {{ font-weight: 600; font-size: 0.9rem; }}
+.loc {{
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.84rem;
+  margin-left: auto;
+}}
+.msg {{ margin: 4px 0 8px; }}
+.chain {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }}
+.hop-pill {{
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 0.8rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}}
+.help {{ font-size: 0.88rem; color: var(--muted); margin-top: 4px; }}
+details.snippet summary {{
+  cursor: pointer;
+  font-size: 0.84rem;
+  color: var(--muted);
+  margin-top: 6px;
+}}
+.code-box {{
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  margin-top: 6px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+}}
+.code-line {{ white-space: pre; padding: 1px 6px; }}
+.code-line.target {{ background: var(--hit); border-left: 3px solid var(--err); }}
+.lno {{ display: inline-block; width: 38px; color: var(--muted); user-select: none; }}
+.empty, .baseline-note {{
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 14px;
+}}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>asyncvet Audit Report</h1>
+  <div class="sub">
+    v{esc(__version__)} &middot; {report.files_scanned} files scanned &middot;
+    {report.functions_indexed} functions indexed &middot; {report.duration_ms:.1f}ms
+  </div>
+  <section class="kpis">
+    <div class="kpi"><div class="val">{report.files_scanned}</div><div class="lbl">Files</div></div>
+    <div class="kpi">
+      <div class="val">{report.functions_indexed}</div>
+      <div class="lbl">Functions</div>
+    </div>
+    <div class="kpi"><div class="val">{counts["error"]}</div><div class="lbl">Errors</div></div>
+    <div class="kpi"><div class="val">{counts["warning"]}</div><div class="lbl">Warnings</div></div>
+    <div class="kpi"><div class="val">{counts["info"]}</div><div class="lbl">Info</div></div>
+  </section>
+  {baseline_html}
+  {f'<section class="panel">{"".join(bar_parts)}</section>' if bar_parts else ""}
+  <section class="controls">
+    <input
+      class="search"
+      id="searchBox"
+      type="search"
+      placeholder="Filter by rule, file, symbol, or message..."
+    >
+    <button class="pill active" data-sev-filter="all">All Severities</button>
+    <button class="pill" data-sev-filter="error">Errors</button>
+    <button class="pill" data-sev-filter="warning">Warnings</button>
+    <button class="pill" data-sev-filter="info">Info</button>
+    {"".join(filter_pills)}
+  </section>
+  <section id="diagList">
+    {"".join(card_parts) if card_parts else empty_html}
+  </section>
+</main>
+<script>
+(function () {{
+  var sevFilter = "all";
+  var ruleFilter = "all";
+  var query = "";
+  var cards = Array.prototype.slice.call(document.querySelectorAll(".diag-card"));
+  function applyFilters() {{
+    cards.forEach(function (card) {{
+      var okSev = sevFilter === "all" || card.dataset.severity === sevFilter;
+      var okRule = ruleFilter === "all" || card.dataset.rule === ruleFilter;
+      var hay = card.dataset.search || "";
+      var okSearch = !query || hay.indexOf(query) !== -1;
+      card.classList.toggle("hidden", !(okSev && okRule && okSearch));
+    }});
+  }}
+  document.getElementById("searchBox").addEventListener("input", function (e) {{
+    query = (e.target.value || "").trim().toLowerCase();
+    applyFilters();
+  }});
+  document.querySelectorAll("[data-sev-filter]").forEach(function (btn) {{
+    btn.addEventListener("click", function () {{
+      document.querySelectorAll("[data-sev-filter]").forEach(function (b) {{
+        b.classList.remove("active");
+      }});
+      btn.classList.add("active");
+      sevFilter = btn.dataset.sevFilter || "all";
+      applyFilters();
+    }});
+  }});
+  document.querySelectorAll("[data-rule-filter]").forEach(function (btn) {{
+    btn.addEventListener("click", function () {{
+      document.querySelectorAll("[data-rule-filter]").forEach(function (b) {{
+        b.classList.remove("active");
+      }});
+      btn.classList.add("active");
+      ruleFilter = btn.dataset.ruleFilter || "all";
+      applyFilters();
+    }});
+  }});
+}})();
+</script>
+</body>
+</html>"""

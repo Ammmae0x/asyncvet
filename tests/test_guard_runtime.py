@@ -107,7 +107,7 @@ async def test_guard_detects_event_loop_lag() -> None:
     with pytest.raises(EventLoopLagError, match="Event loop lag"):
         async with loop_guard(max_lag_ms=15.0):
             deadline = time.perf_counter() + 0.05
-            while time.perf_counter() < deadline:
+            while time.perf_counter() < deadline:  # asyncvet: ignore[AV016]
                 pass
 
 

@@ -600,3 +600,195 @@ def test_lsp_didchange_never_reparses_unrelated_modules_and_survives_eof(
     # Abrupt EOF in serve() exits cleanly without exception
     srv2 = AsyncVetLspServer(in_stream=io.BytesIO(b""), out_stream=io.BytesIO())
     assert srv2.serve() == 0
+
+
+def test_lsp_hover_inlay_hint_execute_command_and_cancel_request(tmp_path: Path) -> None:
+    from asyncvet.lsp import path_to_uri, read_lsp_message
+
+    ws = tmp_path / "ide_ws"
+    ws.mkdir()
+    helpers = ws / "helpers.py"
+    helpers.write_text(
+        """
+import time
+
+def sync_step() -> None:
+    time.sleep(0.1)
+
+async def safe_async() -> int:
+    return 1
+""",
+        encoding="utf-8",
+    )
+    app = ws / "app.py"
+    app.write_text(
+        """
+import asyncio
+from helpers import safe_async, sync_step
+
+async def endpoint() -> None:
+    sync_step()
+    await asyncio.to_thread(sync_step)
+    await safe_async()
+""",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside.py"
+    outside.write_text("async def x() -> None:\n    pass\n", encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "asyncvet", "lsp"],
+        cwd=str(ws),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def send(msg: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(_encode_lsp(msg))
+        proc.stdin.flush()
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": path_to_uri(ws)},
+            }
+        )
+        init_resp = read_lsp_message(proc.stdout)
+        assert init_resp is not None
+        caps = init_resp["result"]["capabilities"]
+        assert caps["hoverProvider"] is True
+        assert caps["inlayHintProvider"] is True
+        assert caps["executeCommandProvider"]["commands"] == ["asyncvet.blockingGraph"]
+        assert "codeActionProvider" not in caps
+
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": path_to_uri(app),
+                        "languageId": "python",
+                        "version": 1,
+                        "text": app.read_text(encoding="utf-8"),
+                    }
+                },
+            }
+        )
+        diag_notif = _read_until_method(proc.stdout, "textDocument/publishDiagnostics")
+        assert diag_notif["params"]["diagnostics"]
+
+        # 1. Hover on transitive blocking line (`sync_step()` on 0-based line 5)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": path_to_uri(app)},
+                    "position": {"line": 5, "character": 6},
+                },
+            }
+        )
+        hover_blk = _read_until_id(proc.stdout, 2)
+        hover_md = hover_blk["result"]["contents"]["value"]
+        assert "Transitively blocking" in hover_md or "Blocking" in hover_md
+        assert "time.sleep" in hover_md
+
+        # 2. Hover on safe async call (`await safe_async()` on 0-based line 7)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": path_to_uri(app)},
+                    "position": {"line": 7, "character": 12},
+                },
+            }
+        )
+        hover_safe = _read_until_id(proc.stdout, 3)
+        assert "Safe (non-blocking)" in hover_safe["result"]["contents"]["value"]
+
+        # 3. Hover outside workspace returns null cleanly
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": path_to_uri(outside)},
+                    "position": {"line": 0, "character": 5},
+                },
+            }
+        )
+        hover_out = _read_until_id(proc.stdout, 4)
+        assert hover_out["result"] is None
+
+        # 4. Inlay hints on app.py show AV002 chain + safe offload
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": {"uri": path_to_uri(app)},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 10, "character": 0},
+                    },
+                },
+            }
+        )
+        hints_resp = _read_until_id(proc.stdout, 5)
+        labels = [h["label"] for h in hints_resp["result"]]
+        assert any("time.sleep" in lbl for lbl in labels), labels
+        assert any("offloaded" in lbl for lbl in labels), labels
+
+        # 5. workspace/executeCommand asyncvet.blockingGraph returns Mermaid graph
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "workspace/executeCommand",
+                "params": {
+                    "command": "asyncvet.blockingGraph",
+                    "arguments": [path_to_uri(app)],
+                },
+            }
+        )
+        cmd_resp = _read_until_id(proc.stdout, 6)
+        assert "flowchart LR" in cmd_resp["result"]
+        assert "time.sleep" in cmd_resp["result"]
+
+        # 6. $/cancelRequest returns -32800 RequestCancelled cleanly
+        send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 99}})
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": path_to_uri(app)},
+                    "position": {"line": 5, "character": 6},
+                },
+            }
+        )
+        cancel_resp = _read_until_id(proc.stdout, 99)
+        assert cancel_resp["error"]["code"] == -32800
+
+        send({"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": {}})
+        _read_until_id(proc.stdout, 7)
+        send({"jsonrpc": "2.0", "method": "exit", "params": {}})
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

@@ -15,9 +15,24 @@ from asyncvet.cache import (
     make_cache_config_key,
     write_cached_payload,
 )
+from asyncvet.cfg import build_cfg
 from asyncvet.config import AsyncVetConfig, LineSuppressions, parse_inline_suppressions
 from asyncvet.models import RawIntraDiagnostic
 from asyncvet.signatures import ASYNC_CM_DECORATORS, OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
+
+
+@dataclass(frozen=True, slots=True)
+class CoroVarDrop:
+    """Coroutine-like call result stored in a local variable and unawaited along a path."""
+
+    var_name: str
+    callee_raw: str
+    resolved_candidates: tuple[str, ...]
+    line: int
+    col: int
+    end_line: int | None
+    end_col: int | None
+    expression: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +54,7 @@ class CallSite:
     is_returned: bool = False
     receiver_var: str | None = None
     method_name: str | None = None
+    arg_callables: tuple[tuple[int, str | None, tuple[str, ...]], ...] = ()
 
 
 @dataclass(slots=True)
@@ -66,6 +82,13 @@ class FunctionInfo:
     var_call_bindings: dict[str, tuple[str, ...]] = field(default_factory=dict)
     has_async_limiter: bool = False
     is_noreturn: bool = False
+    returns_coroutine: bool = False
+    has_opaque_decorator: bool = False
+    coro_var_drops: tuple[CoroVarDrop, ...] = ()
+    local_element_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    param_names: tuple[str, ...] = ()
+    invoked_param_names: tuple[str, ...] = ()
+    has_overload_stub: bool = False
 
 
 @dataclass(slots=True)
@@ -80,6 +103,7 @@ class ClassInfo:
     methods: dict[str, str] = field(default_factory=dict)  # method_name -> func_qualname
     attr_types: dict[str, str] = field(default_factory=dict)  # attr_name -> qualified type
     attr_type_union: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    attr_element_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
     properties: dict[str, str] = field(default_factory=dict)  # prop_name -> func_qualname
     abstract_methods: frozenset[str] = field(default_factory=frozenset)
     is_protocol: bool = False
@@ -106,6 +130,7 @@ class ModuleInfo:
     dunder_all: tuple[str, ...] | None = None
     public_names: set[str] = field(default_factory=set)
     module_var_types: dict[str, str] = field(default_factory=dict)
+    module_element_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     functions: list[FunctionInfo] = field(default_factory=list)
     from_cache: bool = False
@@ -130,6 +155,8 @@ class ProjectIndex:
     files_scanned: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
+    _cached_coro_methods: set[str] | None = None
+    _higher_order_fn_names: set[str] = field(default_factory=set)
 
 
 def _module_name_for_path(
@@ -283,6 +310,9 @@ def _unwrap_type_ast(node: ast.AST | None, depth: int = 0) -> list[str]:
     """Extract raw dotted type names, unwrapping Optional, Union, Annotated, ClassVar, Final."""
     if node is None or depth > 8:
         return []
+    if isinstance(node, ast.Name):
+        nid = node.id
+        return [] if nid in {"None", "NoneType"} else [nid]
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         text = node.value.strip()
         if not text:
@@ -324,6 +354,145 @@ def _unwrap_type_ast(node: ast.AST | None, depth: int = 0) -> list[str]:
     if not dotted or dotted in {"None", "NoneType"}:
         return []
     return [dotted]
+
+
+_CONTAINER_TYPE_BASES: frozenset[str] = frozenset(
+    {
+        "list",
+        "builtins.list",
+        "typing.List",
+        "Sequence",
+        "typing.Sequence",
+        "collections.abc.Sequence",
+        "MutableSequence",
+        "typing.MutableSequence",
+        "collections.abc.MutableSequence",
+        "Iterable",
+        "typing.Iterable",
+        "collections.abc.Iterable",
+        "Collection",
+        "typing.Collection",
+        "collections.abc.Collection",
+        "set",
+        "builtins.set",
+        "typing.Set",
+        "frozenset",
+        "builtins.frozenset",
+        "typing.FrozenSet",
+        "AbstractSet",
+        "typing.AbstractSet",
+        "collections.abc.Set",
+        "MutableSet",
+        "typing.MutableSet",
+        "collections.abc.MutableSet",
+        "tuple",
+        "builtins.tuple",
+        "typing.Tuple",
+        "Iterator",
+        "typing.Iterator",
+        "collections.abc.Iterator",
+    }
+)
+
+_MAPPING_TYPE_BASES: frozenset[str] = frozenset(
+    {
+        "dict",
+        "builtins.dict",
+        "typing.Dict",
+        "Mapping",
+        "typing.Mapping",
+        "collections.abc.Mapping",
+        "MutableMapping",
+        "typing.MutableMapping",
+        "collections.abc.MutableMapping",
+        "defaultdict",
+        "collections.defaultdict",
+    }
+)
+
+
+def _extract_container_elem_ast(
+    node: ast.AST | None, imports: dict[str, str], module_name: str, depth: int = 0
+) -> list[str]:
+    if node is None or depth > 8:
+        return []
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        text = node.value.strip()
+        if not text:
+            return []
+        try:
+            parsed = ast.parse(text, mode="eval").body
+        except SyntaxError:
+            return []
+        return _extract_container_elem_ast(parsed, imports, module_name, depth + 1)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return [
+            *_extract_container_elem_ast(node.left, imports, module_name, depth + 1),
+            *_extract_container_elem_ast(node.right, imports, module_name, depth + 1),
+        ]
+    if not isinstance(node, ast.Subscript):
+        return []
+    base = expr_to_dotted(node.value)
+    if not base:
+        return []
+    res_base = _resolve_dotted(base, imports, module_name)
+    if base in {
+        "Optional",
+        "typing.Optional",
+        "ClassVar",
+        "typing.ClassVar",
+        "Final",
+        "typing.Final",
+    }:
+        return _extract_container_elem_ast(node.slice, imports, module_name, depth + 1)
+    if base in {"Union", "typing.Union"} and isinstance(node.slice, ast.Tuple):
+        out: list[str] = []
+        for elt in node.slice.elts:
+            out.extend(_extract_container_elem_ast(elt, imports, module_name, depth + 1))
+        return out
+    if (
+        base in {"Annotated", "typing.Annotated"}
+        and isinstance(node.slice, ast.Tuple)
+        and node.slice.elts
+    ):
+        return _extract_container_elem_ast(node.slice.elts[0], imports, module_name, depth + 1)
+
+    if base in _CONTAINER_TYPE_BASES or res_base in _CONTAINER_TYPE_BASES:
+        if (
+            base.endswith(("tuple", "Tuple")) or res_base.endswith(("tuple", "Tuple"))
+        ) and isinstance(node.slice, ast.Tuple):
+            out = []
+            for elt in node.slice.elts:
+                if isinstance(elt, ast.Constant) and elt.value is Ellipsis:
+                    continue
+                out.extend(_unwrap_type_ast(elt, depth + 1))
+            return out
+        return _unwrap_type_ast(node.slice, depth + 1)
+    if (
+        (base in _MAPPING_TYPE_BASES or res_base in _MAPPING_TYPE_BASES)
+        and isinstance(node.slice, ast.Tuple)
+        and len(node.slice.elts) >= 2
+    ):
+        return _unwrap_type_ast(node.slice.elts[1], depth + 1)
+    return []
+
+
+def _annotation_container_elements(
+    node: ast.AST | None,
+    imports: dict[str, str],
+    module_name: str,
+) -> tuple[str, ...]:
+    if not isinstance(node, (ast.Subscript, ast.BinOp, ast.Constant)):
+        return ()
+    raw_names = _extract_container_elem_ast(node, imports, module_name)
+    resolved: list[str] = []
+    for raw in raw_names:
+        if raw in {"None", "NoneType"}:
+            continue
+        res = _resolve_dotted(raw, imports, module_name)
+        if res not in resolved:
+            resolved.append(res)
+    return tuple(resolved)
 
 
 def _annotation_to_types(
@@ -439,6 +608,84 @@ def _has_direct_yield(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
+_TRANSPARENT_DECORATORS: frozenset[str] = frozenset(
+    {
+        "classmethod",
+        "staticmethod",
+        "property",
+        "cached_property",
+        "functools.cached_property",
+        "functools.wraps",
+        "wraps",
+        "functools.lru_cache",
+        "lru_cache",
+        "functools.cache",
+        "cache",
+        "typing.overload",
+        "overload",
+        "typing.override",
+        "override",
+        "abc.abstractmethod",
+        "abstractmethod",
+        "dataclasses.dataclass",
+        "dataclass",
+        *ASYNC_CM_DECORATORS,
+    }
+)
+
+_COROUTINE_RETURN_ANNOTATIONS: frozenset[str] = frozenset(
+    {
+        "Coroutine",
+        "typing.Coroutine",
+        "collections.abc.Coroutine",
+    }
+)
+
+
+def _decorator_names(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    imports: dict[str, str],
+    module_name: str,
+) -> tuple[bool, bool, bool, bool]:
+    """Return `(is_async_cm, has_opaque_decorator, is_overload, is_classmethod_or_static)`."""
+    is_cm = False
+    has_opaque = False
+    is_overload = False
+    is_cls_or_static = False
+    for dec in fn_node.decorator_list:
+        raw = expr_to_dotted(dec)
+        if not raw:
+            has_opaque = True
+            continue
+        res = _resolve_dotted(raw, imports, module_name)
+        if raw in ASYNC_CM_DECORATORS or res in ASYNC_CM_DECORATORS:
+            is_cm = True
+        if raw in {"overload", "typing.overload"} or res == "typing.overload":
+            is_overload = True
+        if raw in {"classmethod", "staticmethod"}:
+            is_cls_or_static = True
+        if raw not in _TRANSPARENT_DECORATORS and res not in _TRANSPARENT_DECORATORS:
+            # Bare module resolution (`mod.my_dec`) or unimported decorator -> opaque.
+            has_opaque = True
+    return is_cm, has_opaque, is_overload, is_cls_or_static
+
+
+def _has_staticmethod_decorator(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    imports: dict[str, str],
+    module_name: str,
+) -> bool:
+    for dec in fn_node.decorator_list:
+        raw = expr_to_dotted(dec)
+        if not raw:
+            continue
+        if raw == "staticmethod" or (
+            _resolve_dotted(raw, imports, module_name) == "builtins.staticmethod"
+        ):
+            return True
+    return False
+
+
 def _has_async_cm_decorator(
     fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
     imports: dict[str, str],
@@ -546,6 +793,9 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._bare_stmt_calls: set[int] = set()
         self._returned_calls: set[int] = set()
         self._call_func_nodes: set[int] = set()
+        self._stored_var_calls: list[tuple[str, ast.Call, str, tuple[str, ...]]] = []
+        self._invoked_params: set[str] = set()
+        self._func_cands_cache: dict[int, tuple[str, ...]] = {}
         self._except_depth = 0
         self._dispatch: dict[type[ast.AST], Any] = {
             ast.FunctionDef: self.visit_FunctionDef,
@@ -597,12 +847,35 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._seed_param_types()
         for stmt in self.fn_info.node.body:
             self.visit(stmt)
+        if self._invoked_params:
+            self.fn_info.invoked_param_names = tuple(
+                p for p in self.fn_info.param_names if p in self._invoked_params
+            )
+        if self._stored_var_calls:
+            self.fn_info.coro_var_drops = _extract_coro_var_drops(
+                self.fn_info.node,
+                self.module,
+                self._stored_var_calls,
+                self._awaited_calls,
+                self._offloaded_nodes,
+                self._returned_calls,
+                self.index,
+            )
 
     def _seed_param_types(self) -> None:
         if self.fn_info.node is None:
             return
         args = self.fn_info.node.args
         pos_args = [*args.posonlyargs, *args.args]
+        is_bound = self.class_info is not None and not _has_staticmethod_decorator(
+            self.fn_info.node, self.module.imports, self.module.module_name
+        )
+        effective_pos = (
+            pos_args[1:]
+            if (is_bound and pos_args and pos_args[0].arg in {"self", "cls"})
+            else pos_args
+        )
+        self.fn_info.param_names = tuple(a.arg for a in effective_pos)
         pos_defaults: list[ast.AST | None] = [None] * max(
             len(pos_args) - len(args.defaults), 0
         ) + list(args.defaults)
@@ -636,6 +909,11 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             )
             if types:
                 self._set_local_types(arg.arg, types)
+            elem_types = _annotation_container_elements(
+                arg.annotation, self.module.imports, self.module.module_name
+            )
+            if elem_types:
+                self.fn_info.local_element_types[arg.arg] = elem_types
 
     def _set_local_types(self, name: str, types: tuple[str, ...]) -> None:
         if not types:
@@ -662,6 +940,15 @@ class _FunctionBodyCollector(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         return  # Indexed separately.
 
+    def _get_func_cands(self, func: ast.AST) -> tuple[str, ...]:
+        fid = id(func)
+        cached = self._func_cands_cache.get(fid)
+        if cached is not None:
+            return cached
+        cands = self._resolve_call_candidates(func)
+        self._func_cands_cache[fid] = cands
+        return cands
+
     def visit_Assign(self, node: ast.Assign) -> None:
         partial_targets = self._extract_partial_targets(node.value)
         if partial_targets:
@@ -670,15 +957,24 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                     self.fn_info.local_partials[target.id] = partial_targets
         val_inner = node.value.value if isinstance(node.value, ast.Await) else node.value
         if isinstance(val_inner, ast.Call):
-            cands = self._resolve_call_candidates(val_inner.func)
+            cands = self._get_func_cands(val_inner.func)
+            raw_call = expr_to_dotted(val_inner.func) or "<call>"
             if cands:
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         self.fn_info.var_call_bindings[target.id] = cands
+            if not isinstance(node.value, ast.Await):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        self._stored_var_calls.append((target.id, val_inner, raw_call, cands))
         inferred = self._infer_expr_types(node.value)
         if inferred:
             for target in node.targets:
                 self._bind_target_types(target, inferred)
+        elem_inferred = self._infer_literal_elements(node.value)
+        if elem_inferred:
+            for target in node.targets:
+                self._bind_target_element_types(target, elem_inferred)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
@@ -695,6 +991,17 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             partial_targets = self._extract_partial_targets(node.value)
             if partial_targets and isinstance(node.target, ast.Name):
                 self.fn_info.local_partials[node.target.id] = partial_targets
+            if isinstance(node.value, ast.Call) and isinstance(node.target, ast.Name):
+                cands = self._get_func_cands(node.value.func)
+                raw_call = expr_to_dotted(node.value.func) or "<call>"
+                self._stored_var_calls.append((node.target.id, node.value, raw_call, cands))
+        elem_types = _annotation_container_elements(
+            node.annotation, self.module.imports, self.module.module_name
+        )
+        if not elem_types and node.value is not None:
+            elem_types = self._infer_literal_elements(node.value)
+        if elem_types:
+            self._bind_target_element_types(node.target, elem_types)
         if not bound:
             types = _annotation_to_types(
                 node.annotation, self.module.imports, self.module.module_name
@@ -711,9 +1018,16 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         partial_targets = self._extract_partial_targets(node.value)
         if partial_targets and isinstance(node.target, ast.Name):
             self.fn_info.local_partials[node.target.id] = partial_targets
+        if isinstance(node.value, ast.Call) and isinstance(node.target, ast.Name):
+            cands = self._get_func_cands(node.value.func)
+            raw_call = expr_to_dotted(node.value.func) or "<call>"
+            self._stored_var_calls.append((node.target.id, node.value, raw_call, cands))
         inferred = self._infer_expr_types(node.value)
         if inferred:
             self._bind_target_types(node.target, inferred)
+        elem_inferred = self._infer_literal_elements(node.value)
+        if elem_inferred:
+            self._bind_target_element_types(node.target, elem_inferred)
         self.generic_visit(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
@@ -794,6 +1108,83 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                     props.append(prop_qual)
         return tuple(props)
 
+    def _bind_target_element_types(self, target: ast.AST, elem_types: tuple[str, ...]) -> None:
+        if not elem_types:
+            return
+        if isinstance(target, ast.Name):
+            self.fn_info.local_element_types[target.id] = elem_types
+        elif (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "self"
+            and self.class_info is not None
+        ):
+            self.class_info.attr_element_types[target.attr] = elem_types
+
+    def _infer_literal_elements(self, expr: ast.AST) -> tuple[str, ...]:
+        if isinstance(expr, (ast.List, ast.Set, ast.Tuple)):
+            out: list[str] = []
+            for elt in expr.elts:
+                for t in self._infer_expr_types(elt):
+                    if t and t not in out:
+                        out.append(t)
+            return tuple(out)
+        if isinstance(expr, ast.Dict):
+            out = []
+            for val in expr.values:
+                for t in self._infer_expr_types(val):
+                    if t and t not in out:
+                        out.append(t)
+            return tuple(out)
+        if isinstance(expr, ast.Name):
+            return self._lookup_var_element_types(expr.id)
+        if isinstance(expr, ast.Attribute):
+            return self._lookup_attr_element_types(expr)
+        return ()
+
+    def _lookup_var_element_types(self, name: str) -> tuple[str, ...]:
+        if name in self.fn_info.local_element_types:
+            return self.fn_info.local_element_types[name]
+        if name in self.module.module_element_types:
+            return self.module.module_element_types[name]
+        return ()
+
+    def _lookup_attr_element_types(self, expr: ast.Attribute) -> tuple[str, ...]:
+        recv_types = self._infer_expr_types(expr.value)
+        if (
+            not recv_types
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in {"self", "cls"}
+            and self.class_info is not None
+        ):
+            recv_types = (self.class_info.qualname,)
+        out: list[str] = []
+        for cls_qual in recv_types:
+            cls_info = self.index.classes.get(cls_qual)
+            if cls_info is not None and expr.attr in cls_info.attr_element_types:
+                for t in cls_info.attr_element_types[expr.attr]:
+                    if t not in out:
+                        out.append(t)
+        return tuple(out)
+
+    def _infer_iterable_element_types(self, expr: ast.AST) -> tuple[str, ...]:
+        if isinstance(expr, ast.Name):
+            return self._lookup_var_element_types(expr.id)
+        if isinstance(expr, ast.Attribute):
+            return self._lookup_attr_element_types(expr)
+        if isinstance(expr, (ast.List, ast.Set, ast.Tuple, ast.Dict)):
+            return self._infer_literal_elements(expr)
+        if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Attribute)
+                and expr.func.attr in {"values", "items"}
+                and not expr.args
+            ):
+                return self._infer_iterable_element_types(expr.func.value)
+            if isinstance(expr.func, ast.Name) and expr.func.id == "enumerate" and expr.args:
+                return self._infer_iterable_element_types(expr.args[0])
+        return ()
+
     def _bind_target_types(self, target: ast.AST, types: tuple[str, ...]) -> None:
         if not types:
             return
@@ -851,10 +1242,28 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 return self.class_info.attr_type_union[expr.attr]
             attr_t = self.class_info.attr_types.get(expr.attr)
             return (attr_t,) if attr_t else ()
+        if isinstance(expr, ast.Subscript):
+            return self._infer_iterable_element_types(expr.value)
+        if isinstance(expr, ast.Attribute):
+            recv_types = self._infer_expr_types(expr.value)
+            attr_out: list[str] = []
+            for cls_qual in recv_types:
+                cls_info = self.index.classes.get(cls_qual)
+                if cls_info is None:
+                    continue
+                if expr.attr in cls_info.attr_type_union:
+                    for t in cls_info.attr_type_union[expr.attr]:
+                        if t not in attr_out:
+                            attr_out.append(t)
+                elif expr.attr in cls_info.attr_types:
+                    t = cls_info.attr_types[expr.attr]
+                    if t not in attr_out:
+                        attr_out.append(t)
+            return tuple(attr_out)
         if not isinstance(expr, ast.Call):
             return ()
 
-        cands = self._resolve_call_candidates(expr.func)
+        cands = self._get_func_cands(expr.func)
         out: list[str] = []
         for cand in cands:
             if cand in _KNOWN_FACTORY_RETURN_TYPES:
@@ -897,6 +1306,16 @@ class _FunctionBodyCollector(ast.NodeVisitor):
     def visit_For(self, node: ast.For) -> None:
         if isinstance(node.iter, ast.Call):
             self._for_iter_calls.add(id(node.iter))
+        is_pair_iter = isinstance(node.iter, ast.Call) and (
+            (isinstance(node.iter.func, ast.Attribute) and node.iter.func.attr == "items")
+            or (isinstance(node.iter.func, ast.Name) and node.iter.func.id == "enumerate")
+        )
+        elem_types = self._infer_iterable_element_types(node.iter)
+        if elem_types:
+            if is_pair_iter and isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2:
+                self._bind_target_types(node.target.elts[1], elem_types)
+            elif not is_pair_iter:
+                self._bind_target_types(node.target, elem_types)
         self.generic_visit(node)
 
     def visit_comprehension(self, node: ast.comprehension) -> None:
@@ -918,7 +1337,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             self.visit(node.func.body)
 
         raw = expr_to_dotted(node.func) or "<call>"
-        candidates = self._resolve_call_candidates(node.func)
+        candidates = self._get_func_cands(node.func)
 
         if not self.fn_info.has_async_limiter and _is_async_limiter_name(raw, self.module.imports):
             self._mark_async_limiter()
@@ -958,6 +1377,63 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             if isinstance(node.func.value, ast.Name):
                 receiver_var = node.func.value.id
 
+        if (
+            isinstance(node.func, ast.Name)
+            and id(node) not in self._offloaded_nodes
+            and node.func.id in self.fn_info.param_names
+        ):
+            self._invoked_params.add(node.func.id)
+
+        arg_callables_list: list[tuple[int, str | None, tuple[str, ...]]] = []
+        ho_names = self.index._higher_order_fn_names
+        if (
+            ho_names
+            and (node.args or node.keywords)
+            and offload_idx is None
+            and id(node) not in self._offloaded_nodes
+            and (
+                raw.rsplit(".", 1)[-1] in ho_names
+                or any(c.rsplit(".", 1)[-1] in ho_names for c in candidates)
+            )
+        ):
+            for pos_idx, arg in enumerate(node.args):
+                if isinstance(arg, ast.Name):
+                    aid = arg.id
+                    if aid not in {"self", "cls"} and (
+                        aid in self.fn_info.local_partials
+                        or aid in self.module.imports
+                        or aid not in self.fn_info.local_types
+                    ):
+                        arg_cands = self._resolve_call_candidates(arg)
+                        if arg_cands:
+                            arg_callables_list.append((pos_idx, None, arg_cands))
+                elif isinstance(arg, ast.Attribute) or (
+                    isinstance(arg, ast.Call) and self._extract_partial_targets(arg)
+                ):
+                    arg_cands = self._resolve_call_candidates(arg)
+                    if arg_cands:
+                        arg_callables_list.append((pos_idx, None, arg_cands))
+            for kw in node.keywords:
+                if kw.arg is None:
+                    continue
+                kv = kw.value
+                if isinstance(kv, ast.Name):
+                    kid = kv.id
+                    if kid not in {"self", "cls"} and (
+                        kid in self.fn_info.local_partials
+                        or kid in self.module.imports
+                        or kid not in self.fn_info.local_types
+                    ):
+                        arg_cands = self._resolve_call_candidates(kv)
+                        if arg_cands:
+                            arg_callables_list.append((-1, kw.arg, arg_cands))
+                elif isinstance(kv, ast.Attribute) or (
+                    isinstance(kv, ast.Call) and self._extract_partial_targets(kv)
+                ):
+                    arg_cands = self._resolve_call_candidates(kv)
+                    if arg_cands:
+                        arg_callables_list.append((-1, kw.arg, arg_cands))
+
         snippet = extract_snippet(self.module.lines, node, raw)
 
         self.fn_info.calls.append(
@@ -977,6 +1453,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 is_returned=id(node) in self._returned_calls,
                 receiver_var=receiver_var,
                 method_name=method_name,
+                arg_callables=tuple(arg_callables_list),
             )
         )
         self.generic_visit(node)
@@ -1036,7 +1513,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             candidates.append(f"{self.module.module_name}.{name}")
         elif isinstance(func, ast.Attribute):
             attr = func.attr
-            if isinstance(func.value, ast.Call):
+            if isinstance(func.value, (ast.Call, ast.Subscript, ast.Attribute)):
                 for recv_t in self._infer_expr_types(func.value):
                     candidates.append(f"{recv_t}.{attr}")
             parts = raw.split(".")
@@ -1090,6 +1567,319 @@ class _FunctionBodyCollector(ast.NodeVisitor):
 
         # Deduplicate preserving order.
         return tuple(dict.fromkeys(candidates))
+
+
+def _resolve_candidate_is_coro_fn(
+    candidates: tuple[str, ...],
+    callee_raw: str,
+    index: ProjectIndex,
+) -> bool:
+    """Return True if *candidates* resolves to a known project coroutine producer."""
+    for cand in candidates:
+        fn = index.functions.get(cand)
+        if fn is not None and _is_coroutine_producer(fn):
+            return True
+        if "." in cand:
+            cls_qual, method_name = cand.rsplit(".", maxsplit=1)
+            cls_info = index.classes.get(cls_qual)
+            if cls_info is not None and cls_info.bases:
+                visited: set[str] = {cls_qual}
+                stack = list(cls_info.bases)
+                while stack:
+                    base_qual = stack.pop()
+                    if base_qual in visited:
+                        continue
+                    visited.add(base_qual)
+                    base_cls = index.classes.get(base_qual)
+                    if base_cls is None:
+                        continue
+                    m_qual = base_cls.methods.get(method_name)
+                    if m_qual is not None:
+                        m_fn = index.functions.get(m_qual)
+                        if m_fn is not None and _is_coroutine_producer(m_fn):
+                            return True
+                    stack.extend(base_cls.bases)
+    return False
+
+
+def _is_coroutine_producer(fn: FunctionInfo) -> bool:
+    return fn.returns_coroutine or (
+        fn.is_async
+        and not fn.is_async_generator
+        and not fn.is_async_context_manager
+        and not fn.has_opaque_decorator
+    )
+
+
+def _consume_coro_vars_in_expr(
+    expr: ast.AST,
+    active: dict[str, set[int]],
+    candidate_ids: set[int],
+) -> None:
+    """Remove variables from *active* if consumed via await/return/yield/call/close/storage."""
+    if not active:
+        return
+    stack: list[ast.AST] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Await):
+            if isinstance(node.value, ast.Name):
+                active.pop(node.value.id, None)
+            elif isinstance(node.value, ast.AST):
+                stack.append(node.value)
+            continue
+        if isinstance(node, ast.Call):
+            for arg in node.args:
+                if isinstance(arg, ast.Name):
+                    active.pop(arg.id, None)
+                elif isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name):
+                    active.pop(arg.value.id, None)
+                else:
+                    stack.append(arg)
+            for kw in node.keywords:
+                if isinstance(kw.value, ast.Name):
+                    active.pop(kw.value.id, None)
+                else:
+                    stack.append(kw.value)
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"close", "send", "throw"}
+                and isinstance(node.func.value, ast.Name)
+            ):
+                active.pop(node.func.value.id, None)
+            elif isinstance(node.func, ast.Attribute) and not isinstance(node.func.value, ast.Name):
+                stack.append(node.func.value)
+            continue
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for elt in node.elts:
+                if isinstance(elt, ast.Name):
+                    active.pop(elt.id, None)
+                else:
+                    stack.append(elt)
+            continue
+        if isinstance(node, ast.Dict):
+            for val in node.values:
+                if isinstance(val, ast.Name):
+                    active.pop(val.id, None)
+                else:
+                    stack.append(val)
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+
+
+def _extract_coro_var_drops(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    mod: ModuleInfo,
+    stored_var_calls: list[tuple[str, ast.Call, str, tuple[str, ...]]],
+    awaited_calls: set[int],
+    offloaded_nodes: set[int],
+    returned_calls: set[int],
+    index: ProjectIndex,
+) -> tuple[CoroVarDrop, ...]:
+    """Identify local coroutine variables overwritten, orphaned, or dropped on normal paths."""
+    candidates: dict[int, tuple[str, ast.Call, str, tuple[str, ...]]] = {}
+    for var_name, call_node, raw_call, cands in stored_var_calls:
+        cid = id(call_node)
+        if cid in awaited_calls or cid in offloaded_nodes or cid in returned_calls:
+            continue
+        if _resolve_candidate_is_coro_fn(cands, raw_call, index):
+            candidates[cid] = (var_name, call_node, raw_call, cands)
+
+    if not candidates:
+        return ()
+
+    cfg = build_cfg(fn_node)
+    candidate_ids = set(candidates)
+    dropped_ids: set[int] = set()
+
+    # Fixed-point forward dataflow ignoring speculative try->except jumps for pre-try bindings.
+    # Lattice: tuple of (var_name, tuple[def_call_id, ...]) sorted by var_name.
+    def _freeze(d: dict[str, set[int]]) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        return tuple((k, tuple(sorted(v))) for k, v in sorted(d.items()) if v)
+
+    def _thaw(st: tuple[tuple[str, tuple[int, ...]], ...]) -> dict[str, set[int]]:
+        return {k: set(v) for k, v in st}
+
+    def _meet(
+        states: list[tuple[tuple[str, tuple[int, ...]], ...]],
+    ) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        merged: dict[str, set[int]] = {}
+        for st in states:
+            for k, vs in st:
+                merged.setdefault(k, set()).update(vs)
+        return _freeze(merged)
+
+    def _apply_stmt(stmt: ast.stmt, active: dict[str, set[int]]) -> None:
+        if isinstance(stmt, ast.Return):
+            if stmt.value is not None:
+                if isinstance(stmt.value, ast.Name):
+                    active.pop(stmt.value.id, None)
+                else:
+                    _consume_coro_vars_in_expr(stmt.value, active, candidate_ids)
+            for ids in active.values():
+                dropped_ids.update(ids)
+            active.clear()
+            return
+        if isinstance(stmt, ast.Raise):
+            if stmt.exc is not None:
+                _consume_coro_vars_in_expr(stmt.exc, active, candidate_ids)
+            if stmt.cause is not None:
+                _consume_coro_vars_in_expr(stmt.cause, active, candidate_ids)
+            active.clear()
+            return
+        if isinstance(stmt, (ast.Yield, ast.YieldFrom)):
+            if getattr(stmt, "value", None) is not None and isinstance(stmt.value, ast.Name):
+                active.pop(stmt.value.id, None)
+            elif getattr(stmt, "value", None) is not None:
+                _consume_coro_vars_in_expr(stmt.value, active, candidate_ids)  # type: ignore[arg-type]
+            return
+        if isinstance(stmt, ast.Assign):
+            _consume_coro_vars_in_expr(stmt.value, active, candidate_ids)
+            val_id = id(stmt.value)
+            is_non_name_store = not all(isinstance(t, ast.Name) for t in stmt.targets)
+            if is_non_name_store and isinstance(stmt.value, ast.Name):
+                active.pop(stmt.value.id, None)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    old_ids = active.get(target.id)
+                    if old_ids:
+                        for old_id in old_ids:
+                            if old_id != val_id:
+                                dropped_ids.add(old_id)
+                        active.pop(target.id, None)
+                    if val_id in candidate_ids and candidates[val_id][0] == target.id:
+                        active.setdefault(target.id, set()).add(val_id)
+            return
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _consume_coro_vars_in_expr(stmt.value, active, candidate_ids)
+                if not isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Name):
+                    active.pop(stmt.value.id, None)
+            if isinstance(stmt.target, ast.Name):
+                val_id = id(stmt.value) if stmt.value is not None else -1
+                old_ids = active.get(stmt.target.id)
+                if old_ids:
+                    for old_id in old_ids:
+                        if old_id != val_id:
+                            dropped_ids.add(old_id)
+                    active.pop(stmt.target.id, None)
+                if val_id in candidate_ids and candidates[val_id][0] == stmt.target.id:
+                    active.setdefault(stmt.target.id, set()).add(val_id)
+            return
+        if isinstance(stmt, ast.AugAssign):
+            _consume_coro_vars_in_expr(stmt.value, active, candidate_ids)
+            return
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        # Check expression-level consumes (Expr, Yield, NamedExpr, Assert, ...)
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(sub, (ast.Yield, ast.YieldFrom)) and sub.value is not None:
+                if isinstance(sub.value, ast.Name):
+                    active.pop(sub.value.id, None)
+                else:
+                    _consume_coro_vars_in_expr(sub.value, active, candidate_ids)
+            elif isinstance(sub, ast.NamedExpr):
+                _consume_coro_vars_in_expr(sub.value, active, candidate_ids)
+                val_id = id(sub.value)
+                old_ids = active.get(sub.target.id)
+                if old_ids:
+                    for old_id in old_ids:
+                        if old_id != val_id:
+                            dropped_ids.add(old_id)
+                    active.pop(sub.target.id, None)
+                if val_id in candidate_ids and candidates[val_id][0] == sub.target.id:
+                    active.setdefault(sub.target.id, set()).add(val_id)
+        if not isinstance(
+            stmt,
+            (
+                ast.If,
+                ast.While,
+                ast.For,
+                ast.AsyncFor,
+                ast.With,
+                ast.AsyncWith,
+                ast.Try,
+                ast.TryStar,
+                ast.Match,
+            ),
+        ):
+            _consume_coro_vars_in_expr(stmt, active, candidate_ids)
+
+    # Custom bounded worklist so we can filter out cfg.exc_edges when propagating pre-try state.
+    out_states: dict[int, tuple[tuple[str, tuple[int, ...]], ...]] = {}
+    in_states: dict[int, tuple[tuple[str, tuple[int, ...]], ...]] = {}
+    from collections import deque as _deque
+
+    from asyncvet.cfg import reachable_blocks
+
+    reach = reachable_blocks(cfg)
+    wl: _deque[int] = _deque(sorted(reach))
+    inq: set[int] = set(reach)
+    budget = max(256, len(reach) * 8)
+    iters = 0
+    while wl and iters < budget:
+        iters += 1
+        bid = wl.popleft()
+        inq.discard(bid)
+        if bid == cfg.entry_id:
+            in_val: tuple[tuple[str, tuple[int, ...]], ...] = ()
+        else:
+            pvals = [
+                out_states[p]
+                for p in cfg.blocks[bid].preds
+                if p in out_states and (p, bid) not in cfg.exc_edges
+            ]
+            in_val = _meet(pvals) if pvals else ()
+        active = _thaw(in_val)
+        for ev_kind, ev_node in cfg.blocks[bid].events:
+            if ev_kind in {"if_test", "match_subject", "match_guard"}:
+                _consume_coro_vars_in_expr(ev_node, active, candidate_ids)
+            elif ev_kind == "loop_head" and isinstance(ev_node, (ast.For, ast.AsyncFor, ast.While)):
+                test_or_iter = (
+                    ev_node.iter if isinstance(ev_node, (ast.For, ast.AsyncFor)) else ev_node.test
+                )
+                _consume_coro_vars_in_expr(test_or_iter, active, candidate_ids)
+            elif ev_kind == "with_enter" and isinstance(ev_node, (ast.With, ast.AsyncWith)):
+                for item in ev_node.items:
+                    _consume_coro_vars_in_expr(item.context_expr, active, candidate_ids)
+            elif ev_kind == "stmt" and isinstance(ev_node, ast.stmt):
+                _apply_stmt(ev_node, active)
+        out_val = _freeze(active)
+        if bid not in out_states or out_states[bid] != out_val or in_states.get(bid) != in_val:
+            in_states[bid] = in_val
+            out_states[bid] = out_val
+            for succ in cfg.blocks[bid].succs:
+                if succ in reach and succ not in inq:
+                    wl.append(succ)
+                    inq.add(succ)
+
+    for _var, ids in in_states.get(cfg.exit_id, ()):
+        dropped_ids.update(ids)
+
+    drops: list[CoroVarDrop] = []
+    for cid in sorted(
+        dropped_ids, key=lambda i: (candidates[i][1].lineno, candidates[i][1].col_offset)
+    ):
+        var_name, call_node, raw_call, cands = candidates[cid]
+        snippet = extract_snippet(mod.lines, call_node, raw_call).splitlines()[0]
+        drops.append(
+            CoroVarDrop(
+                var_name=var_name,
+                callee_raw=raw_call,
+                resolved_candidates=cands,
+                line=call_node.lineno,
+                col=call_node.col_offset + 1,
+                end_line=getattr(call_node, "end_lineno", None),
+                end_col=getattr(call_node, "end_col_offset", None),
+                expression=snippet,
+            )
+        )
+    return tuple(drops)
 
 
 def index_project(
@@ -1589,6 +2379,11 @@ def _finalize_class_metadata(index: ProjectIndex) -> None:
                     if types:
                         cls_info.attr_types[item.target.id] = types[0]
                         cls_info.attr_type_union[item.target.id] = types
+                    elems = _annotation_container_elements(
+                        item.annotation, mod.imports, mod.module_name
+                    )
+                    if elems:
+                        cls_info.attr_element_types[item.target.id] = elems
                 elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     if _is_abstract_fn(item, mod.imports, mod.module_name):
                         is_abc = True
@@ -1605,6 +2400,26 @@ def _finalize_class_metadata(index: ProjectIndex) -> None:
             cls_info.abstract_methods = frozenset(abstract_set)
             cls_info._raw_node = None
             index.property_names.update(cls_info.properties.keys())
+
+    # Propagate inherited annotated/dataclass field types cleanly from base classes.
+    for cls_info in index.classes.values():
+        visited_bases: set[str] = {cls_info.qualname}
+        stack_bases = list(cls_info.bases)
+        while stack_bases:
+            base_qual = stack_bases.pop(0)
+            if base_qual in visited_bases:
+                continue
+            visited_bases.add(base_qual)
+            base_cls = index.classes.get(base_qual)
+            if base_cls is None:
+                continue
+            for aname, atyp in base_cls.attr_types.items():
+                cls_info.attr_types.setdefault(aname, atyp)
+            for aname, aunion in base_cls.attr_type_union.items():
+                cls_info.attr_type_union.setdefault(aname, aunion)
+            for aname, aelems in base_cls.attr_element_types.items():
+                cls_info.attr_element_types.setdefault(aname, aelems)
+            stack_bases.extend(base_cls.bases)
 
 
 _NORETURN_ANNOTATIONS: frozenset[str] = frozenset(
@@ -1631,6 +2446,18 @@ def _resolve_function_return_types(index: ProjectIndex) -> None:
                     res_ret = _resolve_dotted(raw_ret, mod.imports, mod.module_name)
                     if raw_ret in _NORETURN_ANNOTATIONS or res_ret in _NORETURN_ANNOTATIONS:
                         fn.is_noreturn = True
+                for raw_ret in raw_returns:
+                    res_ret = _resolve_dotted(raw_ret, mod.imports, mod.module_name)
+                    if (
+                        (
+                            raw_ret in _COROUTINE_RETURN_ANNOTATIONS
+                            or res_ret in _COROUTINE_RETURN_ANNOTATIONS
+                        )
+                        and not fn.is_async_generator
+                        and not fn.is_async_context_manager
+                        and not fn.has_opaque_decorator
+                    ):
+                        fn.returns_coroutine = True
                 fn.return_types = _annotation_to_types(
                     fn.node.returns, mod.imports, mod.module_name
                 )
@@ -1877,6 +2704,51 @@ def _register_function(
 ) -> FunctionInfo:
     qualname = f"{parent_qualname}.{node.name}"
     is_async = isinstance(node, ast.AsyncFunctionDef)
+    is_cm, has_opaque, is_overload, _ = _decorator_names(node, mod.imports, mod.module_name)
+
+    param_ids = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+    param_ids.discard("self")
+    param_ids.discard("cls")
+
+    # Single-pass own-scope walk: detect direct yield, parameter calls, and nested functions.
+    has_yield = False
+    may_invoke_param = False
+    nested_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        current = stack.pop()
+        if isinstance(current, _LEAF_AST_TYPES):
+            continue
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            nested_fns.append(current)
+            continue
+        if isinstance(current, ast.ClassDef):
+            continue
+        if isinstance(current, (ast.Yield, ast.YieldFrom)):
+            has_yield = True
+        elif (
+            not may_invoke_param
+            and param_ids
+            and isinstance(current, ast.Call)
+            and isinstance(current.func, ast.Name)
+            and current.func.id in param_ids
+        ):
+            may_invoke_param = True
+        for field_name in current._fields:
+            val = getattr(current, field_name)
+            if isinstance(val, ast.AST):
+                if not isinstance(val, _LEAF_AST_TYPES):
+                    stack.append(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES):
+                        stack.append(item)
+
+    if may_invoke_param:
+        index._higher_order_fn_names.add(node.name)
+        if node.name == "__call__" and class_qual is not None:
+            index._higher_order_fn_names.add(class_qual.rsplit(".", maxsplit=1)[-1])
+
     fn_info = FunctionInfo(
         qualname=qualname,
         name=node.name,
@@ -1886,30 +2758,30 @@ def _register_function(
         line=node.lineno,
         col=node.col_offset + 1,
         is_async=is_async,
-        is_async_generator=is_async and _has_direct_yield(node),
-        is_async_context_manager=is_async and _has_async_cm_decorator(node, mod.imports),
+        is_async_generator=is_async and has_yield,
+        is_async_context_manager=is_async and is_cm,
         class_qualname=class_qual,
         node=node,
+        has_opaque_decorator=has_opaque,
+        has_overload_stub=is_overload,
     )
+    existing = index.functions.get(qualname)
+    if existing is not None:
+        if is_overload:
+            return existing
+        if existing.has_overload_stub and existing in mod.functions:
+            mod.functions.remove(existing)
     mod.functions.append(fn_info)
     index.functions[qualname] = fn_info
 
-    # Register nested functions anywhere inside this function's own scope (if/try/with/for).
-    stack: list[ast.AST] = list(node.body)
-    while stack:
-        current = stack.pop()
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _register_function(
-                mod,
-                index,
-                current,
-                parent_qualname=f"{qualname}.<locals>",
-                class_qual=None,
-            )
-            continue
-        if isinstance(current, ast.ClassDef):
-            continue
-        stack.extend(ast.iter_child_nodes(current))
+    for nested_node in nested_fns:
+        _register_function(
+            mod,
+            index,
+            nested_node,
+            parent_qualname=f"{qualname}.<locals>",
+            class_qual=None,
+        )
     return fn_info
 
 
@@ -2055,6 +2927,7 @@ def _refresh_cached_module_bindings(mod: ModuleInfo, index: ProjectIndex) -> Non
                     is_returned=call.is_returned,
                     receiver_var=call.receiver_var,
                     method_name=call.method_name,
+                    arg_callables=call.arg_callables,
                 )
             )
         fn.calls = refreshed_calls
@@ -2072,6 +2945,11 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
             "methods": c.methods,
             "attr_types": c.attr_types,
             "attr_type_union": {k: list(v) for k, v in c.attr_type_union.items()},
+            **(
+                {"attr_element_types": {k: list(v) for k, v in c.attr_element_types.items()}}
+                if c.attr_element_types
+                else {}
+            ),
             "properties": c.properties,
             "abstract_methods": sorted(c.abstract_methods),
             "is_protocol": c.is_protocol,
@@ -2093,12 +2971,44 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
             "class_qualname": fn.class_qualname,
             "local_types": fn.local_types,
             "local_type_union": {k: list(v) for k, v in fn.local_type_union.items()},
+            **(
+                {"local_element_types": {k: list(v) for k, v in fn.local_element_types.items()}}
+                if fn.local_element_types
+                else {}
+            ),
+            **({"param_names": list(fn.param_names)} if fn.param_names else {}),
+            **(
+                {"invoked_param_names": list(fn.invoked_param_names)}
+                if fn.invoked_param_names
+                else {}
+            ),
             "return_types": list(fn.return_types),
             "param_depends": fn.param_depends,
             "local_partials": {k: list(v) for k, v in fn.local_partials.items()},
             "var_call_bindings": {k: list(v) for k, v in fn.var_call_bindings.items()},
             "has_async_limiter": fn.has_async_limiter,
             "is_noreturn": fn.is_noreturn,
+            **({"returns_coroutine": True} if fn.returns_coroutine else {}),
+            **({"has_opaque_decorator": True} if fn.has_opaque_decorator else {}),
+            **(
+                {
+                    "coro_var_drops": [
+                        {
+                            "var_name": d.var_name,
+                            "callee_raw": d.callee_raw,
+                            "resolved_candidates": list(d.resolved_candidates),
+                            "line": d.line,
+                            "col": d.col,
+                            "end_line": d.end_line,
+                            "end_col": d.end_col,
+                            "expression": d.expression,
+                        }
+                        for d in fn.coro_var_drops
+                    ]
+                }
+                if fn.coro_var_drops
+                else {}
+            ),
             "calls": [
                 {
                     "callee_raw": call.callee_raw,
@@ -2116,6 +3026,16 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
                     "is_returned": call.is_returned,
                     "receiver_var": call.receiver_var,
                     "method_name": call.method_name,
+                    **(
+                        {
+                            "arg_callables": [
+                                [pos_i, kw_n, list(arg_c)]
+                                for pos_i, kw_n, arg_c in call.arg_callables
+                            ]
+                        }
+                        if call.arg_callables
+                        else {}
+                    ),
                 }
                 for call in fn.calls
             ],
@@ -2199,6 +3119,10 @@ def _deserialize_cached_module(
                 attr_type_union={
                     str(k): tuple(str(x) for x in v) for k, v in cdata["attr_type_union"].items()
                 },
+                attr_element_types={
+                    str(k): tuple(str(x) for x in v)
+                    for k, v in cdata.get("attr_element_types", {}).items()
+                },
                 properties={str(k): str(v) for k, v in cdata["properties"].items()},
                 abstract_methods=frozenset(str(x) for x in cdata["abstract_methods"]),
                 is_protocol=bool(cdata["is_protocol"]),
@@ -2228,6 +3152,18 @@ def _deserialize_cached_module(
                         str(cd["receiver_var"]) if cd["receiver_var"] is not None else None
                     ),
                     method_name=str(cd["method_name"]) if cd["method_name"] is not None else None,
+                    arg_callables=(
+                        tuple(
+                            (
+                                int(ac[0]),
+                                str(ac[1]) if ac[1] is not None else None,
+                                tuple(str(x) for x in ac[2]),
+                            )
+                            for ac in cd["arg_callables"]
+                        )
+                        if "arg_callables" in cd
+                        else ()
+                    ),
                 )
                 for cd in fdata["calls"]
             ]
@@ -2251,6 +3187,12 @@ def _deserialize_cached_module(
                 local_type_union={
                     str(k): tuple(str(x) for x in v) for k, v in fdata["local_type_union"].items()
                 },
+                local_element_types={
+                    str(k): tuple(str(x) for x in v)
+                    for k, v in fdata.get("local_element_types", {}).items()
+                },
+                param_names=tuple(str(x) for x in fdata.get("param_names", ())),
+                invoked_param_names=tuple(str(x) for x in fdata.get("invoked_param_names", ())),
                 return_types=tuple(str(x) for x in fdata["return_types"]),
                 param_depends={str(k): str(v) for k, v in fdata["param_depends"].items()},
                 local_partials={
@@ -2262,6 +3204,21 @@ def _deserialize_cached_module(
                 },
                 has_async_limiter=bool(fdata["has_async_limiter"]),
                 is_noreturn=bool(fdata.get("is_noreturn", False)),
+                returns_coroutine=bool(fdata.get("returns_coroutine", False)),
+                has_opaque_decorator=bool(fdata.get("has_opaque_decorator", False)),
+                coro_var_drops=tuple(
+                    CoroVarDrop(
+                        var_name=str(cd["var_name"]),
+                        callee_raw=str(cd["callee_raw"]),
+                        resolved_candidates=tuple(str(x) for x in cd["resolved_candidates"]),
+                        line=int(cd["line"]),
+                        col=int(cd["col"]),
+                        end_line=int(cd["end_line"]) if cd["end_line"] is not None else None,
+                        end_col=int(cd["end_col"]) if cd["end_col"] is not None else None,
+                        expression=str(cd["expression"]),
+                    )
+                    for cd in fdata.get("coro_var_drops", ())
+                ),
             )
             functions.append(fn)
 
@@ -2290,6 +3247,10 @@ def _deserialize_cached_module(
         index.classes[cls_qual] = cls_info
     for fn in functions:
         index.functions[fn.qualname] = fn
+        if fn.invoked_param_names:
+            index._higher_order_fn_names.add(fn.name)
+            if fn.name == "__call__" and fn.class_qualname is not None:
+                index._higher_order_fn_names.add(fn.class_qualname.rsplit(".", maxsplit=1)[-1])
 
     return ModuleInfo(
         module_name=module_name,

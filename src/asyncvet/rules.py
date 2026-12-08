@@ -1,4 +1,4 @@
-"""Static rule registry (`AV001` through `AV013`) and rule lookup helpers."""
+"""Static rule registry (`AV001`-`AV013`, `AV015`-`AV017`) and rule lookup helpers."""
 
 from __future__ import annotations
 
@@ -314,6 +314,86 @@ RULES: tuple[RuleSpec, ...] = (
             "    async def update(self) -> None:\n"
             "        async with self._lock:\n"
             "            await refresh()"
+        ),
+    ),
+    RuleSpec(
+        id="AV015",
+        name="unawaited-coroutine",
+        severity=Severity.ERROR,
+        category=Category.TASK_LIFECYCLE,
+        summary="Coroutine object created and overwritten, dropped, or unawaited along a path.",
+        explanation=(
+            "Assigning or calling a coroutine (`async def` or `-> Coroutine[...]`) without "
+            "awaiting, returning, yielding, or scheduling it (e.g. `asyncio.create_task`, "
+            "`asyncio.gather`, `TaskGroup.create_task`) along all non-exceptional control-flow "
+            "paths silently drops the coroutine and leaks unawaited work."
+        ),
+        bad_example=(
+            "async def sync_state(uid: int, early: bool) -> None:\n"
+            "    coro = fetch_user(uid)\n"
+            "    if early:\n"
+            "        return\n"
+            "    await coro"
+        ),
+        good_example=(
+            "async def sync_state(uid: int, early: bool) -> None:\n"
+            "    if early:\n"
+            "        return\n"
+            "    await fetch_user(uid)"
+        ),
+    ),
+    RuleSpec(
+        id="AV016",
+        name="async-loop-without-yield",
+        severity=Severity.WARNING,
+        category=Category.CONCURRENCY,
+        summary=(
+            "Non-terminating `while` / polling loop inside `async def` has no `await` yield point."
+        ),
+        explanation=(
+            "A `while` loop or busy-wait polling loop inside an `async def` whose cycle executes "
+            "zero suspension points (`await`, `async with`, `async for`, `yield`) monopolizes the "
+            "single event-loop thread and starves every other concurrent task and timer."
+        ),
+        bad_example=(
+            "async def wait_until_ready(state: ServiceState) -> None:\n"
+            "    while not state.ready:\n"
+            "        state.poll()"
+        ),
+        good_example=(
+            "async def wait_until_ready(state: ServiceState) -> None:\n"
+            "    while not state.ready:\n"
+            "        state.poll()\n"
+            "        await asyncio.sleep(0.01)"
+        ),
+    ),
+    RuleSpec(
+        id="AV017",
+        name="unclosed-async-resource",
+        severity=Severity.WARNING,
+        category=Category.TASK_LIFECYCLE,
+        summary=(
+            "Async client, connection, or pool opened outside `async with` without being closed "
+            "or returned."
+        ),
+        explanation=(
+            "Creating an async network/database resource such as `aiohttp.ClientSession`, "
+            "`httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, or "
+            "`asyncpg.connect`/`create_pool` outside `async with` without `close()` / "
+            "`aclose()` / `terminate()` or returning/transferring ownership leaks sockets, "
+            "file descriptors, and connection pools across async requests."
+        ),
+        bad_example=(
+            "async def fetch_text(url: str) -> str:\n"
+            "    client = httpx.AsyncClient()\n"
+            "    resp = await client.get(url)\n"
+            "    return resp.text"
+        ),
+        good_example=(
+            "async def fetch_text(url: str) -> str:\n"
+            "    async with httpx.AsyncClient() as client:\n"
+            "        resp = await client.get(url)\n"
+            "        return resp.text"
         ),
     ),
 )

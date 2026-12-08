@@ -7,14 +7,23 @@ import os
 import sys
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from asyncvet import __version__
 from asyncvet.analyzer import analyze_index
-from asyncvet.callgraph import compute_impacted_scope
+from asyncvet.callgraph import (
+    compute_impacted_scope,
+    is_nested_loop_call,
+    resolve_blocking_signature,
+    resolve_project_callees,
+)
 from asyncvet.config import AsyncVetConfig, ConfigError, load_config
+from asyncvet.graph import CallGraphData, build_blocking_graph, render_graph_mermaid
 from asyncvet.indexer import (
+    CallSite,
+    FunctionInfo,
     ProjectIndex,
     discover_python_files,
     index_project,
@@ -22,10 +31,52 @@ from asyncvet.indexer import (
     update_module_in_index,
 )
 from asyncvet.models import Diagnostic, Severity
+from asyncvet.rules import RULE_MAP
+from asyncvet.signatures import OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB hard cap per JSON-RPC frame
 MAX_HEADER_LINES = 64
 MAX_HEADER_LINE_BYTES = 8192
+_MAX_CANCELLED_IDS = 256
+
+
+def _utf8_byte_offset_to_utf16(line_text: str, utf8_byte_offset: int) -> int:
+    if utf8_byte_offset <= 0:
+        return 0
+    if line_text.isascii():
+        return min(utf8_byte_offset, len(line_text))
+    raw = line_text.encode("utf-8")
+    prefix = raw[:utf8_byte_offset].decode("utf-8", errors="ignore")
+    return len(prefix.encode("utf-16-le")) // 2
+
+
+def _utf8_col_to_utf16(line_text: str, utf8_col_1based: int) -> int:
+    """Convert a 1-based UTF-8 byte column (AST `col_offset + 1`) to a 0-based UTF-16 char."""
+    return _utf8_byte_offset_to_utf16(line_text, max(utf8_col_1based - 1, 0))
+
+
+def _utf16_col_to_utf8_col(line_text: str, utf16_col: int) -> int:
+    """Convert a 0-based UTF-16 LSP character offset to a 1-based UTF-8 byte column."""
+    if utf16_col <= 0:
+        return 1
+    if line_text.isascii():
+        return utf16_col + 1
+    u16 = line_text.encode("utf-16-le")
+    prefix = u16[: utf16_col * 2].decode("utf-16-le", errors="ignore")
+    return len(prefix.encode("utf-8")) + 1
+
+
+def _line_for_path(
+    file_path: Path,
+    line_no: int,
+    lines_by_path: dict[Path, tuple[str, ...]] | None,
+) -> str | None:
+    if lines_by_path is None or line_no <= 0:
+        return None
+    lines = lines_by_path.get(file_path.resolve())
+    if lines is not None and line_no <= len(lines):
+        return lines[line_no - 1]
+    return None
 
 
 class LspFramingError(ValueError):
@@ -149,22 +200,37 @@ def _lsp_severity(severity: Severity) -> int:
     return 3
 
 
-def diagnostic_to_lsp(diag: Diagnostic) -> dict[str, Any]:
-    """Convert an `asyncvet` `Diagnostic` to an LSP `Diagnostic` object."""
-    start_line = max(diag.location.line - 1, 0)
-    start_char = max(diag.location.col - 1, 0)
-    end_line = (
-        max(diag.location.end_line - 1, start_line)
-        if diag.location.end_line is not None
-        else start_line
+def diagnostic_to_lsp(
+    diag: Diagnostic,
+    *,
+    lines_by_path: dict[Path, tuple[str, ...]] | None = None,
+) -> dict[str, Any]:
+    """Convert an `asyncvet` `Diagnostic` to an LSP `Diagnostic` object (UTF-16 positions)."""
+    start_line_no = max(diag.location.line, 1)
+    start_line = start_line_no - 1
+    start_line_text = _line_for_path(diag.location.file, start_line_no, lines_by_path)
+    start_byte = max(diag.location.col - 1, 0)
+    start_char = (
+        _utf8_byte_offset_to_utf16(start_line_text, start_byte)
+        if start_line_text is not None
+        else start_byte
     )
-    end_char = (
-        max(diag.location.end_col, start_char + 1)
-        if diag.location.end_col is not None and end_line == start_line
-        else (
-            max(diag.location.end_col, 0) if diag.location.end_col is not None else start_char + 1
+
+    end_line_no = max(diag.location.end_line or start_line_no, start_line_no)
+    end_line = end_line_no - 1
+    end_line_text = _line_for_path(diag.location.file, end_line_no, lines_by_path)
+    if diag.location.end_col is not None:
+        end_byte = max(diag.location.end_col, 0)
+        end_char = (
+            _utf8_byte_offset_to_utf16(end_line_text, end_byte)
+            if end_line_text is not None
+            else end_byte
         )
-    )
+        if end_line == start_line:
+            end_char = max(end_char, start_char + 1)
+    else:
+        end_char = start_char + 1 if end_line == start_line else 0
+
     message = f"{diag.message}\nhelp: {diag.suggestion}" if diag.suggestion else diag.message
     payload: dict[str, Any] = {
         "range": {
@@ -179,13 +245,25 @@ def diagnostic_to_lsp(diag: Diagnostic) -> dict[str, Any]:
     if diag.call_chain:
         related: list[dict[str, Any]] = []
         for hop in diag.call_chain:
-            h_line = max(hop.location.line - 1, 0)
-            h_col = max(hop.location.col - 1, 0)
-            h_end_col = (
-                max(hop.location.end_col, h_col + 1)
-                if hop.location.end_col is not None
-                else h_col + 1
+            h_line_no = max(hop.location.line, 1)
+            h_line = h_line_no - 1
+            h_text = _line_for_path(hop.location.file, h_line_no, lines_by_path)
+            h_start_byte = max(hop.location.col - 1, 0)
+            h_col = (
+                _utf8_byte_offset_to_utf16(h_text, h_start_byte)
+                if h_text is not None
+                else h_start_byte
             )
+            if hop.location.end_col is not None:
+                h_end_byte = max(hop.location.end_col, 0)
+                h_end_raw = (
+                    _utf8_byte_offset_to_utf16(h_text, h_end_byte)
+                    if h_text is not None
+                    else h_end_byte
+                )
+                h_end_col = max(h_end_raw, h_col + 1)
+            else:
+                h_end_col = h_col + 1
             related.append(
                 {
                     "location": {
@@ -225,6 +303,9 @@ class AsyncVetLspServer:
         self._index: ProjectIndex | None = None
         self._open_buffers: dict[Path, str] = {}
         self._published_uris: set[str] = set()
+        self._raw_diags_by_uri: dict[str, list[Diagnostic]] = {}
+        self._cancelled_ids: deque[Any] = deque(maxlen=_MAX_CANCELLED_IDS)
+        self._inlay_offloaded = True
         self._shutdown_requested = False
         self._should_exit = False
         self._exit_code = 0
@@ -312,16 +393,284 @@ class AsyncVetLspServer:
         clear_missing: bool = False,
     ) -> None:
         diags = analyze_index(index, self._config, target_rel_paths=target_rels)
+        lines_by_path: dict[Path, tuple[str, ...]] = {
+            mod.file.resolve(): mod.lines for mod in index.modules.values() if mod.lines
+        }
         by_uri: dict[str, list[dict[str, Any]]] = {}
+        raw_by_uri: dict[str, list[Diagnostic]] = {}
         for diag in diags:
             uri = path_to_uri(diag.location.file)
-            by_uri.setdefault(uri, []).append(diagnostic_to_lsp(diag))
+            by_uri.setdefault(uri, []).append(diagnostic_to_lsp(diag, lines_by_path=lines_by_path))
+            raw_by_uri.setdefault(uri, []).append(diag)
 
         uris_to_emit: set[str] = {path_to_uri(self._root / rel) for rel in target_rels}
         if clear_missing:
             uris_to_emit.update(self._published_uris - set(by_uri.keys()))
         for uri in sorted(uris_to_emit):
+            raw_list = raw_by_uri.get(uri, [])
+            if raw_list:
+                self._raw_diags_by_uri[uri] = raw_list
+            else:
+                self._raw_diags_by_uri.pop(uri, None)
             self._publish(uri, by_uri.get(uri, []))
+
+    def _find_module_for_resolved(self, index: ProjectIndex, resolved: Path) -> Any:
+        for mod in index.modules.values():
+            if mod.file.resolve() == resolved:
+                return mod
+        return None
+
+    def _format_fn_kind(self, fn: FunctionInfo) -> str:
+        if fn.is_async_generator:
+            return "async generator"
+        if fn.is_async_context_manager:
+            return "async context manager"
+        if fn.is_async:
+            return "async def"
+        return "sync def"
+
+    def _is_offload_site(self, call: CallSite) -> bool:
+        if call.is_offloaded:
+            return True
+        extra = frozenset(self._config.offload_functions)
+        for cand in call.resolved_candidates:
+            if cand in OFFLOAD_CALLABLES or cand in extra:
+                return True
+            if cand.rsplit(".", maxsplit=1)[-1] in OFFLOAD_METHOD_NAMES:
+                return True
+        return False
+
+    def _handle_hover(self, params: dict[str, Any]) -> dict[str, Any] | None:
+        doc = params.get("textDocument")
+        pos = params.get("position")
+        if (
+            not isinstance(doc, dict)
+            or not isinstance(doc.get("uri"), str)
+            or not isinstance(pos, dict)
+        ):
+            return None
+        path = uri_to_path(doc["uri"])
+        if path is None or path.suffix != ".py":
+            return None
+        resolved = path.resolve()
+        if not self._is_within_root(resolved):
+            return None
+        index = self._ensure_index()
+        mod = self._find_module_for_resolved(index, resolved)
+        if mod is None:
+            return None
+
+        line_no = int(pos.get("line", 0)) + 1
+        if line_no < 1 or (mod.lines and line_no > len(mod.lines)):
+            return None
+        raw_char = max(int(pos.get("character", 0)), 0)
+        line_text = mod.lines[line_no - 1] if mod.lines and 1 <= line_no <= len(mod.lines) else None
+        col_no = (
+            _utf16_col_to_utf8_col(line_text, raw_char) if line_text is not None else raw_char + 1
+        )
+        canonical_uri = path_to_uri(resolved)
+        diags = [
+            d for d in self._raw_diags_by_uri.get(canonical_uri, ()) if d.location.line == line_no
+        ]
+
+        # Locate matching call site or function definition on line_no.
+        enclosing_fn: FunctionInfo | None = None
+        matched_call: CallSite | None = None
+        best_span = 10**9
+        for fn in mod.functions:
+            if fn.line == line_no:
+                enclosing_fn = fn
+            for call in fn.calls:
+                if call.line == line_no:
+                    end_c = (
+                        call.end_col
+                        if call.end_col is not None
+                        else call.col + len(call.callee_raw)
+                    )
+                    span = abs(end_c - call.col)
+                    if call.col <= col_no <= end_c + 1:
+                        matched_call = call
+                        enclosing_fn = fn
+                        break
+                    if span < best_span:
+                        best_span = span
+                        matched_call = call
+                        enclosing_fn = fn
+
+        if not diags and matched_call is None and enclosing_fn is None:
+            return None
+
+        sections: list[str] = []
+        extra_blk = frozenset(self._config.extra_blocking_calls)
+        safe_calls = frozenset(self._config.safe_calls)
+
+        if matched_call is not None:
+            callees = resolve_project_callees(matched_call, index)
+            blk_sig = resolve_blocking_signature(matched_call, extra_blk, safe_calls)
+            nested_sig = is_nested_loop_call(matched_call, index)
+            diag_chain = next((d for d in diags if d.call_chain), None)
+
+            if callees:
+                sig_lines = ", ".join(
+                    f"`{c.qualname}` (`{self._format_fn_kind(c)}`)" for c in callees[:3]
+                )
+                sections.append(f"**Target**: {sig_lines}")
+            else:
+                sections.append(f"**Call**: `{matched_call.callee_raw}`")
+
+            if diag_chain is not None:
+                chain_str = " -> ".join(h.symbol for h in diag_chain.call_chain)
+                sections.append(
+                    f"**Safety**: Transitively blocking ({len(diag_chain.call_chain)} hops): "
+                    f"`{chain_str}`"
+                )
+            elif blk_sig is not None:
+                matched_name, _ = blk_sig
+                sections.append(f"**Safety**: Blocking sink (`{matched_name}`)")
+            elif nested_sig is not None:
+                sections.append(f"**Safety**: Nested event-loop sink (`{nested_sig}`)")
+            elif self._is_offload_site(matched_call):
+                sections.append("**Safety**: Safe (offloaded)")
+            else:
+                sections.append("**Safety**: Safe (non-blocking)")
+        elif enclosing_fn is not None:
+            sections.append(
+                f"**Symbol**: `{enclosing_fn.qualname}` (`{self._format_fn_kind(enclosing_fn)}`)"
+            )
+            if diags:
+                sections.append("**Safety**: Diagnostic reported on definition")
+            else:
+                sections.append("**Safety**: Safe (non-blocking)")
+
+        for d in diags[:3]:
+            spec = RULE_MAP.get(d.rule_id)
+            rationale = spec.summary if spec is not None else d.message
+            sections.append(f"**{d.rule_id} (`{d.rule_name}`)**: {d.message}\n\n{rationale}")
+            if d.suggestion:
+                sections.append(f"**Suggestion**: {d.suggestion}")
+
+        return {"contents": {"kind": "markdown", "value": "\n\n".join(sections)}}
+
+    def _handle_inlay_hint(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        doc = params.get("textDocument")
+        if not isinstance(doc, dict) or not isinstance(doc.get("uri"), str):
+            return []
+        path = uri_to_path(doc["uri"])
+        if path is None or path.suffix != ".py":
+            return []
+        resolved = path.resolve()
+        if not self._is_within_root(resolved):
+            return []
+        index = self._ensure_index()
+        mod = self._find_module_for_resolved(index, resolved)
+        if mod is None:
+            return []
+
+        rng = params.get("range")
+        start_line = 1
+        end_line = 10**9
+        if isinstance(rng, dict):
+            s = rng.get("start")
+            e = rng.get("end")
+            if isinstance(s, dict):
+                start_line = int(s.get("line", 0)) + 1
+            if isinstance(e, dict):
+                end_line = int(e.get("line", 10**9)) + 1
+
+        hints: list[dict[str, Any]] = []
+        canonical_uri = path_to_uri(resolved)
+        seen_pos: set[tuple[int, int]] = set()
+        for diag in self._raw_diags_by_uri.get(canonical_uri, ()):
+            if diag.rule_id not in {"AV002", "AV004"} or not diag.call_chain:
+                continue
+            d_line = diag.location.line
+            if not (start_line <= d_line <= end_line):
+                continue
+            h_line_no = diag.location.end_line or d_line
+            h_line = h_line_no - 1
+            h_text = mod.lines[h_line] if mod.lines and 0 <= h_line < len(mod.lines) else None
+            if diag.location.end_col is not None:
+                h_byte = max(diag.location.end_col - 1, 0)
+                h_char = (
+                    _utf8_byte_offset_to_utf16(h_text, h_byte) if h_text is not None else h_byte
+                )
+            else:
+                h_char = max(0, diag.location.col + len(diag.call_chain[0].expression))
+            if (h_line, h_char) in seen_pos:
+                continue
+            seen_pos.add((h_line, h_char))
+            hops = len(diag.call_chain)
+            sink = diag.symbol or "blocking"
+            hints.append(
+                {
+                    "position": {"line": h_line, "character": h_char},
+                    "label": f" /* ⚠ blocks via {sink} ({hops} hops) */",
+                    "paddingLeft": True,
+                }
+            )
+
+        if self._inlay_offloaded:
+            for fn in mod.functions:
+                if not fn.is_async:
+                    continue
+                for call in fn.calls:
+                    if not self._is_offload_site(call) or not (start_line <= call.line <= end_line):
+                        continue
+                    h_line_no = call.end_line or call.line
+                    h_line = h_line_no - 1
+                    h_text = (
+                        mod.lines[h_line] if mod.lines and 0 <= h_line < len(mod.lines) else None
+                    )
+                    if call.end_col is not None:
+                        h_byte = max(call.end_col - 1, 0)
+                        h_char = (
+                            _utf8_byte_offset_to_utf16(h_text, h_byte)
+                            if h_text is not None
+                            else h_byte
+                        )
+                    else:
+                        h_char = max(0, call.col + len(call.expression))
+                    if (h_line, h_char) in seen_pos:
+                        continue
+                    seen_pos.add((h_line, h_char))
+                    hints.append(
+                        {
+                            "position": {"line": h_line, "character": h_char},
+                            "label": " /* ✓ offloaded */",
+                            "paddingLeft": True,
+                        }
+                    )
+        return hints
+
+    def _handle_execute_command(self, params: dict[str, Any]) -> tuple[bool, Any]:
+        cmd = params.get("command")
+        if cmd != "asyncvet.blockingGraph":
+            return False, f"Unknown command: {cmd!r}"
+        index = self._ensure_index()
+        graph = build_blocking_graph(index, self._config)
+        args = params.get("arguments")
+        if isinstance(args, list) and args and isinstance(args[0], str):
+            doc_path = uri_to_path(args[0])
+            if doc_path is not None and self._is_within_root(doc_path.resolve()):
+                mod = self._find_module_for_resolved(index, doc_path.resolve())
+                if mod is not None:
+                    mod_prefix = f"{mod.module_name}."
+                    filtered_edges = tuple(
+                        e
+                        for e in graph.edges
+                        if e.source.startswith(mod_prefix) or e.target.startswith(mod_prefix)
+                    )
+                    if filtered_edges:
+                        keep_syms = {sym for e in filtered_edges for sym in (e.source, e.target)}
+                        sub_nodes = tuple(n for n in graph.nodes if n.id in keep_syms)
+                        return True, render_graph_mermaid(
+                            CallGraphData(
+                                nodes=sub_nodes,
+                                edges=filtered_edges,
+                                truncated=graph.truncated,
+                            )
+                        )
+        return True, render_graph_mermaid(graph)
 
     def _handle_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
@@ -334,6 +683,20 @@ class AsyncVetLspServer:
         if not isinstance(method, str):
             if has_id:
                 self._send_error(req_id, -32600, "Invalid JSON-RPC request")
+            return
+
+        if has_id and req_id in self._cancelled_ids:
+            self._cancelled_ids = deque(
+                (cid for cid in self._cancelled_ids if cid != req_id),
+                maxlen=_MAX_CANCELLED_IDS,
+            )
+            self._send_error(req_id, -32800, "RequestCancelled")
+            return
+
+        if method == "$/cancelRequest":
+            cancel_id = params.get("id")
+            if cancel_id is not None and cancel_id not in self._cancelled_ids:
+                self._cancelled_ids.append(cancel_id)
             return
 
         if method == "initialize":
@@ -349,8 +712,14 @@ class AsyncVetLspServer:
                 root_path = Path(params["rootPath"])
             if root_path is not None and root_path.exists():
                 self._root = root_path.resolve()
+            init_opts = params.get("initializationOptions")
+            if isinstance(init_opts, dict):
+                ih_opts = init_opts.get("inlayHints")
+                if isinstance(ih_opts, dict) and ih_opts.get("offloaded") is False:
+                    self._inlay_offloaded = False
             self._load_workspace_config()
             self._index = None
+            self._raw_diags_by_uri.clear()
             self._send_response(
                 req_id,
                 {
@@ -359,11 +728,35 @@ class AsyncVetLspServer:
                             "openClose": True,
                             "change": 1,  # Full document sync
                             "save": {"includeText": True},
-                        }
+                        },
+                        "hoverProvider": True,
+                        "inlayHintProvider": True,
+                        "executeCommandProvider": {
+                            "commands": ["asyncvet.blockingGraph"],
+                        },
                     },
                     "serverInfo": {"name": "asyncvet", "version": __version__},
                 },
             )
+            return
+
+        if method == "textDocument/hover":
+            if has_id:
+                self._send_response(req_id, self._handle_hover(params))
+            return
+
+        if method == "textDocument/inlayHint":
+            if has_id:
+                self._send_response(req_id, self._handle_inlay_hint(params))
+            return
+
+        if method == "workspace/executeCommand":
+            ok, payload = self._handle_execute_command(params)
+            if has_id:
+                if ok:
+                    self._send_response(req_id, payload)
+                else:
+                    self._send_error(req_id, -32602, str(payload))
             return
 
         if method == "shutdown":

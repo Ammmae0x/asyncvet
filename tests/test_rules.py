@@ -205,6 +205,7 @@ async def good(url: str) -> None:
     client = httpx.AsyncClient()
     _factory = lambda: (client := httpx.Client())
     await client.get(url)
+    await client.aclose()
 """
     )
     assert _rule_ids(report) == ["AV001"]

@@ -14,11 +14,13 @@ flowchart LR
     Targets["Python Files / Dirs"] --> Discover["discover_python_files (symlink & size guarded)"]
     Discover --> Indexer["AST & Tokenizer Indexer (read-only)"]
     Indexer --> CallGraph["BFS Call-Graph Engine (max_depth, cycle-safe)"]
-    Indexer --> DirectRules["Intra-Procedural Rules (AV001, AV003, AV005-AV013)"]
+    Indexer --> DirectRules["Intra-Procedural Rules (AV001, AV003, AV005-AV017)"]
     CallGraph --> TransitiveRules["Inter-Procedural Rules (AV002, AV004)"]
     DirectRules --> Filter["Config & Baseline Filter"]
     TransitiveRules --> Filter
-    Filter --> Formatters["Text | JSON | SARIF 2.1.0 | GitHub | GitLab | LSP"]
+    Filter --> Formatters["Text | JSON | SARIF 2.1.0 | GitHub | GitLab | Markdown | HTML | LSP"]
+    Filter --> Fixer["Surgical Auto-Fixer (asyncvet fix)"]
+    Runtime["Runtime Guard & Flight Recorder (loop_guard | asyncvet trace)"] --> TraceOut["Pytest Failures | Perfetto JSON"]
 ```
 
 ---
@@ -30,18 +32,22 @@ flowchart LR
 | `models.py` | Immutable `Severity`, `Category`, `Location`, `CallHop`, `Diagnostic`, `RuleSpec`, `AnalysisReport`, and SHA-256 `compute_fingerprint`. |
 | `signatures.py` | Built-in database of blocking I/O/DNS/subprocess/DB/CPU calls, offload wrappers (`asyncio.to_thread`, `run_in_executor`, `run_in_threadpool`, `sync_to_async`), blocking iterators, sync locks, and nested loop runners. |
 | `config.py` | TOML config discovery (`asyncvet.toml`, `.asyncvet.toml`, `pyproject.toml`) and `tokenize`-based inline suppression parser (`# asyncvet: ignore[...]`, `# noqa: AVxxx`). |
-| `indexer.py` | Read-only `ast.parse` indexer supporting `src/` and flat layouts, `__init__.py` re-exports, relative imports, memoized class/Protocol/ABC hierarchy indexes, FastAPI `Depends` / Litestar `Provide` narrowing, cross-file return types, `@property` resolution, `functools.partial`, offload boundaries, and single-module incremental re-indexing (`update_module_in_index`) for LSP edits. |
-| `cache.py` | Incremental SHA-256-keyed JSON AST/summary cache (`CACHE_SCHEMA_VERSION = "2.3"`) with atomic writes, config-hash invalidation, and a `2s`-racy-mtime-guarded `(file_size, file_mtime_ns)` stat fast path that skips reading unchanged `.py` files. |
-| `callgraph.py` | Reverse-reachability pre-filtered BFS over direct, inherited, and bounded `Protocol`/`ABC` `[impl]` helper edges starting from each `async def` (optionally scoped via `async_rel_filter`), plus reverse-call-graph transitive impact discovery (`compute_impacted_scope`) for `--changed-since` and LSP `didSave`. |
+| `cfg.py` | Lightweight intra-procedural Basic-Block CFG (`BasicBlock`, `ControlFlowGraph`, `build_cfg`) with iterative `elif` flattening, reachability, back-edge detection, `all_paths_terminate`, forward/backward dataflow solvers, exception-edge handling, and `with` / `try ... finally` unwind routing used by `indexer.py` and `analyzer.py`. |
+| `indexer.py` | Read-only `ast.parse` indexer supporting `src/` and flat layouts, `__init__.py` re-exports, relative imports, memoized class/Protocol/ABC hierarchy indexes, pre-gated higher-order callbacks (`arg_callables`/`invoked_param_names`), generic container element-type inference (`list`/`dict`/`set`/`tuple`/`Sequence`/`Mapping`), decorator transparency (`wraps`, `@classmethod`, `@staticmethod`, `@dataclass`, `@overload`), FastAPI `Depends` / Litestar `Provide` narrowing, cross-file return types, `@property` resolution, `functools.partial`, offload boundaries, and single-module incremental re-indexing (`update_module_in_index`) for LSP edits. |
+| `cache.py` | Incremental SHA-256-keyed JSON AST/summary cache (`CACHE_SCHEMA_VERSION = "2.5"`) with atomic writes, sparse optional key omission, config-hash invalidation, and a `2s`-racy-mtime-guarded `(file_size, file_mtime_ns)` stat fast path that skips reading unchanged `.py` files. |
+| `callgraph.py` | Reverse-reachability pre-filtered BFS over direct, inherited, bounded `Protocol`/`ABC` `[impl]`, and higher-order callback edges starting from each `async def` (optionally scoped via `async_rel_filter`), plus reverse-call-graph transitive impact discovery (`compute_impacted_scope`) for `--changed-since` and LSP `didSave`. |
 | `graph.py` | Inter-procedural blocking-chain and bounded full-project call-graph extraction with ASCII, Mermaid, and Graphviz DOT renderers. |
-| `lsp.py` | Zero-dependency JSON-RPC 2.0 `stdio` Language Server (`16 MiB` bounded framing, `file://` URI normalization, persistent in-memory `ProjectIndex`, sub-second incremental `didOpen`/`didChange` single-file analysis, reverse-call-graph `didSave` invalidation, and `SyntaxError`-resilient state). |
-| `rules.py` | Canonical registry of `AV001`–`AV013` metadata, explanations, suppression snippets, and before/after examples. |
-| `analyzer.py` | Runs all 13 static rules against the `ProjectIndex` (`analyze_index`, supporting scoped `target_rel_paths` for incremental LSP publishing), using single-pass scope summaries (`_scan_own_scope_summary`), `AV013` lock-across-await flow analysis, branch-aware `AV005` retention, and CFG-aware `AV007` cancellation analysis, then applies suppressions/baselines and returns sorted diagnostics. |
+| `lsp.py` | Zero-dependency JSON-RPC 2.0 `stdio` Language Server (`16 MiB` bounded framing, `file://` URI normalization, UTF-16 byte/column conversion, persistent in-memory `ProjectIndex`, sub-second incremental `didOpen`/`didChange` single-file analysis, reverse-call-graph `didSave` invalidation, `SyntaxError`-resilient state, `textDocument/hover`, `textDocument/inlayHint`, `workspace/executeCommand` for `asyncvet.blockingGraph`, and bounded `$/cancelRequest`). |
+| `rules.py` | Canonical registry of `AV001`–`AV013`, `AV015`–`AV017` metadata (`AV014` reserved), explanations, suppression snippets, and before/after examples. |
+| `analyzer.py` | Runs all 16 static rules against the `ProjectIndex` (`analyze_index`, supporting scoped `target_rel_paths` for incremental LSP publishing), using single-pass scope summaries (`_scan_own_scope_summary`), lazy per-function CFG construction, CFG-backed `AV013` lock-across-await, `AV015` unawaited coroutine tracking, `AV016` async loop without yield detection, `AV017` unclosed async resource dataflow (with `nonlocal`/`global` escape and alias tracking), branch-aware `AV005` retention, and CFG-aware `AV007` cancellation analysis, then applies suppressions/baselines and returns sorted diagnostics. |
+| `fixer.py` | Surgical format-preserving AST auto-fixer (`TextEdit`, `FileFixResult`, `FixReport`, `apply_text_edits`, `fix_paths`) with UTF-8 byte-to-char span mapping, CRLF/comment/suppression preservation, shadowed-name guards, `ast.parse` pre-write validation, `difflib.unified_diff` previews, and atomic `os.replace` writes. |
 | `baseline.py` | Deterministic JSON baseline writer/reader and ratchet helper tracking both suppressed matches and newly resolved baseline entries. |
-| `formatters.py` | Text (with `cp1252`-safe ASCII fallback), JSON, SARIF 2.1.0 (with `codeFlows` / `threadFlows`), escaped GitHub Actions annotations, GitLab Code Quality JSON, and `--statistics` summaries. |
-| `guard.py` | Thread- and `ContextVar`-scoped runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, `subprocess`, `sqlite3.connect`, `BaseEventLoop.create_task`) using dynamic `_SAVED_ORIGINALS`, context-scoped task-leak tracker, and periodic lag watchdog. |
+| `formatters.py` | Text (with `cp1252`-safe ASCII fallback), JSON, SARIF 2.1.0 (with `codeFlows` / `threadFlows`), escaped GitHub Actions annotations, GitLab Code Quality JSON, PR-ready Markdown tables, standalone XSS-hardened HTML reports, and `--statistics` summaries. |
+| `guard.py` | Thread- and `ContextVar`-scoped runtime stdlib patching (`time.sleep`, `open`, blocking `socket.connect`, synchronous `socket.getaddrinfo`/`gethostbyname`/`gethostbyaddr`, `subprocess`, `sqlite3.connect`, `BaseEventLoop.create_task`) using dynamic `_SAVED_ORIGINALS`, context-scoped task-leak tracker, and periodic lag watchdog. |
+| `profiler.py` | Zero-dependency runtime event-loop stall flight recorder (`EventLoopTracer`, `trace_loop`, `StallEvent`, `HotspotStat`, `TraceReport`) and Chrome DevTools / Perfetto JSON trace exporter. |
+| `_trace_runner.py` | Target script/`-m` subprocess bootstrap executed by `asyncvet trace` with saved/restored `sys.path`, target-dir path insertion, and exception flush handling to attach `EventLoopTracer` to newly created event loops. |
 | `pytest_plugin.py` | `pytest11` entry point registering `--asyncvet` CLI options, `asyncvet` / `no_asyncvet` markers, `asyncvet_guard` fixture, and coroutine test wrappers. |
-| `cli.py` | Argument parser and subcommand dispatch (`check`, `baseline`, `rules`, `explain`, `graph`, `lsp`, `init`, `doctor`). |
+| `cli.py` | Argument parser and subcommand dispatch (`check` including `--fix`/`--diff`, `fix`, `baseline`, `rules`, `explain`, `graph`, `lsp`, `trace`, `init`, `doctor`). |
 
 ---
 
@@ -69,8 +75,9 @@ flowchart LR
    - `discover_python_files` enforces `is_relative_to(resolved_root)` so symlinks escaping the scanned project root are skipped, and tracks resolved directory realpaths (`visited_dirs`) to prevent infinite symlink loops.
    - Files larger than `max_file_size_bytes` (default `2 MiB`) are skipped with a recorded parse warning rather than exhausting memory on generated code.
    - `find_transitive_blocking_calls` tracks a per-query `visited` set and enforces `max_depth` (default `8`) to bound cyclic call graphs in `O(V + E)` time.
-3. **CI Output Safety**: `format_github` escapes `%`, `\r`, `\n`, `:`, and `,` so source expressions cannot inject unintended GitHub Actions workflow commands.
-4. **Zero Third-Party Runtime Dependencies**: Reduces supply-chain attack surface to zero external packages at runtime.
+3. **CI & HTML Output Safety**: `format_github` escapes `%`, `\r`, `\n`, `:`, and `,` so source expressions cannot inject unintended GitHub Actions workflow commands; `format_html` escapes every dynamic path, rule ID, message, snippet, and call-hop field via `html.escape(..., quote=True)` and uses static `dataset.*` DOM event handlers to defend against stored/reflected XSS.
+4. **Atomic Auto-Fix Validation (`fixer.py`)**: Every modified buffer is validated with `ast.parse()` before being written via temporary file + `os.replace()`, skipping shadowed names, inline-suppressed lines, and unsupported dynamic targets.
+5. **Zero Third-Party Runtime Dependencies**: Reduces supply-chain attack surface to zero external packages at runtime.
 
 ---
 
@@ -85,6 +92,6 @@ flowchart LR
 
 ## Versioning, Backward Compatibility & Extensibility
 
-- **Semantic Versioning**: Follows SemVer (`MAJOR.MINOR.PATCH`). Permanent rule IDs (`AV001`–`AV013`) will never be silently reassigned; behavior tightening or deprecations happen across `MINOR` releases with migration notes in `CHANGELOG.md`.
+- **Semantic Versioning**: Follows SemVer (`MAJOR.MINOR.PATCH`). Permanent rule IDs (`AV001`–`AV013`, `AV015`–`AV017`, with `AV014` reserved) will never be silently reassigned; behavior tightening or deprecations happen across `MINOR` releases with migration notes in `CHANGELOG.md`.
 - **Schema Stability**: JSON (`schema_version = "1.0"`), deterministic `.asyncvet-baseline.json` fingerprints, and SARIF 2.1.0 outputs remain backward compatible across `0.1.x` and `1.x`.
 - **Extensibility**: Users can extend blocking signatures (`extra-blocking-calls`), allowlist vetted functions (`safe-calls`), and register custom thread-offload helpers (`offload-functions`) directly in `pyproject.toml` without modifying source code.
