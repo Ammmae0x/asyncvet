@@ -963,6 +963,11 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                             candidates.append(f"{attr_type}.{suffix}")
 
             # 2. Local variable typed or bound via constructor (`client = requests.Session()`)
+            has_local_type = head not in {"self", "cls"} and (
+                head in self.fn_info.local_type_union
+                or head in self.fn_info.local_types
+                or head in self.module.module_var_types
+            )
             if head in self.fn_info.local_type_union:
                 suffix = ".".join(parts[1:])
                 for var_type in self.fn_info.local_type_union[head]:
@@ -975,13 +980,17 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 candidates.append(f"{var_type}.{'.'.join(parts[1:])}")
 
             # 3. Imported module or symbol (`requests.get`, `httpx.Client.get`)
-            if head in self.module.imports:
+            is_locally_bound = head not in {"self", "cls"} and (
+                head in self.fn_info.local_type_union or head in self.fn_info.local_types
+            )
+            if head in self.module.imports and not is_locally_bound:
                 base = self.module.imports[head]
                 candidates.append(".".join([base, *parts[1:]]))
 
             # 4. Fallback project-local dotted name
             candidates.append(f"{self.module.module_name}.{raw}")
-            candidates.append(raw)
+            if not has_local_type:
+                candidates.append(raw)
 
         # Deduplicate preserving order.
         return tuple(dict.fromkeys(candidates))
@@ -1662,7 +1671,11 @@ def _refresh_cached_module_bindings(mod: ModuleInfo, index: ProjectIndex) -> Non
                     if cand not in cands:
                         cands.insert(0, cand)
             raw_head = call.callee_raw.split(".", maxsplit=1)[0]
-            if raw_head in mod.imports:
+            if (
+                raw_head in mod.imports
+                and raw_head not in fn.local_types
+                and raw_head not in fn.local_type_union
+            ):
                 base = mod.imports[raw_head]
                 tail = call.callee_raw.split(".", maxsplit=1)[1] if "." in call.callee_raw else ""
                 imp_cand = f"{base}.{tail}" if tail else base

@@ -355,3 +355,26 @@ async def run_proto(store: StoreProto) -> None:
     assert [(d.rule_id, d.symbol) for d in report.diagnostics] == [
         ("AV002", "time.sleep"),
     ]
+
+
+def test_typed_local_variable_named_requests_does_not_match_requests_library(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "compaction.py").write_text(
+        """
+class CompactionRequests:
+    def request(self, reason: str) -> None:
+        self._last = reason
+
+def enqueue_compaction(store: dict[str, CompactionRequests]) -> None:
+    requests: CompactionRequests | None = store.get("k")
+    if requests is not None:
+        requests.request("threshold")
+
+async def handler(store: dict[str, CompactionRequests]) -> None:
+    enqueue_compaction(store)
+""",
+        encoding="utf-8",
+    )
+    report = analyze_paths([tmp_path], root=tmp_path)
+    assert report.diagnostics == ()

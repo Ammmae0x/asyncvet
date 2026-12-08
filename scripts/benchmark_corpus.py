@@ -15,9 +15,19 @@ from asyncvet.analyzer import analyze_paths
 from asyncvet.config import AsyncVetConfig
 
 
-def _discover_default_corpus() -> list[tuple[str, Path, Path]]:
-    corpus_root = Path(tempfile.gettempdir()) / "asyncvet-corpus-v020"
+def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, Path, Path]]:
+    corpus_root = (
+        corpus_dir
+        if corpus_dir is not None
+        else Path(tempfile.gettempdir()) / "asyncvet-corpus-v030"
+    )
     mcp_root = corpus_root / "mcp-python-sdk"
+    pydantic_root = corpus_root / "pydantic-ai"
+    pydantic_pkg = (
+        pydantic_root / "pydantic_ai_slim" / "pydantic_ai"
+        if (pydantic_root / "pydantic_ai_slim" / "pydantic_ai").is_dir()
+        else pydantic_root / "pydantic_ai"
+    )
     candidates = [
         ("starlette (pkg)", corpus_root / "starlette" / "starlette", corpus_root / "starlette"),
         ("httpx (pkg)", corpus_root / "httpx" / "httpx", corpus_root / "httpx"),
@@ -33,6 +43,8 @@ def _discover_default_corpus() -> list[tuple[str, Path, Path]]:
         ("uvicorn (pkg)", corpus_root / "uvicorn" / "uvicorn", corpus_root / "uvicorn"),
         ("aiohttp (pkg)", corpus_root / "aiohttp" / "aiohttp", corpus_root / "aiohttp"),
         ("anyio (pkg)", corpus_root / "anyio" / "src" / "anyio", corpus_root / "anyio"),
+        ("litestar (pkg)", corpus_root / "litestar" / "litestar", corpus_root / "litestar"),
+        ("pydantic-ai (pkg)", pydantic_pkg, pydantic_root),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
 
@@ -143,7 +155,13 @@ def main() -> int:
         type=Path,
         action="append",
         default=None,
-        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v020 or repo).",
+        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v030 or repo).",
+    )
+    parser.add_argument(
+        "--corpus-dir",
+        type=Path,
+        default=None,
+        help="Directory holding shallow clones of the 10 validation repositories.",
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--json", action="store_true")
@@ -153,7 +171,7 @@ def main() -> int:
     if args.path:
         entries = [(p.name, p.resolve(), p.resolve()) for p in args.path if p.exists()]
     else:
-        entries = _discover_default_corpus()
+        entries = _discover_default_corpus(args.corpus_dir)
         if not entries:
             repo_root = Path(__file__).resolve().parent.parent
             entries = [("asyncvet (self)", repo_root, repo_root)]
