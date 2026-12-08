@@ -65,6 +65,7 @@ class AsyncVetConfig:
     max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
     cache_dir: str = ".asyncvet_cache"
     use_cache: bool = False
+    jobs: int | str = 1
 
     def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
         """Return True if *rule_id* is active for *rel_posix_path*."""
@@ -193,6 +194,7 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "offload-functions",
         "max-file-size-bytes",
         "cache-dir",
+        "jobs",
     }
 )
 
@@ -238,6 +240,33 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
     if not isinstance(cache_dir_raw, str) or not cache_dir_raw.strip():
         raise ConfigError("Configuration key 'cache-dir' must be a non-empty string.")
 
+    jobs_raw = raw.get("jobs", 1)
+    jobs: int | str
+    if isinstance(jobs_raw, bool):
+        raise ConfigError(
+            "Configuration key 'jobs' must be a positive integer or 'auto' (booleans are invalid)."
+        )
+    if isinstance(jobs_raw, int):
+        if jobs_raw < 1:
+            raise ConfigError("Configuration key 'jobs' must be a positive integer or 'auto'.")
+        jobs = jobs_raw
+    elif isinstance(jobs_raw, str):
+        cleaned_jobs = jobs_raw.strip()
+        if cleaned_jobs.lower() == "auto":
+            jobs = "auto"
+        else:
+            try:
+                parsed_jobs = int(cleaned_jobs)
+            except ValueError as exc:
+                raise ConfigError(
+                    "Configuration key 'jobs' must be a positive integer or 'auto'."
+                ) from exc
+            if parsed_jobs < 1:
+                raise ConfigError("Configuration key 'jobs' must be a positive integer or 'auto'.")
+            jobs = parsed_jobs
+    else:
+        raise ConfigError("Configuration key 'jobs' must be a positive integer or 'auto'.")
+
     return AsyncVetConfig(
         include=_as_str_tuple(raw.get("include"), "include"),
         exclude=exclude,
@@ -251,6 +280,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         offload_functions=_as_str_tuple(raw.get("offload-functions"), "offload-functions"),
         max_file_size_bytes=max_size_raw,
         cache_dir=cache_dir_raw.strip(),
+        jobs=jobs,
     )
 
 

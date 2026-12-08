@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,12 @@ from asyncvet.cache import (
     write_cached_payload,
 )
 from asyncvet.cfg import build_cfg
-from asyncvet.config import AsyncVetConfig, LineSuppressions, parse_inline_suppressions
+from asyncvet.config import (
+    AsyncVetConfig,
+    LineSuppressions,
+    load_config,
+    parse_inline_suppressions,
+)
 from asyncvet.models import RawIntraDiagnostic
 from asyncvet.signatures import ASYNC_CM_DECORATORS, OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
 
@@ -1888,9 +1894,29 @@ def index_project(
     config: AsyncVetConfig,
     *,
     source_overrides: dict[Path, str] | None = None,
+    jobs: int | str | None = None,
+    _allow_parallel: bool = True,
 ) -> ProjectIndex:
     """Parse and index all *files* safely without executing or importing target code."""
     import asyncvet
+
+    if _allow_parallel:
+        from asyncvet.parallel import (
+            PARALLEL_MIN_FILES,
+            index_project_parallel,
+            resolve_job_count,
+        )
+
+        requested_jobs = config.jobs if jobs is None else jobs
+        effective_jobs = resolve_job_count(requested_jobs)
+        if effective_jobs > 1 and len(files) >= PARALLEL_MIN_FILES:
+            return index_project_parallel(
+                files,
+                root,
+                config,
+                jobs=requested_jobs,
+                source_overrides=source_overrides,
+            )
 
     index = ProjectIndex(root=root.resolve())
     extra_offloads = frozenset(config.offload_functions)
@@ -2055,6 +2081,35 @@ def index_project(
             ).collect()
 
     return index
+
+
+def index_paths(
+    targets: Sequence[Path],
+    *,
+    config: AsyncVetConfig | None = None,
+    root: Path | None = None,
+    jobs: int | str | None = None,
+    source_overrides: dict[Path, str] | None = None,
+) -> ProjectIndex:
+    """Discover and index Python files under *targets* (optionally in parallel via *jobs*)."""
+    resolved_targets = tuple(t.resolve() for t in targets) if targets else (Path.cwd().resolve(),)
+    if root is not None:
+        project_root = root.resolve()
+    elif len(resolved_targets) == 1:
+        first = resolved_targets[0]
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    active_config = config if config is not None else load_config(project_root)
+    files = discover_python_files(resolved_targets, project_root, active_config)
+    return index_project(
+        files,
+        project_root,
+        active_config,
+        source_overrides=source_overrides,
+        jobs=jobs,
+    )
 
 
 def save_module_to_cache(

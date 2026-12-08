@@ -20,7 +20,9 @@ Scans Python files or directories and prints diagnostics.
 - `--cache-dir PATH`: Override the incremental JSON cache directory (default `.asyncvet_cache`) and enable caching.
 - `--no-cache`: Bypass and do not read/write the incremental JSON cache for this run.
 - `--strict-parse`: Exit with code `2` if any target file fails UTF-8 decoding or AST parsing.
+- `-j, --jobs {auto|INT}`: Worker count for multi-core cold indexing (`default: 1`; uses `ProcessPoolExecutor` automatically when `jobs > 1` and target file count `>= 48`, falling back to single-process on smaller repos or restricted sandboxes).
 - `--fix`: Apply semantics-safe, format-preserving auto-fixes before reporting remaining diagnostics.
+- `--unsafe-fixes`: Also apply unsafe auto-fix recipes (`AV001` `asyncio.to_thread`, `AV017` `async with`) when `--fix` or `--diff` is active.
 - `--diff`: Print unified diffs for computed auto-fixes (implies dry-run when used without `--fix`).
 
 **Exit Codes**:
@@ -30,26 +32,36 @@ Scans Python files or directories and prints diagnostics.
 
 ### `asyncvet fix [PATHS...] [OPTIONS]`
 
-Applies semantics-safe, format-preserving auto-fixes (preserving CRLF/LF line endings, comments, and suppression comments, skipping shadowed bindings, and validating every edit with `ast.parse` prior to atomic `os.replace`).
+Applies format-preserving auto-fixes (`SAFE`-only by default; pass `--unsafe-fixes` to include `UNSAFE` recipes). Preserves CRLF/LF line endings, comments, and suppression comments, skips shadowed bindings, and validates every edit with `ast.parse` prior to atomic `os.replace`.
 
 - `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
 - `--select AV001,AV011`: Comma-separated allowlist of rule IDs.
 - `--ignore AV007`: Comma-separated rule IDs to ignore.
-- `--dry-run`: Compute safe auto-fixes without modifying any files on disk.
+- `--dry-run`: Compute auto-fixes without modifying any files on disk.
+- `--unsafe-fixes`: Also apply unsafe recipes (`AV001` `asyncio.to_thread`, `AV017` `async with`).
+- `-j, --jobs {auto|INT}`: Worker count for multi-core cold indexing.
 - `--diff`: Print unified diffs for computed fixes.
 - `--json`: Output structured JSON fix report.
 
-### `asyncvet baseline [PATHS...] [-o .asyncvet-baseline.json]`
+### `asyncvet compare <BEFORE_JSON> <AFTER_JSON> [OPTIONS]`
+
+Compares two `asyncvet check --format json` reports using structural fingerprint multiset matching (resilient to unrelated line shifts) to partition diagnostics into `introduced` (regressions), `resolved` (fixes), and `persisting`.
+
+- `--format {text,markdown,json,html}`: Diff report output format (default `text`).
+- `--output PATH`: Write rendered diff report to a file instead of stdout.
+- `--fail-on-regression`: Exit with code `1` if one or more new diagnostics were introduced in `AFTER_JSON`.
+
+### `asyncvet baseline [PATHS...] [-o .asyncvet-baseline.json] [-j JOBS]`
 
 Generates a deterministic, sorted JSON baseline of current findings.
 
 ### `asyncvet rules`
 
-Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV017`) with severity and one-line summary.
+Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV019`) with severity and one-line summary.
 
 ### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV017`). Exits `2` listing all valid rule IDs on unknown input.
+Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV019`). Exits `2` listing all valid rule IDs on unknown input.
 
 ### `asyncvet graph [PATHS...] [OPTIONS]`
 
@@ -61,6 +73,7 @@ Visualizes inter-procedural blocking chains (or bounded project call graphs) in 
 - `--max-depth INT`: Maximum call-graph depth (default `8`, range `0..64`).
 - `--output PATH`: Write rendered graph to a file instead of stdout.
 - `--cache-dir PATH` / `--no-cache`: Control incremental JSON cache usage.
+- `-j, --jobs {auto|INT}`: Worker count for multi-core cold indexing.
 
 ### `asyncvet lsp [--config PATH] [--debug]`
 
@@ -92,7 +105,7 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 
 ---
 
-## Rule Reference (`AV001`–`AV013`, `AV015`–`AV017`)
+## Rule Reference (`AV001`–`AV013`, `AV015`–`AV019`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -110,6 +123,8 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 - **`AV015` (`unawaited-coroutine`, error)**: Coroutine object bound to a variable, stored on `self` or in a local container, or discarded without being awaited, passed to `create_task`/`ensure_future`/`gather`/`wait`/`TaskGroup`, or returned ([docs/rules/AV015.md](rules/AV015.md)).
 - **`AV016` (`async-loop-without-yield`, warning)**: Unbounded `while` loop in an `async def` whose body contains no `await`, `async for`, `async with`, or `yield` across any path, starving the event loop ([docs/rules/AV016.md](rules/AV016.md)).
 - **`AV017` (`unclosed-async-resource`, warning)**: Known async client/session/connection constructor (`aiohttp.ClientSession`, `httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, `asyncpg.connect`/`create_pool`) created inside `async def` without `async with`, guaranteed `.close()`/`.aclose()` cleanup, or ownership transfer ([docs/rules/AV017.md](rules/AV017.md)).
+- **`AV018` (`shared-state-race-across-await`, warning)**: `self.<attr>` read or membership-checked before an `await` without an enclosing async lock and subsequently mutated using that stale state or via `self.<attr> <op>= await ...` ([docs/rules/AV018.md](rules/AV018.md)).
+- **`AV019` (`unclosed-async-generator`, warning)**: Locally created async generator manually stepped via `anext()` / `__anext__()` / `asend()` without `contextlib.aclosing()`, guaranteed `await gen.aclose()`, or ownership transfer ([docs/rules/AV019.md](rules/AV019.md)).
 
 ---
 
@@ -141,6 +156,13 @@ Exported directly from `asyncvet`:
 - `trace_loop(threshold_ms=50.0, sample_interval_ms=10.0)`: Async context manager yielding an active `EventLoopTracer`.
 - `TraceReport`, `StallEvent`, `HotspotStat`: Immutable report dataclasses (`TraceReport.to_dict()`, `write_trace_json(report, path)`).
 
+### ASGI 3.0 Event-Loop Guard Middleware (`asyncvet.middleware`)
+
+Exported directly from `asyncvet` (zero third-party runtime dependencies; see [docs/ASGI_MIDDLEWARE.md](ASGI_MIDDLEWARE.md)):
+
+- `AsyncVetASGIMiddleware(app, *, threshold_ms=50.0, sample_interval_ms=10.0, inject_headers=True, server_timing=True, lag_header_name="x-asyncvet-loop-lag-ms", on_stall=None, enabled=True, exclude_paths=(), max_recent_stalls=100)`: Pure ASGI 3.0 wrapper compatible with FastAPI, Starlette, Litestar, Quart, Hypercorn, and Uvicorn.
+- `RequestStallReport`, `ASGIStats`: Immutable stall and bounded ring-buffer telemetry snapshots (`stats()`, `close()`, `aclose()`).
+
 ### Pytest Plugin Options & Markers
 
 - `--asyncvet`: Enable guard for all async tests.
@@ -155,5 +177,5 @@ Exported directly from `asyncvet`:
 
 ## Configuration & Known Limitations
 
-- Both `asyncvet.toml` / `.asyncvet.toml` and `[tool.asyncvet]` validate keys strictly (including `cache-dir`); unknown keys raise `ConfigError` (exit code `2`).
+- Both `asyncvet.toml` / `.asyncvet.toml` and `[tool.asyncvet]` validate keys strictly (including `cache-dir` and `jobs`); unknown keys raise `ConfigError` (exit code `2`).
 - Static AST analysis does not trace third-party `site-packages`, unannotated metaclass / computed `getattr()` calls, or dynamic `asyncio.Task.cancelling()` state checks. Annotated `Protocol`, `ABC`, FastAPI `Depends`, Litestar `Provide` dispatch (up to `MAX_DISPATCH_FANOUT = 8`), and inter-procedural `-> NoReturn` / `typing.Never` exception helpers are resolved across project modules. See [docs/REAL_WORLD_VALIDATION.md](REAL_WORLD_VALIDATION.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for measured precision and explicit boundaries.

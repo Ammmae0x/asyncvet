@@ -53,7 +53,16 @@ from asyncvet.graph import (
 from asyncvet.indexer import discover_python_files, index_project
 from asyncvet.lsp import run_lsp_server
 from asyncvet.models import Severity
+from asyncvet.parallel import resolve_job_count
 from asyncvet.profiler import HotspotStat, StallEvent, TraceReport, write_trace_json
+from asyncvet.report_diff import (
+    CompareError,
+    compare_report_files,
+    format_compare_html,
+    format_compare_json,
+    format_compare_markdown,
+    format_compare_text,
+)
 from asyncvet.rules import RULES, get_rule
 
 
@@ -163,14 +172,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exit with code 2 if any Python file fails UTF-8 decoding or AST parsing.",
     )
     check_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
+    )
+    check_p.add_argument(
         "--fix",
         action="store_true",
         help="Apply safe, format-preserving auto-fixes before reporting remaining issues.",
     )
     check_p.add_argument(
+        "--unsafe-fixes",
+        action="store_true",
+        help=(
+            "Also apply unsafe auto-fix recipes (e.g. AV001 asyncio.to_thread, AV017 async with) "
+            "when --fix or --diff is active."
+        ),
+    )
+    check_p.add_argument(
         "--diff",
         action="store_true",
-        help="Print unified diffs for safe auto-fixes (implies dry-run when used without --fix).",
+        help="Print unified diffs for auto-fixes (implies dry-run when used without --fix).",
     )
 
     # baseline
@@ -196,6 +220,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(".asyncvet-baseline.json"),
         help="Baseline output path (default: .asyncvet-baseline.json).",
+    )
+    base_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
     )
 
     # rules
@@ -305,6 +336,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable incremental JSON cache and force fresh AST parsing.",
     )
+    graph_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
+    )
 
     # lsp
     lsp_p = subparsers.add_parser(
@@ -387,7 +425,19 @@ def _build_parser() -> argparse.ArgumentParser:
     fix_p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Compute safe auto-fixes without modifying any files on disk.",
+        help="Compute auto-fixes without modifying any files on disk.",
+    )
+    fix_p.add_argument(
+        "--unsafe-fixes",
+        action="store_true",
+        help="Also apply unsafe auto-fix recipes (e.g. AV001 asyncio.to_thread, AV017 async with).",
+    )
+    fix_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
     )
     fix_p.add_argument(
         "--diff",
@@ -398,6 +448,39 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Output structured JSON fix report.",
+    )
+
+    # compare
+    cmp_p = subparsers.add_parser(
+        "compare",
+        help="Compare two `asyncvet check --format json` reports for regressions and fixes.",
+    )
+    cmp_p.add_argument(
+        "before",
+        type=Path,
+        help="Path to the baseline/before JSON report.",
+    )
+    cmp_p.add_argument(
+        "after",
+        type=Path,
+        help="Path to the current/after JSON report.",
+    )
+    cmp_p.add_argument(
+        "--format",
+        choices=("text", "markdown", "json", "html"),
+        default="text",
+        help="Output format for comparison report (default: text).",
+    )
+    cmp_p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write formatted comparison report to a file instead of stdout.",
+    )
+    cmp_p.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 1 if any new diagnostics were introduced in `after`.",
     )
 
     return parser
@@ -438,6 +521,19 @@ def _merge_cli_overrides(
     if getattr(args, "no_cache", False):
         use_cache = False
 
+    jobs: int | str = config.jobs
+    raw_jobs = getattr(args, "jobs", None)
+    if raw_jobs is not None:
+        try:
+            parsed_jobs = resolve_job_count(raw_jobs)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid --jobs value {raw_jobs!r}: {exc}") from exc
+        jobs = (
+            "auto"
+            if isinstance(raw_jobs, str) and raw_jobs.strip().lower() == "auto"
+            else parsed_jobs
+        )
+
     return AsyncVetConfig(
         include=config.include,
         exclude=config.exclude,
@@ -452,6 +548,7 @@ def _merge_cli_overrides(
         max_file_size_bytes=config.max_file_size_bytes,
         cache_dir=cache_dir,
         use_cache=use_cache,
+        jobs=jobs,
     )
 
 
@@ -578,6 +675,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     apply_fix = bool(getattr(args, "fix", False))
     show_diff = bool(getattr(args, "diff", False))
+    include_unsafe = bool(getattr(args, "unsafe_fixes", False))
     fix_report = None
     if apply_fix or show_diff:
         fix_report = fix_paths(
@@ -585,6 +683,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             config=config,
             root=project_root,
             dry_run=(not apply_fix),
+            include_unsafe=include_unsafe,
         )
         if show_diff:
             for res in fix_report.file_results:
@@ -698,6 +797,7 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
     if resolved is None:
         return 2
     targets, config = resolved
+    config = _merge_cli_overrides(config, args, default_use_cache=False)
     report = analyze_paths(targets, config=config)
     count = write_baseline(args.output, report.diagnostics, root=report.root)
     print(f"Wrote {count} baseline entry(s) to {args.output}")
@@ -1003,6 +1103,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         config=config,
         root=project_root,
         dry_run=bool(args.dry_run),
+        include_unsafe=bool(getattr(args, "unsafe_fixes", False)),
     )
     remaining_report = analyze_paths(targets, config=config, root=project_root)
 
@@ -1022,6 +1123,28 @@ def _cmd_fix(args: argparse.Namespace) -> int:
             f"{fix_report.files_modified} file(s); "
             f"{len(remaining_report.diagnostics)} remaining."
         )
+    return 0
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    diff = compare_report_files(args.before, args.after)
+    if args.format == "markdown":
+        rendered = format_compare_markdown(diff)
+    elif args.format == "json":
+        rendered = format_compare_json(diff)
+    elif args.format == "html":
+        rendered = format_compare_html(diff)
+    else:
+        rendered = format_compare_text(diff)
+
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    elif rendered:
+        print(rendered)
+
+    if args.fail_on_regression and diff.has_regressions:
+        return 1
     return 0
 
 
@@ -1050,7 +1173,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_trace(args)
         if args.command == "fix":
             return _cmd_fix(args)
-    except (ConfigError, BaselineError, OSError) as exc:
+        if args.command == "compare":
+            return _cmd_compare(args)
+    except (ConfigError, BaselineError, CompareError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 2

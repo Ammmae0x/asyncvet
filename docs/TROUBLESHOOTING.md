@@ -73,12 +73,37 @@ Open `stall-trace.json` in Chrome (`chrome://tracing`) or Perfetto (`https://ui.
 
 `AV017` flags known async network/database resources (`aiohttp.ClientSession`, `httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, `asyncpg.connect`/`create_pool`) created in an `async def` when control flow can exit or overwrite the binding without `async with`, explicit `await resource.close()` / `aclose()`, or ownership escape (`return`, `self.*`, `nonlocal`/`global` assignment). Prefer `async with ... as client:` or `try: ... finally: await client.aclose()`. For intentional unclosed-resource fixtures in test suites, annotate `# asyncvet: ignore[AV017]`.
 
-## Surgical Auto-Fixes (`asyncvet fix`)
+## Surgical Auto-Fixes (`asyncvet fix` & `--unsafe-fixes`)
 
 Preview proposed edits without modifying files first using:
 
 ```bash
 asyncvet fix src/ --dry-run --diff
+# Opt into UNSAFE recipes (AV001 asyncio.to_thread, AV017 async with):
+asyncvet fix src/ --unsafe-fixes --dry-run --diff
 ```
 
-If an expected transform is skipped automatically, check whether `# asyncvet: ignore[...]` / `# noqa: AV...` suppresses that line or whether a local variable/parameter shadows `asyncio`. All rewrites preserve existing CRLF/LF newlines and inline comments and are validated with `ast.parse()` before atomic replacement.
+By default `asyncvet fix` and `asyncvet check --fix` apply strictly `SAFE` transforms (`AV001` `time.sleep` -> `await asyncio.sleep`, `AV011`, `AV015`, trivial `AV007`, and `AV019` `contextlib.aclosing` wrapping). Pass `--unsafe-fixes` explicitly to enable behavior-changing transforms such as `AV001` `asyncio.to_thread(...)` offloading and `AV017` `async with` wrapping. If an expected transform is skipped automatically, check whether `# asyncvet: ignore[...]` / `# noqa: AV...` suppresses that line or whether a local variable/parameter shadows `asyncio` or `aclosing`. All rewrites preserve existing CRLF/LF newlines and inline comments and are validated with `ast.parse()` before atomic replacement.
+
+## Parallel Cold Indexing (`--jobs`) & Restricted Sandboxes
+
+Pass `--jobs auto` (`-j auto`) or configure `jobs = "auto"` in `pyproject.toml` / `asyncvet.toml` to parallelize cold multi-file indexing across CPU cores. Projects with fewer than `48` files automatically stay single-process to avoid spawn overhead. In restricted container sandboxes where `ProcessPoolExecutor` cannot create shared pipes/semaphores (`OSError` / `PermissionError`), `asyncvet` falls back transparently to sequential indexing with identical diagnostic output.
+
+## Handling `AV018` (`shared-state-race-across-await`) & `AV019` (`unclosed-async-generator`)
+
+- **`AV018`**: Flags reading `self.<attr>` (or checking `k in self._cache`) before an `await` without an enclosing async lock (`asyncio.Lock`, `anyio.Lock`, `trio.Lock`, `Semaphore`) and writing back using that stale value afterward, or `self.<attr> += await ...`. Simple state transitions (`self.state = "ready"` after `await`) and single-assignment lazy initialization (`if self._client is None: self._client = await create()`) are intentionally excluded. Guard shared read-modify-write sequences with `async with self._lock:`.
+- **`AV019`**: Flags locally created async generators manually stepped with `await anext(gen)` / `await gen.__anext__()` / `await gen.asend(...)` without `async with contextlib.aclosing(gen):`, guaranteed `await gen.aclose()` cleanup, or ownership escape (`return`/`yield`/attribute storage). Normal `async for` loops and function parameters are never flagged.
+
+## Comparing CI Reports (`asyncvet compare`)
+
+Compare two `asyncvet check --format json` snapshots in pull requests without noise from unrelated line shifts:
+
+```bash
+asyncvet compare before.json after.json --format markdown --fail-on-regression
+```
+
+If `compare` exits with code `2`, verify both inputs are valid UTF-8 JSON files produced by `asyncvet check --format json`.
+
+## Production Event-Loop Lag Monitoring (`AsyncVetASGIMiddleware`)
+
+`AsyncVetASGIMiddleware` measures actual event-loop scheduling lag (never penalizing pure async `await` wall time or `asyncio.to_thread` work). To avoid telemetry overhead on health probes, pass `exclude_paths=("/healthz", "/metrics")`. See [docs/ASGI_MIDDLEWARE.md](ASGI_MIDDLEWARE.md) for FastAPI, Starlette, Litestar, and raw ASGI integration details.

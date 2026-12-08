@@ -1,4 +1,4 @@
-"""Main static analysis pipeline running rules `AV001`-`AV013` and `AV015`-`AV017`."""
+"""Main static analysis pipeline running rules `AV001`-`AV013` and `AV015`-`AV019`."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from asyncvet.cfg import (
     solve_forward_dataflow,
 )
 from asyncvet.config import AsyncVetConfig, load_config
+from asyncvet.dataflow import collect_v050_raw_diagnostics, has_v050_cfg_hints
 from asyncvet.indexer import (
     CallSite,
     FunctionInfo,
@@ -56,6 +57,7 @@ def analyze_paths(
     config: AsyncVetConfig | None = None,
     root: Path | None = None,
     source_overrides: dict[Path, str] | None = None,
+    jobs: int | str | None = None,
 ) -> AnalysisReport:
     """Analyze Python files and directories under *targets* and return `AnalysisReport`."""
     started = time.perf_counter()
@@ -91,6 +93,7 @@ def analyze_paths(
         project_root,
         active_config,
         source_overrides=source_overrides,
+        jobs=jobs,
     )
 
     diagnostics = _run_all_rules(index, active_config)
@@ -225,16 +228,17 @@ def analyze_index(
                 for v in mod.imports.values()
             )
             for fn in mod.functions:
-                if not fn.is_async or fn.node is None:
+                if not fn.is_async or not isinstance(fn.node, ast.AsyncFunctionDef):
                     continue
+                fn_node = fn.node
                 fn_cfg: ControlFlowGraph | None = None
 
                 def _get_cfg(
-                    fn_node: ast.FunctionDef | ast.AsyncFunctionDef = fn.node,
+                    target_node: ast.FunctionDef | ast.AsyncFunctionDef = fn_node,
                 ) -> ControlFlowGraph:
                     nonlocal fn_cfg
                     if fn_cfg is None:
-                        fn_cfg = build_cfg(fn_node)
+                        fn_cfg = build_cfg(target_node)
                     return fn_cfg
 
                 (
@@ -315,6 +319,23 @@ def analyze_index(
                         get_cfg=_get_cfg,
                         occ_tracker=occ_tracker,
                         raw_sink=raw_intra,
+                    )
+                has_av018_hint, has_av019_hint = has_v050_cfg_hints(
+                    fn_node,
+                    scope_nodes=scope_nodes,
+                    has_async_suspension=has_async_suspension,
+                )
+                if has_av018_hint or has_av019_hint:
+                    raw_intra.extend(
+                        collect_v050_raw_diagnostics(
+                            fn_node,
+                            fn,
+                            _get_cfg(),
+                            mod,
+                            index,
+                            mod.rel_posix,
+                            hints=(has_av018_hint, has_av019_hint),
+                        )
                     )
             mod.cached_intra_diagnostics = raw_intra
 

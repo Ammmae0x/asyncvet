@@ -75,8 +75,8 @@ def test_cli_doctor_text_json_and_invalid_config(
     payload = json.loads(capsys.readouterr().out)
     assert payload["asyncvet_version"] == __version__
     assert payload["config_valid"] is True
-    assert payload["rules"]["total"] == 16
-    assert payload["rules"]["enabled"] == 15
+    assert payload["rules"]["total"] == 18
+    assert payload["rules"]["enabled"] == 17
     assert isinstance(payload["pytest11_plugin"], dict)
     assert "hints" in payload
 
@@ -270,3 +270,144 @@ def test_cli_format_markdown_and_html(tmp_path: Path, capsys: pytest.CaptureFixt
     html_text = html_out.read_text(encoding="utf-8")
     assert html_text.lstrip().startswith("<!DOCTYPE html>")
     assert "AV001" in html_text
+
+
+def test_cli_compare_subcommand_all_formats_and_regression_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app = tmp_path / "svc.py"
+    before_json = tmp_path / "before.json"
+    after_json = tmp_path / "after.json"
+
+    app.write_text(
+        "import time\nasync def f() -> None:\n    time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    assert (
+        main(["check", "--no-cache", str(app), "--format", "json", "--output", str(before_json)])
+        == 1
+    )
+
+    # Add a second blocking bug -> 1 persisting + 1 introduced
+    app.write_text(
+        "import time, requests\n"
+        "async def f() -> None:\n"
+        "    time.sleep(0.1)\n"
+        "    requests.get('https://example.com', timeout=5)\n",
+        encoding="utf-8",
+    )
+    assert (
+        main(["check", "--no-cache", str(app), "--format", "json", "--output", str(after_json)])
+        == 1
+    )
+
+    capsys.readouterr()
+    assert main(["compare", str(before_json), str(after_json), "--fail-on-regression"]) == 1
+    txt = capsys.readouterr().out
+    assert "+1" in txt and "introduced" in txt
+
+    capsys.readouterr()
+    assert main(["compare", str(before_json), str(after_json), "--format", "markdown"]) == 0
+    md = capsys.readouterr().out
+    assert "new async regression" in md.lower()
+
+    capsys.readouterr()
+    assert main(["compare", str(before_json), str(after_json), "--format", "json"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["summary"]["introduced"] == 1
+    assert parsed["summary"]["persisting"] == 1
+    assert parsed["summary"]["resolved"] == 0
+
+    html_out = tmp_path / "diff.html"
+    assert (
+        main(
+            [
+                "compare",
+                str(before_json),
+                str(after_json),
+                "--format",
+                "html",
+                "--output",
+                str(html_out),
+            ]
+        )
+        == 0
+    )
+    assert html_out.is_file()
+    assert "<!DOCTYPE html>" in html_out.read_text(encoding="utf-8")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    assert main(["compare", str(bad_json), str(after_json)]) == 2
+
+
+def test_cli_jobs_flag_config_and_unsafe_fixes_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import asyncvet
+    from asyncvet.indexer import index_paths
+
+    # Verify top-level middleware exports & AV014 reservation
+    assert hasattr(asyncvet, "AsyncVetASGIMiddleware")
+    assert hasattr(asyncvet, "RequestStallReport")
+    assert hasattr(asyncvet, "ASGIStats")
+    assert asyncvet.get_rule("AV014") is None
+    assert asyncvet.get_rule("AV018") is not None
+    assert asyncvet.get_rule("AV019") is not None
+
+    capsys.readouterr()
+    assert main(["explain", "AV018", "--json"]) == 0
+    av018_info = json.loads(capsys.readouterr().out)
+    assert av018_info["id"] == "AV018"
+
+    capsys.readouterr()
+    assert main(["explain", "AV019", "--json"]) == 0
+    av019_info = json.loads(capsys.readouterr().out)
+    assert av019_info["id"] == "AV019"
+
+    # Config key `jobs = "auto"` and CLI `--jobs` validation
+    (tmp_path / "asyncvet.toml").write_text('jobs = "auto"\n', encoding="utf-8")
+    sample = tmp_path / "sample.py"
+    sample.write_text(
+        "import requests\n"
+        "import httpx\n\n"
+        "async def make_gen():\n"
+        "    yield 1\n\n"
+        "async def work(url: str) -> str:\n"
+        "    gen = make_gen()\n"
+        "    _ = await anext(gen)\n"
+        "    requests.get(url, timeout=5)\n"
+        "    client = httpx.AsyncClient()\n"
+        "    resp = await client.get(url)\n"
+        "    return resp.text\n",
+        encoding="utf-8",
+    )
+
+    idx = index_paths([sample], root=tmp_path, jobs="auto")
+    assert idx.files_scanned == 1
+    assert main(["check", "--no-cache", "--jobs", "0", str(sample)]) == 2
+    assert main(["check", "--no-cache", "-j", "auto", str(sample)]) == 1
+
+    # Default `asyncvet fix --dry-run --diff` MUST apply SAFE AV019 only, NOT UNSAFE AV001/AV017
+    capsys.readouterr()
+    assert main(["fix", "--dry-run", "--diff", str(sample)]) == 0
+    safe_diff = capsys.readouterr().out
+    assert "aclosing(" in safe_diff
+    assert "to_thread(" not in safe_diff
+    assert "async with httpx.AsyncClient()" not in safe_diff
+
+    # With `--unsafe-fixes`, AV001 to_thread and AV017 async with are also applied
+    capsys.readouterr()
+    assert main(["fix", "--dry-run", "--diff", "--unsafe-fixes", str(sample)]) == 0
+    unsafe_diff = capsys.readouterr().out
+    assert "aclosing(" in unsafe_diff
+    assert "asyncio.to_thread(" in unsafe_diff
+    assert "async with httpx.AsyncClient()" in unsafe_diff
+
+    # Verify `check --fix --unsafe-fixes` mutates file cleanly
+    assert main(["check", "--no-cache", "--fix", "--unsafe-fixes", str(sample)]) == 0
+    fixed_text = sample.read_text(encoding="utf-8")
+    assert "from contextlib import aclosing" in fixed_text
+    assert "import asyncio" in fixed_text
+    assert "await asyncio.to_thread(requests.get, url, timeout=5)" in fixed_text
+    assert "async with httpx.AsyncClient() as client:" in fixed_text

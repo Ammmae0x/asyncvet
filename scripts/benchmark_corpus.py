@@ -19,7 +19,7 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
     corpus_root = (
         corpus_dir
         if corpus_dir is not None
-        else Path(tempfile.gettempdir()) / "asyncvet-corpus-v030"
+        else Path(tempfile.gettempdir()) / "asyncvet-corpus-v050"
     )
     mcp_root = corpus_root / "mcp-python-sdk"
     pydantic_root = corpus_root / "pydantic-ai"
@@ -47,6 +47,12 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
         ("pydantic-ai (pkg)", pydantic_pkg, pydantic_root),
         ("textual (pkg)", corpus_root / "textual" / "src" / "textual", corpus_root / "textual"),
         ("strawberry (pkg)", corpus_root / "strawberry" / "strawberry", corpus_root / "strawberry"),
+        ("asyncpg (pkg)", corpus_root / "asyncpg" / "asyncpg", corpus_root / "asyncpg"),
+        (
+            "websockets (pkg)",
+            corpus_root / "websockets" / "src" / "websockets",
+            corpus_root / "websockets",
+        ),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
 
@@ -71,11 +77,12 @@ def benchmark_target(
     root: Path,
     *,
     repeats: int = 3,
+    include_parallel: bool = True,
 ) -> dict[str, Any]:
-    """Run cold + warm `analyze_paths` *repeats* times, verify cache parity, and trace memory."""
+    """Run cold (`jobs=1`), parallel (`jobs='auto'`), and warm `analyze_paths` with parity."""
     cold_timings_ms: list[float] = []
     last_report = None
-    cold_cfg = AsyncVetConfig(use_cache=False)
+    cold_cfg = AsyncVetConfig(use_cache=False, jobs=1)
 
     for _ in range(repeats):
         t0 = time.perf_counter()
@@ -83,10 +90,19 @@ def benchmark_target(
         cold_timings_ms.append((time.perf_counter() - t0) * 1000.0)
         last_report = report
 
+    parallel_timings_ms: list[float] = []
+    parallel_report = None
+    if include_parallel:
+        par_cfg = AsyncVetConfig(use_cache=False, jobs="auto")
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            parallel_report = analyze_paths([target], config=par_cfg, root=root)
+            parallel_timings_ms.append((time.perf_counter() - t0) * 1000.0)
+
     warm_timings_ms: list[float] = []
     warm_report = None
     with tempfile.TemporaryDirectory(prefix="asyncvet_bench_cache_") as cache_tmp:
-        warm_cfg = AsyncVetConfig(use_cache=True, cache_dir=cache_tmp)
+        warm_cfg = AsyncVetConfig(use_cache=True, cache_dir=cache_tmp, jobs=1)
         # Prime the incremental JSON cache once before timed warm runs.
         warm_report = analyze_paths([target], config=warm_cfg, root=root)
         for _ in range(repeats):
@@ -111,8 +127,24 @@ def benchmark_target(
         msg = f"Cache parity mismatch on {label}: cold={len(cold_sig)} vs warm={len(warm_sig)}"
         raise AssertionError(msg)
 
+    parallel_parity = True
+    if parallel_report is not None:
+        par_sig = _diag_signature(root, parallel_report)
+        if cold_sig != par_sig:
+            msg = (
+                f"Parallel parity mismatch on {label}: "
+                f"jobs=1({len(cold_sig)}) vs jobs=auto({len(par_sig)})"
+            )
+            raise AssertionError(msg)
+
     cold_median_ms = statistics.median(cold_timings_ms)
+    parallel_median_ms = (
+        statistics.median(parallel_timings_ms) if parallel_timings_ms else cold_median_ms
+    )
     warm_median_ms = statistics.median(warm_timings_ms)
+    parallel_speedup = (
+        round(cold_median_ms / parallel_median_ms, 2) if parallel_median_ms > 0 else 0.0
+    )
     cache_speedup = round(cold_median_ms / warm_median_ms, 2) if warm_median_ms > 0 else 0.0
 
     by_rule: dict[str, int] = {}
@@ -139,6 +171,9 @@ def benchmark_target(
         "functions_indexed": last_report.functions_indexed,
         "parse_errors": len(last_report.parse_errors),
         "cold_median_ms": round(cold_median_ms, 2),
+        "parallel_median_ms": round(parallel_median_ms, 2),
+        "parallel_speedup": parallel_speedup,
+        "parallel_parity": parallel_parity,
         "warm_median_ms": round(warm_median_ms, 2),
         "cache_speedup": cache_speedup,
         "cache_parity": True,
@@ -157,15 +192,16 @@ def main() -> int:
         type=Path,
         action="append",
         default=None,
-        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v030 or repo).",
+        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v050 or repo).",
     )
     parser.add_argument(
         "--corpus-dir",
         type=Path,
         default=None,
-        help="Directory holding shallow clones of the 10 validation repositories.",
+        help="Directory holding shallow clones of the 14 validation repositories.",
     )
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--no-parallel", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -178,7 +214,16 @@ def main() -> int:
             repo_root = Path(__file__).resolve().parent.parent
             entries = [("asyncvet (self)", repo_root, repo_root)]
 
-    results = [benchmark_target(lbl, t, r, repeats=args.repeats) for lbl, t, r in entries]
+    results = [
+        benchmark_target(
+            lbl,
+            t,
+            r,
+            repeats=args.repeats,
+            include_parallel=not args.no_parallel,
+        )
+        for lbl, t, r in entries
+    ]
     if args.json:
         print(json.dumps(results, indent=2))
         return 0
@@ -186,7 +231,8 @@ def main() -> int:
     for res in results:
         print(
             f"{res['label']}: {res['files_scanned']} files, {res['functions_indexed']} funcs | "
-            f"cold={res['cold_median_ms']}ms warm={res['warm_median_ms']}ms "
+            f"cold={res['cold_median_ms']}ms par={res['parallel_median_ms']}ms "
+            f"({res['parallel_speedup']}x) warm={res['warm_median_ms']}ms "
             f"({res['cache_speedup']}x, {res['files_per_sec']} files/s) | "
             f"peak={res['peak_memory_mib']}MiB | diags={res['diagnostics_count']} {res['by_rule']}"
         )

@@ -324,6 +324,8 @@ def _collect_file_edits(
     diags: Sequence[Diagnostic],
     config: AsyncVetConfig,
     suppressions: LineSuppressions,
+    *,
+    include_unsafe: bool = False,
 ) -> list[TextEdit]:
     try:
         tree = ast.parse(source, filename=str(file_path))
@@ -518,15 +520,36 @@ def _collect_file_edits(
                     )
                 )
 
-    if needs_asyncio_import and not _has_plain_asyncio_import(tree) and not asyncio_shadowed_at_mod:
-        ins_offset, ins_text = _find_asyncio_import_offset(source, tree, line_starts, line_strs)
-        edits.append(
-            TextEdit(
-                start=ins_offset,
-                end=ins_offset,
-                replacement=ins_text,
-                rule_id="AV001",
-                description="Add `import asyncio` for async fixes",
+    from asyncvet.fix_recipes import build_import_edits, collect_recipe_edits
+
+    required_imports: list[str] = []
+    if needs_asyncio_import and not asyncio_shadowed_at_mod:
+        required_imports.append("import asyncio")
+
+    recipe_edits = collect_recipe_edits(
+        file_path,
+        source,
+        diags,
+        include_unsafe=include_unsafe,
+        suppressions=suppressions,
+        imports=imports,
+    )
+    for recipe_edit in recipe_edits:
+        cand = recipe_edit.edit
+        overlaps = any(not (cand.end <= e.start or cand.start >= e.end) for e in edits)
+        if overlaps:
+            continue
+        edits.append(cand)
+        required_imports.extend(recipe_edit.required_imports)
+
+    if required_imports:
+        edits.extend(
+            build_import_edits(
+                source,
+                tree,
+                required_imports,
+                line_starts=line_starts,
+                line_strs=line_strs,
             )
         )
 
@@ -573,8 +596,9 @@ def fix_paths(
     config: AsyncVetConfig | None = None,
     root: Path | None = None,
     dry_run: bool = False,
+    include_unsafe: bool = False,
 ) -> FixReport:
-    """Analyze *targets* and apply semantics-safe, format-preserving fixes."""
+    """Analyze *targets* and apply format-preserving fixes (`SAFE`-only by default)."""
     resolved_targets = tuple(t.resolve() for t in targets) if targets else (Path.cwd().resolve(),)
     if root is not None:
         project_root = root.resolve()
@@ -600,6 +624,7 @@ def fix_paths(
         max_file_size_bytes=active_config.max_file_size_bytes,
         cache_dir=active_config.cache_dir,
         use_cache=False,
+        jobs=active_config.jobs,
     )
     report: AnalysisReport = analyze_paths(resolved_targets, config=fix_cfg, root=project_root)
     target_files = discover_python_files(resolved_targets, project_root, fix_cfg)
@@ -629,7 +654,15 @@ def fix_paths(
         mod = mod_by_file.get(resolved_file)
         suppressions = mod.suppressions if mod is not None else parse_inline_suppressions(source)
         file_diags = diags_by_file.get(resolved_file, [])
-        edits = _collect_file_edits(resolved_file, source, mod, file_diags, fix_cfg, suppressions)
+        edits = _collect_file_edits(
+            resolved_file,
+            source,
+            mod,
+            file_diags,
+            fix_cfg,
+            suppressions,
+            include_unsafe=include_unsafe,
+        )
         if not edits:
             continue
 
