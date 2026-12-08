@@ -46,3 +46,7 @@ While `AV007` recognizes deferred post-`try` re-raises (`body_exc = e; ... if bo
 ## Verifying Config, Cache, or `pytest11` Setup
 
 Run `asyncvet doctor` (or `asyncvet doctor --json`) to inspect which config file was discovered, whether keys parsed cleanly, how many rules are enabled, and whether the `pytest11` entry point is registered. To bypass stale cached summaries when debugging rules or plugins, pass `--no-cache`.
+
+## Debugging Editor Integration (`asyncvet lsp`)
+
+If editor diagnostics do not appear when running `asyncvet lsp`, launch the server with `asyncvet lsp --debug` (or point your editor configuration's command arguments to `["lsp", "--debug"]`). All LSP debug messages are written strictly to `stderr` so `stdout` remains pure JSON-RPC 2.0, and unsaved editor buffers never pollute `.asyncvet_cache`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md) for Neovim, Helix, Zed, and VS Code configurations.

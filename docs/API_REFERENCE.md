@@ -7,7 +7,8 @@
 Scans Python files or directories and prints diagnostics.
 
 - `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
-- `--format {text,json,sarif,github}`: Output format (default `text`).
+- `--format {text,json,sarif,github,gitlab}`: Output format (default `text`).
+- `--statistics`: Emit a sorted diagnostic frequency breakdown by rule ID (text or JSON when paired with `--format json`).
 - `--output PATH`: Write formatted output to a file instead of stdout.
 - `--fail-on {error,warning,info}`: Minimum severity triggering exit code `1`.
 - `--max-depth INT`: Maximum transitive call-graph depth (default `8`, range `0..64`).
@@ -31,11 +32,26 @@ Generates a deterministic, sorted JSON baseline of current findings.
 
 ### `asyncvet rules`
 
-Lists all built-in rules (`AV001`–`AV012`) with severity and one-line summary.
+Lists all built-in rules (`AV001`–`AV013`) with severity and one-line summary.
 
-### `asyncvet explain <RULE_ID>`
+### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation plus bad and good code examples for any rule ID (`AV001`–`AV012`).
+Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any rule ID (`AV001`–`AV013`). Exits `2` listing all valid rule IDs on unknown input.
+
+### `asyncvet graph [PATHS...] [OPTIONS]`
+
+Visualizes inter-procedural blocking chains (or bounded project call graphs) in ASCII, Mermaid (`flowchart LR`), or Graphviz DOT (`digraph`).
+
+- `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
+- `--format {ascii,mermaid,dot}`: Output graph format (default `ascii`).
+- `--all`: Render the full indexed project call graph (bounded) instead of blocking chains only.
+- `--max-depth INT`: Maximum call-graph depth (default `8`, range `0..64`).
+- `--output PATH`: Write rendered graph to a file instead of stdout.
+- `--cache-dir PATH` / `--no-cache`: Control incremental JSON cache usage.
+
+### `asyncvet lsp [--config PATH] [--debug]`
+
+Starts the zero-dependency JSON-RPC 2.0 `stdio` Language Server supporting `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`, `shutdown`, and `exit`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md).
 
 ### `asyncvet init [--output asyncvet.toml] [--force]`
 
@@ -47,7 +63,7 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 
 ---
 
-## Rule Reference (`AV001`–`AV012`)
+## Rule Reference (`AV001`–`AV013`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -61,6 +77,7 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 - **`AV010` (`yield-in-async-cancel-or-finally`, error)**: `yield` inside `finally` or `CancelledError` handler of an async generator.
 - **`AV011` (`unawaited-coroutine-call`, error)**: Project-indexed `async def` coroutine called as a bare statement without `await` or task scheduling.
 - **`AV012` (`blocking-iterator-in-async`, warning)**: Synchronous `for` traversal over `os.walk`, `os.scandir`, `glob`, `Path.glob`/`rglob`/`iterdir`, or open file handles inside `async def`.
+- **`AV013` (`sync-lock-held-across-await`, error)**: Synchronous threading lock (`Lock`, `RLock`, `Semaphore`, `BoundedSemaphore`, `Condition`) held via `with lock:` or `lock.acquire()` across `await`, `async with`, or `async for` inside `async def` ([docs/rules/AV013.md](rules/AV013.md)).
 
 ---
 

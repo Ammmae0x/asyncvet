@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Zero-dependency Language Server (`asyncvet lsp`)**: Implemented a pure-stdlib JSON-RPC 2.0 `stdio` Language Server (`src/asyncvet/lsp.py`) with bounded `16 MiB` `Content-Length` framing, `-32700` parse-error recovery, Windows/POSIX `file://` URI handling, live in-memory `didOpen`/`didChange` buffer analysis (`source_overrides`), reverse-call-graph updates on `didSave`, and `relatedInformation` pointing to inter-procedural `AV002`/`AV004` hops, plus [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md).
+- **High-signal deadlock rule `AV013` (`sync-lock-held-across-await`)**: Detects acquiring a synchronous threading lock (`threading.Lock`, `RLock`, `Semaphore`, `BoundedSemaphore`, `Condition`, including `self._lock` attributes and module-level locks) and executing `await`, `async with`, or `async for` while holding the lock—supporting both `with lock:` and `lock.acquire()`/`lock.release()` (`finally: lock.release()`) with zero false positives on `asyncio`/`anyio`/`trio` locks or locks released before awaiting ([docs/rules/AV013.md](docs/rules/AV013.md)).
+- **Call-graph visualizer (`asyncvet graph`)**: Added `src/asyncvet/graph.py` and `asyncvet graph [--format ascii|mermaid|dot] [--all]` rendering multi-hop blocking chains or bounded full project call graphs with Mermaid/DOT label sanitization.
+- **CI & developer ergonomics**: Added GitLab Code Quality output (`--format gitlab`) using deterministic baseline fingerprints, rule frequency summaries (`--statistics` in text & JSON), and enhanced `asyncvet explain <RULE_ID> [--json]` with inline suppression syntax and valid rule hints.
+- **10-repo validation corpus**: Expanded `scripts/benchmark_corpus.py` and `docs/REAL_WORLD_VALIDATION.md` to 10 production async repositories (`starlette`, `httpx`, `aiosqlite`, `mcp-python-sdk`, `fastapi`, `uvicorn`, `aiohttp`, `anyio`, `litestar`, `pydantic-ai` — 1,240 files, 17,201 indexed functions, 0 parse errors, 0 `AV013` false positives).
+
+### Fixed
+- **Typed local variable shadowing (`indexer.py`)**: Prevented typed local/module variables (such as `requests: CompactionRequests | None` seen in `pydantic-ai`) from falling back to bare global module names like `requests.request`, and avoided shadowing `AV003`/`AV013` module-level lock names when a local async lock shares the same identifier.
+- **Cache schema `2.2`**: Bumped `CACHE_SCHEMA_VERSION` cleanly in `src/asyncvet/cache.py` for `AV013` and symbol resolution parity.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

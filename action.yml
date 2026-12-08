@@ -1,6 +1,6 @@
 name: "asyncvet"
 description: "Inter-procedural static call-graph analyzer for async Python"
-author: "Ammar Abdelfattah"
+author: "Ammmae0x"
 branding:
   icon: "shield"
   color: "blue"
@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   format:
-    description: "Output format (text, json, sarif, github)"
+    description: "Output format (text, json, sarif, github, gitlab)"
     required: false
     default: "github"
   output:

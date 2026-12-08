@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "asyncvet"
-version = "0.2.0"
+version = "0.3.0"
 description = "Inter-procedural static call-graph analyzer and pytest runtime event-loop guard for async Python"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
-  { name = "Ammar Abdelfattah", email = "a.mmar067a.mmar067@gmail.com" },
+  { name = "Ammmae0x" },
 ]
 keywords = [
   "asyncio",

@@ -10,7 +10,8 @@
 `asyncvet` catches the async production bugs that intra-procedural linters (`ruff`, `flake8-async`) and type checkers (`mypy`, `pyright`) miss:
 
 - **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains, `Protocol` / `ABC` interfaces, and FastAPI/Litestar dependency injections (`async def endpoint()` → `service.process()` → `gateway.charge()` → `requests.post(...)`), with exact hop-by-hop call paths.
-- **Sync locks in async code (`AV003`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file unawaited coroutines (`AV011`)**, and **blocking filesystem iterators (`AV012`)**.
+- **Sync locks in async code (`AV003`, `AV013`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file unawaited coroutines (`AV011`)**, and **blocking filesystem iterators (`AV012`)**.
+- **Zero-dependency Language Server (`asyncvet lsp`) & visual call graphs (`asyncvet graph`)**: Inline editor diagnostics (Neovim, Helix, Zed, VS Code) and Mermaid/DOT/ASCII blocking chains built strictly on Python 3.11+ stdlib.
 - **Runtime `pytest` event-loop guard (`pytest --asyncvet`)** that fails tests immediately when `time.sleep`, synchronous `open()`, blocking `socket.connect()`, `subprocess.run`, `sqlite3.connect()`, leaked background `Task`s, or excessive event-loop lag occur on the event-loop thread—while allowing `asyncio.to_thread()` and non-blocking `asyncio` I/O.
 
 ---
@@ -21,12 +22,13 @@
 | :--- | :---: | :---: | :---: | :---: |
 | Direct blocking call (`AV001`) | Yes | No | Runtime only | **Yes (Static + Runtime)** |
 | **Multi-file transitive call graph (`AV002`)** | **No** | **No** | Runtime only | **Yes (with full call chain)** |
-| Thread locks in `async def` (`AV003`) | No | No | No | **Yes** |
+| Thread locks & `await` deadlocks (`AV003`, `AV013`) | No | No | No | **Yes** |
 | Dangling / overwritten `create_task` (`AV005`) | Partial (`RUF006`) | No | `pyleak` (runtime) | **Yes (Static + Runtime)** |
 | Unbounded `asyncio.gather(*...)` (`AV006`) | No | No | No | **Yes** |
 | `CancelledError` / `finally` hazards (`AV007`, `AV009`, `AV010`) | Partial | No | No | **Yes** |
 | Recursive async retry stack growth (`AV008`) | No | No | No | **Yes** |
-| SARIF 2.1.0 `codeFlows` + deterministic baselines | No | No | No | **Yes** |
+| SARIF 2.1.0 `codeFlows` + GitLab + deterministic baselines | No | No | No | **Yes** |
+| Zero-dependency LSP (`asyncvet lsp`) & `asyncvet graph` | No | Partial | No | **Yes** |
 | Runtime `pytest` plugin (0 dependencies) | No | No | Separate libs | **Yes (`pytest --asyncvet`)** |
 
 ---
@@ -79,8 +81,18 @@ asyncvet check src/ --cache-dir .asyncvet_cache
 # Scan only files impacted by changes since main (via reverse call graph)
 asyncvet check src/ --changed-since origin/main
 
-# Generate SARIF 2.1.0 with multi-hop codeFlows for GitHub Code Scanning
+# Summarize findings per rule before generating a baseline
+asyncvet check src/ --statistics
+
+# Generate SARIF 2.1.0, GitHub annotations, or GitLab Code Quality JSON
 asyncvet check src/ --format sarif --output asyncvet.sarif
+asyncvet check src/ --format gitlab --output gl-code-quality-report.json
+
+# Visualize blocking call chains (ASCII, Mermaid for PRs/docs, or Graphviz DOT)
+asyncvet graph src/ --format mermaid
+
+# Start the zero-dependency LSP server for Neovim / Helix / Zed / VS Code
+asyncvet lsp
 
 # Adopt incrementally on legacy codebases via a deterministic baseline
 asyncvet check src/ --generate-baseline .asyncvet-baseline.json
@@ -89,9 +101,9 @@ asyncvet check src/ --baseline .asyncvet-baseline.json
 # Verify discovered config, active rules, cache state, and pytest11 plugin registration
 asyncvet doctor
 
-# Inspect built-in rules
+# Inspect built-in rules (supports --json and prints inline suppression syntax)
 asyncvet rules
-asyncvet explain AV002
+asyncvet explain AV002 --json
 ```
 
 Example output on a multi-file FastAPI service (`examples/fastapi_service/`):
@@ -136,7 +148,7 @@ async def test_targeted_scope() -> None:
 
 ---
 
-## Built-in Rules (`AV001`–`AV012`)
+## Built-in Rules (`AV001`–`AV013`)
 
 | Rule ID | Name | Severity | Summary |
 | :--- | :--- | :--- | :--- |
@@ -152,6 +164,7 @@ async def test_targeted_scope() -> None:
 | `AV010` | `yield-in-async-cancel-or-finally` | `error` | `yield` inside `finally` or `CancelledError` handler of an async generator. |
 | `AV011` | `unawaited-coroutine-call` | `error` | Project `async def` coroutine called without `await` or scheduling. |
 | `AV012` | `blocking-iterator-in-async` | `warning` | Synchronous `for` traversal over `os.walk`, `Path.rglob`, `glob`, or open files. |
+| `AV013` | `sync-lock-held-across-await` | `error` | Synchronous threading lock held across `await`, `async with`, or `async for`. |
 
 ---
 
@@ -206,18 +219,20 @@ repos:
 
 ## Real-World Validation
 
-Validated across eight production Python async repositories (`Python 3.12.8`, full cold-vs-warm corpus breakdown and diagnostic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+Validated across ten production Python async repositories (`1,240` files, `17,201` indexed functions, `0` parse errors, `0` `AV013` false positives, `100%` cold-vs-warm cache parity on `Python 3.12.8`; full breakdown and diagnostic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
 
-- **`encode/starlette` (`starlette/`, 36 files)**: `0` diagnostics (`273.6 ms` cold / `84.0 ms` warm, `3.26x`).
-- **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics (`185.6 ms` cold / `53.3 ms` warm, `3.48x`).
-- **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` true `AV001` in `tests/smoke.py:498` (`61.3 ms` cold / `18.0 ms` warm, `3.42x`).
-- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings in `src/mcp/client/streamable_http.py:603,607` (`1,004.9 ms` cold / `309.8 ms` warm, `3.24x`), plus `0` diagnostics on `tests/server/test_runner.py`.
-- **`fastapi/fastapi` (`fastapi/`, 54 files)**: `1` `AV007` conditional `cm.__exit__` boundary (`391.4 ms` cold / `152.7 ms` warm, `2.56x`).
-- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`300.6 ms` cold / `85.7 ms` warm, `3.51x`).
-- **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**: `0` `AV005`, `2` `AV006`, `7` `.cancelling()`/`CleanupError` `AV007` guards (`723.3 ms` cold / `159.8 ms` warm, `4.53x`).
-- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `0` `_convert_socket_error` FPs, `8` low-level runtime/nursery `AV007` boundaries (`493.9 ms` cold / `118.5 ms` warm, `4.17x`).
+- **`encode/starlette` (`starlette/`, 36 files)**: `0` diagnostics (`385.7 ms` cold / `107.1 ms` warm, `3.60x`).
+- **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics (`269.0 ms` cold / `85.8 ms` warm, `3.14x`).
+- **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` true `AV001` in `tests/smoke.py:498` (`90.5 ms` cold / `25.0 ms` warm, `3.62x`).
+- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings (`1,563.0 ms` cold / `400.3 ms` warm, `3.90x`), plus `0` diagnostics on `tests/server/test_runner.py`.
+- **`fastapi/fastapi` (`fastapi/`, 54 files)**: `1` `AV007` conditional `cm.__exit__` boundary (`1,749.3 ms` cold / `701.0 ms` warm, `2.50x`).
+- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`1,798.0 ms` cold / `614.5 ms` warm, `2.93x`).
+- **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**: `0` `AV005`, `2` `AV006`, `4` `.cancelling()`/`CleanupError` `AV007` guards (`4,406.2 ms` cold / `942.9 ms` warm, `4.67x`).
+- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `0` `_convert_socket_error` FPs, `8` low-level runtime/nursery `AV007` boundaries (`2,571.2 ms` cold / `675.0 ms` warm, `3.81x`).
+- **`litestar-org/litestar` (`litestar/`, 308 files)**: `1` true `AV002` in `testing/client/subprocess_client.py:81`, `1` `AV006`, `9` `AV007` boundaries (`2,229.1 ms` cold).
+- **`pydantic/pydantic-ai` (`pydantic_ai_slim/pydantic_ai/`, 530 files, 9,921 functions)**: `0` `AV002`, `0` `AV013`, `8` non-awaited `AV003` lock guards, `3` `AV006`, `25` `AV007` (`40.9 s` cold / `17.1 s` warm, `2.39x`).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
