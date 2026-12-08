@@ -53,9 +53,16 @@ Visualizes inter-procedural blocking chains (or bounded project call graphs) in 
 
 Starts the zero-dependency JSON-RPC 2.0 `stdio` Language Server supporting `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`, `shutdown`, and `exit`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md).
 
-### `asyncvet init [--output asyncvet.toml] [--force]`
+### `asyncvet init [--output asyncvet.toml] [--force] [--detect]`
 
-Writes a starter configuration file.
+Writes a starter configuration file without replacing an existing file unless
+`--force` is passed. With `--detect`, asyncvet reads declared dependencies in the
+current directory's `pyproject.toml`; it doesn't import dependencies or inspect
+source files. FastAPI, Starlette, Litestar and aiohttp increase the starter
+call-graph depth from 8 to 10. pytest-asyncio also excludes standard test
+environment and coverage output directories (`.nox`, `.tox`, `htmlcov`), without
+excluding test source files. When the manifest is missing, invalid or lists none
+of those dependencies, the starter configuration is unchanged.
 
 ### `asyncvet doctor [--config PATH] [--json]`
 

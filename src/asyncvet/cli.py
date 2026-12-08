@@ -26,6 +26,7 @@ from asyncvet.config import (
     DEFAULT_CONFIG_TEMPLATE,
     AsyncVetConfig,
     ConfigError,
+    detect_config_template,
     find_config_file,
     load_config,
 )
@@ -212,6 +213,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Overwrite existing file if it already exists.",
+    )
+
+    init_p.add_argument(
+        "--detect",
+        action="store_true",
+        help="Suggest settings from declared dependencies in the current pyproject.toml.",
     )
 
     # doctor
@@ -622,7 +629,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
         )
         return 2
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(DEFAULT_CONFIG_TEMPLATE, encoding="utf-8")
+    template, frameworks = (
+        detect_config_template(Path("pyproject.toml"))
+        if args.detect
+        else (DEFAULT_CONFIG_TEMPLATE, ())
+    )
+    args.output.write_text(template, encoding="utf-8")
+    if frameworks:
+        print(f"Detected frameworks: {', '.join(frameworks)}")
     print(f"Created {args.output}")
     return 0
 

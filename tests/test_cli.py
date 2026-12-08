@@ -155,3 +155,95 @@ async def worker() -> None:
     assert main(["explain", "AV999"]) == 2
     err = capsys.readouterr().err
     assert "AV001" in err and "AV002" in err
+
+
+@pytest.mark.parametrize(
+    "dependency,source,framework,depth,excludes",
+    [
+        ("FastAPI[standard]>=0.115", "project", "fastapi", 10, []),
+        ("Starlette~=0.41", "project", "starlette", 10, []),
+        ("Litestar", "project", "litestar", 10, []),
+        ("aiohttp>=3.10", "optional", "aiohttp", 10, []),
+        (
+            "pytest_asyncio; python_version >= '3.11'",
+            "group",
+            "pytest-asyncio",
+            8,
+            [".nox", ".tox", "htmlcov"],
+        ),
+    ],
+)
+def test_cli_init_detect_framework(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dependency: str,
+    source: str,
+    framework: str,
+    depth: int,
+    excludes: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    header, key = {
+        "project": ("project", "dependencies"),
+        "optional": ("project.optional-dependencies", "web"),
+        "group": ("dependency-groups", "test"),
+    }[source]
+    Path("pyproject.toml").write_text(
+        f"[{header}]\n{key} = {json.dumps([dependency])}\n", encoding="utf-8"
+    )
+    Path("sample.py").write_text("async def sample():\n    return 1\n", encoding="utf-8")
+    assert main(["init", "--detect", "--output", ".asyncvet.toml"]) == 0
+    assert f"Detected frameworks: {framework}\n" in capsys.readouterr().out
+    raw = tomllib.loads(Path(".asyncvet.toml").read_text(encoding="utf-8"))
+    assert raw["max-depth"] == depth
+    assert raw["extend-exclude"] == excludes
+    assert main(["check", "sample.py"]) == 0
+    capsys.readouterr()
+    assert main(["doctor", "--json"]) == 0
+    doctor = json.loads(capsys.readouterr().out)
+    assert doctor["config_valid"] is True
+    assert doctor["config_file"] == str(Path(".asyncvet.toml").resolve())
+
+
+@pytest.mark.parametrize(
+    "manifest", [None, b"[broken", b"\xff", b'[project]\ndependencies=["fastapi-utils"]']
+)
+def test_cli_init_detect_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    manifest: bytes | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if manifest is not None:
+        Path("pyproject.toml").write_bytes(manifest)
+    assert main(["init", "--output", "plain.toml"]) == 0
+    capsys.readouterr()
+    assert main(["init", "--detect", "--output", "preset.toml"]) == 0
+    assert "Detected frameworks:" not in capsys.readouterr().out
+    assert Path("preset.toml").read_bytes() == Path("plain.toml").read_bytes()
+
+
+def test_cli_init_detect_preserves_opt_in_and_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("pyproject.toml").write_text(
+        '[project]\ndependencies=["pytest-asyncio", "FastAPI", "fastapi"]\n', encoding="utf-8"
+    )
+    target = Path("asyncvet.toml")
+    assert main(["init"]) == 0
+    expected_default = target.read_bytes()
+    assert tomllib.loads(expected_default.decode())["max-depth"] == 8
+    capsys.readouterr()
+    assert main(["init", "--detect"]) == 2
+    assert target.read_bytes() == expected_default
+    assert "Detected frameworks:" not in capsys.readouterr().out
+    assert main(["init", "--detect", "--force"]) == 0
+    assert "Detected frameworks: fastapi, pytest-asyncio\n" in capsys.readouterr().out
+    result = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert result["max-depth"] == 10
+    assert result["extend-exclude"] == [".nox", ".tox", "htmlcov"]

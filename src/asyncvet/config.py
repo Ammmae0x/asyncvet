@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import json
 import re
 import tokenize
 import tomllib
@@ -320,3 +321,53 @@ extra-blocking-calls = []
 safe-calls = []
 offload-functions = []
 """
+
+
+_WEB_FRAMEWORKS = frozenset({"aiohttp", "fastapi", "litestar", "starlette"})
+_DETECTABLE_FRAMEWORKS = _WEB_FRAMEWORKS | {"pytest-asyncio"}
+_REQUIREMENT_NAME_RE = re.compile(r"^\s*([a-zA-Z0-9][a-zA-Z0-9_.-]*)")
+_PYTEST_EXCLUDES = (".nox", ".tox", "htmlcov")
+
+
+def _framework_names(requirements: object) -> set[str]:
+    names: set[str] = set()
+    if isinstance(requirements, list):
+        for entry in requirements:
+            if isinstance(entry, str) and (match := _REQUIREMENT_NAME_RE.match(entry)):
+                name = re.sub(r"[-_.]+", "-", match[1]).lower()
+                if name in _DETECTABLE_FRAMEWORKS:
+                    names.add(name)
+    return names
+
+
+def detect_config_template(pyproject: Path) -> tuple[str, tuple[str, ...]]:
+    """Return a starter config and detected tools from one pyproject manifest."""
+    try:
+        if pyproject.is_symlink() or not pyproject.is_file():
+            return DEFAULT_CONFIG_TEMPLATE, ()
+        with pyproject.open("rb") as manifest:
+            data = tomllib.load(manifest)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return DEFAULT_CONFIG_TEMPLATE, ()
+
+    names: set[str] = set()
+    project = data.get("project")
+    if isinstance(project, dict):
+        names.update(_framework_names(project.get("dependencies")))
+        optional = project.get("optional-dependencies")
+        if isinstance(optional, dict):
+            for requirements in optional.values():
+                names.update(_framework_names(requirements))
+    groups = data.get("dependency-groups")
+    if isinstance(groups, dict):
+        for requirements in groups.values():
+            names.update(_framework_names(requirements))
+
+    template = DEFAULT_CONFIG_TEMPLATE
+    if names & _WEB_FRAMEWORKS:
+        template = template.replace(f"max-depth = {DEFAULT_MAX_DEPTH}\n", "max-depth = 10\n")
+    if "pytest-asyncio" in names:
+        template = template.replace(
+            "extend-exclude = []", f"extend-exclude = {json.dumps(_PYTEST_EXCLUDES)}"
+        )
+    return template, tuple(sorted(names))
