@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from asyncvet.cache import (
     CACHE_SCHEMA_VERSION,
     compute_source_sha256,
-    load_cached_payload,
+    load_cached_payload_with_stat,
     make_cache_config_key,
     write_cached_payload,
 )
@@ -109,6 +110,8 @@ class ModuleInfo:
     functions: list[FunctionInfo] = field(default_factory=list)
     from_cache: bool = False
     file_sha256: str = ""
+    file_size: int = 0
+    file_mtime_ns: int = 0
     cached_intra_diagnostics: list[RawIntraDiagnostic] | None = None
 
 
@@ -129,16 +132,26 @@ class ProjectIndex:
     cache_misses: int = 0
 
 
-def _module_name_for_path(file_path: Path, root: Path) -> str:
+def _module_name_for_path(
+    file_path: Path,
+    root: Path,
+    *,
+    rel_posix: str | None = None,
+) -> str:
     """Derive a deterministic dotted module name, stripping `src/` layout prefix."""
-    resolved_file = file_path.resolve()
-    resolved_root = root.resolve()
-    try:
-        rel = resolved_file.relative_to(resolved_root)
-    except ValueError:
-        rel = Path(resolved_file.name)
+    if rel_posix is not None:
+        parts = rel_posix.split("/")
+        fallback_stem = file_path.stem
+    else:
+        resolved_file = file_path.resolve()
+        resolved_root = root.resolve()
+        try:
+            rel = resolved_file.relative_to(resolved_root)
+        except ValueError:
+            rel = Path(resolved_file.name)
+        parts = list(rel.parts)
+        fallback_stem = resolved_file.stem
 
-    parts = list(rel.parts)
     if parts and parts[0] == "src" and len(parts) > 1:
         parts = parts[1:]
 
@@ -150,7 +163,7 @@ def _module_name_for_path(file_path: Path, root: Path) -> str:
             parts[-1] = last[:-3]
 
     cleaned = [p for p in parts if p]
-    return ".".join(cleaned) if cleaned else resolved_file.stem
+    return ".".join(cleaned) if cleaned else fallback_stem
 
 
 def discover_python_files(
@@ -164,17 +177,7 @@ def discover_python_files(
     visited_dirs: set[Path] = set()
     resolved_root = root.resolve()
 
-    def _rel_posix(path: Path) -> str:
-        try:
-            return path.resolve().relative_to(resolved_root).as_posix()
-        except ValueError:
-            return path.name
-
-    def _walk(directory: Path) -> None:
-        try:
-            real_dir = directory.resolve()
-        except OSError:
-            return
+    def _walk(directory: Path, real_dir: Path, dir_rel: str) -> None:
         if not real_dir.is_relative_to(resolved_root):
             return
         if real_dir in visited_dirs:
@@ -187,21 +190,29 @@ def discover_python_files(
             return
 
         for entry in entries:
-            rel = _rel_posix(entry)
+            is_link = entry.is_symlink()
+            if is_link:
+                try:
+                    real_entry = entry.resolve()
+                except OSError:
+                    continue
+                if not real_entry.is_relative_to(resolved_root):
+                    continue
+                try:
+                    rel = real_entry.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    rel = entry.name
+            else:
+                real_entry = real_dir / entry.name
+                rel = f"{dir_rel}/{entry.name}" if dir_rel else entry.name
+
             if config.is_excluded(rel, entry.name):
                 continue
             if entry.is_dir():
-                _walk(entry)
-            elif entry.is_file() and entry.suffix == ".py":
-                try:
-                    real_file = entry.resolve()
-                except OSError:
-                    continue
-                if not real_file.is_relative_to(resolved_root):
-                    continue
-                if real_file not in seen_files:
-                    seen_files.add(real_file)
-                    discovered.append(entry)
+                _walk(entry, real_entry, rel)
+            elif entry.suffix == ".py" and entry.is_file() and real_entry not in seen_files:
+                seen_files.add(real_entry)
+                discovered.append(entry)
 
     for target in targets:
         if not target.exists():
@@ -218,13 +229,19 @@ def discover_python_files(
                     seen_files.add(real_file)
                     discovered.append(target)
         elif target.is_dir():
-            if target.is_symlink():
-                try:
-                    if not target.resolve().is_relative_to(resolved_root):
-                        continue
-                except OSError:
-                    continue
-            _walk(target)
+            try:
+                real_dir = target.resolve()
+            except OSError:
+                continue
+            if target.is_symlink() and not real_dir.is_relative_to(resolved_root):
+                continue
+            try:
+                dir_rel = real_dir.relative_to(resolved_root).as_posix()
+            except ValueError:
+                dir_rel = ""
+            if dir_rel == ".":
+                dir_rel = ""
+            _walk(target, real_dir, dir_rel)
 
     discovered.sort(key=lambda p: p.as_posix())
     return discovered
@@ -476,6 +493,28 @@ _KNOWN_FACTORY_RETURN_TYPES: dict[str, str] = {
 }
 
 
+_LEAF_AST_TYPES: tuple[type[ast.AST], ...] = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
+_LIMITER_SUFFIXES: tuple[str, ...] = ("Semaphore", "BoundedSemaphore", "CapacityLimiter")
+
+
+def _build_mod_limiter_name_set(mod: ModuleInfo) -> frozenset[str]:
+    hits: set[str] = set()
+    for name, resolved in mod.imports.items():
+        if not resolved.startswith("threading.") and resolved.endswith(_LIMITER_SUFFIXES):
+            hits.add(name)
+    for name, typ in mod.module_var_types.items():
+        if not typ.startswith("threading.") and typ.endswith(_LIMITER_SUFFIXES):
+            hits.add(name)
+    return frozenset(hits)
+
+
 class _FunctionBodyCollector(ast.NodeVisitor):
     """Collect calls and local type bindings inside one function scope."""
 
@@ -486,12 +525,18 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         class_info: ClassInfo | None,
         extra_offloads: frozenset[str],
         index: ProjectIndex,
+        mod_limiter_names: frozenset[str] | None = None,
     ) -> None:
         self.module = module
         self.fn_info = fn_info
         self.class_info = class_info
         self.extra_offloads = extra_offloads
         self.index = index
+        self._mod_limiter_names = (
+            mod_limiter_names
+            if mod_limiter_names is not None
+            else _build_mod_limiter_name_set(module)
+        )
         self._awaited_calls: set[int] = set()
         self._offloaded_nodes: set[int] = set()
         self._for_iter_calls: set[int] = set()
@@ -499,6 +544,49 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._returned_calls: set[int] = set()
         self._call_func_nodes: set[int] = set()
         self._except_depth = 0
+        self._dispatch: dict[type[ast.AST], Any] = {
+            ast.FunctionDef: self.visit_FunctionDef,
+            ast.AsyncFunctionDef: self.visit_AsyncFunctionDef,
+            ast.ClassDef: self.visit_ClassDef,
+            ast.Lambda: self.visit_Lambda,
+            ast.Assign: self.visit_Assign,
+            ast.AnnAssign: self.visit_AnnAssign,
+            ast.NamedExpr: self.visit_NamedExpr,
+            ast.With: self.visit_With,
+            ast.AsyncWith: self.visit_AsyncWith,
+            ast.Name: self.visit_Name,
+            ast.Attribute: self.visit_Attribute,
+            ast.Await: self.visit_Await,
+            ast.Expr: self.visit_Expr,
+            ast.Return: self.visit_Return,
+            ast.For: self.visit_For,
+            ast.comprehension: self.visit_comprehension,
+            ast.ExceptHandler: self.visit_ExceptHandler,
+            ast.Call: self.visit_Call,
+        }
+
+    def visit(self, node: ast.AST) -> None:
+        handler = self._dispatch.get(type(node))
+        if handler is not None:
+            handler(node)
+        else:
+            self.generic_visit(node)
+
+    def generic_visit(self, node: ast.AST) -> None:
+        for field_name in node._fields:
+            value = getattr(node, field_name)
+            if isinstance(value, ast.AST):
+                if not isinstance(value, _LEAF_AST_TYPES):
+                    self.visit(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES):
+                        self.visit(item)
+
+    def _mark_async_limiter(self) -> None:
+        self.fn_info.has_async_limiter = True
+        if self.class_info is not None:
+            self.class_info.has_async_limiter = True
 
     def collect(self) -> None:
         if self.fn_info.node is None:
@@ -547,6 +635,15 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 self._set_local_types(arg.arg, types)
 
     def _set_local_types(self, name: str, types: tuple[str, ...]) -> None:
+        if not types:
+            return
+        if len(types) == 1:
+            t0 = types[0]
+            if not t0:
+                return
+            self.fn_info.local_types[name] = t0
+            self.fn_info.local_type_union[name] = types
+            return
         cleaned = tuple(dict.fromkeys(t for t in types if t))
         if not cleaned:
             return
@@ -636,22 +733,18 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if not self.fn_info.has_async_limiter and (
-            _is_async_limiter_name(node.id, self.module.imports)
-            or (
-                (mod_typ := self.module.module_var_types.get(node.id)) is not None
-                and not mod_typ.startswith("threading.")
-                and mod_typ.endswith(("Semaphore", "BoundedSemaphore", "CapacityLimiter"))
-            )
-        ):
-            self.fn_info.has_async_limiter = True
-        self.generic_visit(node)
+        if not self.fn_info.has_async_limiter:
+            nid = node.id
+            if nid in self._mod_limiter_names or (
+                nid not in self.module.imports and nid.endswith(_LIMITER_SUFFIXES)
+            ):
+                self._mark_async_limiter()
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if not self.fn_info.has_async_limiter:
             dotted = expr_to_dotted(node)
             if dotted and _is_async_limiter_name(dotted, self.module.imports):
-                self.fn_info.has_async_limiter = True
+                self._mark_async_limiter()
         if (
             node.attr in self.index.property_names
             and id(node) not in self._call_func_nodes
@@ -825,7 +918,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         candidates = self._resolve_call_candidates(node.func)
 
         if not self.fn_info.has_async_limiter and _is_async_limiter_name(raw, self.module.imports):
-            self.fn_info.has_async_limiter = True
+            self._mark_async_limiter()
 
         offload_idx = self._get_offload_target_index(raw, candidates)
         if offload_idx is not None and len(node.args) > offload_idx:
@@ -1024,9 +1117,21 @@ def index_project(
         else ""
     )
 
+    now_ns = time.time_ns()
     for file_path in files:
         resolved_file = file_path.resolve()
+        try:
+            rel_posix = resolved_file.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_posix = file_path.name
+        module_name = _module_name_for_path(file_path, resolved_root, rel_posix=rel_posix)
+
         override_text = resolved_overrides.get(resolved_file)
+        file_size = 0
+        file_mtime_ns = 0
+        use_file_cache = config.use_cache and override_text is None
+        file_sha256 = ""
+
         if override_text is not None:
             raw_bytes = override_text.encode("utf-8")
             if len(raw_bytes) > config.max_file_size_bytes:
@@ -1036,42 +1141,66 @@ def index_project(
                 continue
         else:
             try:
-                size = file_path.stat().st_size
+                st = file_path.stat()
             except OSError as exc:
                 index.parse_errors.append((file_path, str(exc)))
                 continue
 
-            if size > config.max_file_size_bytes:
+            file_size = st.st_size
+            file_mtime_ns = st.st_mtime_ns
+            if file_size > config.max_file_size_bytes:
                 index.parse_errors.append(
                     (file_path, f"Skipped file exceeding {config.max_file_size_bytes} bytes")
                 )
                 continue
 
-            try:
-                raw_bytes = file_path.read_bytes()
-            except OSError as exc:
-                index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
-                continue
-
-        try:
-            rel_posix = resolved_file.relative_to(resolved_root).as_posix()
-        except ValueError:
-            rel_posix = file_path.name
-        module_name = _module_name_for_path(file_path, resolved_root)
-        use_file_cache = config.use_cache and override_text is None
-        file_sha256 = compute_source_sha256(raw_bytes) if use_file_cache else ""
-
-        if use_file_cache:
-            cached_payload = load_cached_payload(cache_root, rel_posix, file_sha256, config_key)
-            if cached_payload is not None:
-                cached_mod = _deserialize_cached_module(
-                    cached_payload, file_path, rel_posix, module_name, index
+            raw_bytes = b""
+            if use_file_cache:
+                cached_payload, expected_sha, is_stat_hit = load_cached_payload_with_stat(
+                    cache_root,
+                    rel_posix,
+                    config_key,
+                    file_size=file_size,
+                    file_mtime_ns=file_mtime_ns,
+                    now_ns=now_ns,
                 )
-                if cached_mod is not None:
-                    cached_mod.file_sha256 = file_sha256
-                    index.modules[module_name] = cached_mod
-                    index.files_scanned += 1
-                    index.cache_hits += 1
+                if cached_payload is not None and is_stat_hit and expected_sha is not None:
+                    cached_mod = _deserialize_cached_module(
+                        cached_payload, file_path, rel_posix, module_name, index
+                    )
+                    if cached_mod is not None:
+                        cached_mod.file_sha256 = expected_sha
+                        cached_mod.file_size = file_size
+                        cached_mod.file_mtime_ns = file_mtime_ns
+                        index.modules[module_name] = cached_mod
+                        index.files_scanned += 1
+                        index.cache_hits += 1
+                        continue
+
+                try:
+                    raw_bytes = file_path.read_bytes()
+                except OSError as exc:
+                    index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
+                    continue
+
+                file_sha256 = compute_source_sha256(raw_bytes)
+                if cached_payload is not None and expected_sha == file_sha256:
+                    cached_mod = _deserialize_cached_module(
+                        cached_payload, file_path, rel_posix, module_name, index
+                    )
+                    if cached_mod is not None:
+                        cached_mod.file_sha256 = file_sha256
+                        cached_mod.file_size = file_size
+                        cached_mod.file_mtime_ns = file_mtime_ns
+                        index.modules[module_name] = cached_mod
+                        index.files_scanned += 1
+                        index.cache_hits += 1
+                        continue
+            else:
+                try:
+                    raw_bytes = file_path.read_bytes()
+                except OSError as exc:
+                    index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
                     continue
 
         try:
@@ -1097,6 +1226,8 @@ def index_project(
             tree=tree,
             suppressions=parse_inline_suppressions(source),
             file_sha256=file_sha256,
+            file_size=file_size,
+            file_mtime_ns=file_mtime_ns,
         )
         _collect_module_symbols(mod, index)
         mod.raw_imports = dict(mod.imports)
@@ -1117,10 +1248,18 @@ def index_project(
         if mod.from_cache:
             _refresh_cached_module_bindings(mod, index)
             continue
+        mod_limiters = _build_mod_limiter_name_set(mod)
         ordered_fns = sorted(mod.functions, key=lambda f: (f.name != "__init__", f.is_async))
         for fn in ordered_fns:
             cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
-            _FunctionBodyCollector(mod, fn, cls_info, extra_offloads, index).collect()
+            _FunctionBodyCollector(
+                mod,
+                fn,
+                cls_info,
+                extra_offloads,
+                index,
+                mod_limiter_names=mod_limiters,
+            ).collect()
 
     return index
 
@@ -1441,30 +1580,84 @@ def _build_class_hierarchy(index: ProjectIndex) -> None:
         children.sort()
     index.subclasses = subclasses
 
-    proto_impls: dict[str, list[str]] = {}
+    # Memoize inherited members & ancestors once per class: O(C * depth) instead of O(P * C).
+    members_memo: dict[str, frozenset[str]] = {}
+    ancestors_memo: dict[str, frozenset[str]] = {}
+
+    def _compute_closure(cls_qual: str) -> tuple[frozenset[str], frozenset[str]]:
+        if cls_qual in members_memo:
+            return members_memo[cls_qual], ancestors_memo[cls_qual]
+        cls_info = index.classes.get(cls_qual)
+        if cls_info is None:
+            return frozenset(), frozenset()
+        members: set[str] = (
+            set(cls_info.methods.keys())
+            | set(cls_info.properties.keys())
+            | set(cls_info.attr_types.keys())
+        )
+        ancestors: set[str] = set()
+        visited: set[str] = {cls_qual}
+        stack = list(cls_info.bases)
+        while stack:
+            base = stack.pop()
+            if base in visited:
+                continue
+            visited.add(base)
+            ancestors.add(base)
+            base_cls = index.classes.get(base)
+            if base_cls is not None:
+                members.update(base_cls.methods.keys())
+                members.update(base_cls.properties.keys())
+                members.update(base_cls.attr_types.keys())
+                stack.extend(base_cls.bases)
+        m_frozen = frozenset(members)
+        a_frozen = frozenset(ancestors)
+        members_memo[cls_qual] = m_frozen
+        ancestors_memo[cls_qual] = a_frozen
+        return m_frozen, a_frozen
+
     sorted_classes = sorted(index.classes)
+    concrete_by_member: dict[str, list[str]] = {}
+    for cand_qual in sorted_classes:
+        cand_cls = index.classes[cand_qual]
+        if cand_cls.is_protocol:
+            continue
+        m_set, _ = _compute_closure(cand_qual)
+        for member in m_set:
+            concrete_by_member.setdefault(member, []).append(cand_qual)
+
+    proto_impls: dict[str, list[str]] = {}
     for cls_qual in sorted_classes:
         cls_info = index.classes[cls_qual]
         if not cls_info.is_protocol:
             continue
+        proto_members, _ = _compute_closure(cls_qual)
         required = {
             m
-            for m in _all_class_members(cls_info, index)
+            for m in proto_members
             if not (m.startswith("__") and m.endswith("__")) or m == "__call__"
         }
         if not required:
             proto_impls[cls_qual] = []
             continue
 
+        # Iterate only classes possessing the rarest required member (already sorted by cand_qual).
+        anchor_list = min(
+            (concrete_by_member.get(m, []) for m in required),
+            key=len,
+        )
+        if not anchor_list:
+            proto_impls[cls_qual] = []
+            continue
+
         impls: list[str] = []
-        for cand_qual in sorted_classes:
+        for cand_qual in anchor_list:
             if cand_qual == cls_qual:
                 continue
             cand_cls = index.classes[cand_qual]
-            if cand_cls.is_protocol:
-                continue
-            if required.issubset(_all_class_members(cand_cls, index)) and (
-                _has_transitive_base(cand_qual, cls_qual, index) or not cand_cls.is_abc
+            cand_members = members_memo[cand_qual]
+            if required.issubset(cand_members) and (
+                cls_qual in ancestors_memo[cand_qual] or not cand_cls.is_abc
             ):
                 impls.append(cand_qual)
                 if len(impls) >= _MAX_PROTOCOL_FANOUT:
@@ -1481,12 +1674,17 @@ def _register_class(mod: ModuleInfo, index: ProjectIndex, cls_node: ast.ClassDef
         if raw:
             bases.append(_resolve_dotted(raw, mod.imports, mod.module_name))
 
+    class_level_limiter = any(
+        _check_limiter_reference(item, mod.imports)
+        for item in cls_node.body
+        if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
     cls_info = ClassInfo(
         qualname=cls_qual,
         name=cls_node.name,
         module_name=mod.module_name,
         bases=tuple(bases),
-        has_async_limiter=_check_limiter_reference(cls_node, mod.imports),
+        has_async_limiter=class_level_limiter,
         _raw_node=cls_node,
     )
 
@@ -1589,6 +1787,13 @@ def _resolve_star_imports(index: ProjectIndex) -> None:
 
 def _resolve_sibling_imports(index: ProjectIndex) -> None:
     """Resolve top-level sibling module imports when scanning from an ancestor directory."""
+    module_prefixes: set[str] = set()
+    for mod_name in index.modules:
+        pos = mod_name.find(".")
+        while pos != -1:
+            module_prefixes.add(mod_name[:pos])
+            pos = mod_name.find(".", pos + 1)
+
     for mod in index.modules.values():
         if mod.file.name == "__init__.py":
             pkg_prefix = mod.module_name
@@ -1606,9 +1811,9 @@ def _resolve_sibling_imports(index: ProjectIndex) -> None:
             candidate = f"{pkg_prefix}.{target}"
             if (
                 candidate in index.modules
+                or candidate in module_prefixes
                 or candidate in index.functions
                 or candidate in index.classes
-                or any(m.startswith(f"{candidate}.") for m in index.modules)
             ):
                 mod.imports[alias] = candidate
 
@@ -1785,6 +1990,8 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
         "schema_version": CACHE_SCHEMA_VERSION,
         "rel_posix": mod.rel_posix,
         "file_sha256": mod.file_sha256,
+        "file_size": mod.file_size,
+        "file_mtime_ns": mod.file_mtime_ns,
         "config_key": config_key,
         "module": {
             "raw_imports": mod.raw_imports,

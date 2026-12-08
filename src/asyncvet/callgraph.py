@@ -38,6 +38,9 @@ class TransitiveNestedLoopHit:
     chain: tuple[CallHop, ...]
 
 
+_NESTED_LOOP_METHOD_SUFFIXES: tuple[str, ...] = tuple(f".{m}" for m in NESTED_LOOP_METHODS)
+
+
 def resolve_blocking_signature(
     call: CallSite,
     extra_blocking: frozenset[str],
@@ -62,19 +65,36 @@ def resolve_blocking_signature(
     return None
 
 
-def is_nested_loop_call(call: CallSite, index: ProjectIndex | None = None) -> str | None:
+def is_nested_loop_call(
+    call: CallSite,
+    index: ProjectIndex | None = None,
+    *,
+    _callees_cache: dict[tuple[str | None, tuple[str, ...]], list[FunctionInfo]] | None = None,
+) -> str | None:
     """Return qualified loop-runner name if *call* invokes a nested event-loop runner."""
+    method_matches = call.method_name in NESTED_LOOP_METHODS
     for cand in call.resolved_candidates:
         if cand in NESTED_LOOP_FUNCTIONS:
             return cand
-        method = cand.rsplit(".", maxsplit=1)[-1]
-        if method in NESTED_LOOP_METHODS:
-            if index is not None and resolve_project_callees(call, index):
-                return None
+        if cand in NESTED_LOOP_METHODS or cand.endswith(_NESTED_LOOP_METHOD_SUFFIXES):
+            if index is not None:
+                callees = (
+                    _resolve_callees_cached(call, index, _callees_cache)
+                    if _callees_cache is not None
+                    else resolve_project_callees(call, index)
+                )
+                if callees:
+                    return None
             return cand
-    if call.method_name in NESTED_LOOP_METHODS:
-        if index is not None and resolve_project_callees(call, index):
-            return None
+    if method_matches:
+        if index is not None:
+            callees = (
+                _resolve_callees_cached(call, index, _callees_cache)
+                if _callees_cache is not None
+                else resolve_project_callees(call, index)
+            )
+            if callees:
+                return None
         return call.callee_raw
     return None
 
@@ -110,8 +130,15 @@ def _find_method_in_class_or_bases(
     return None
 
 
-def _has_unimplemented_abstract_methods(cls_info: ClassInfo, index: ProjectIndex) -> bool:
+def _has_unimplemented_abstract_methods(
+    cls_info: ClassInfo,
+    index: ProjectIndex,
+    *,
+    unimpl_cache: dict[str, bool] | None = None,
+) -> bool:
     """Return True if *cls_info* leaves any inherited `@abstractmethod` unimplemented."""
+    if unimpl_cache is not None and cls_info.qualname in unimpl_cache:
+        return unimpl_cache[cls_info.qualname]
     required_abstract: set[str] = set()
     visited: set[str] = set()
     queue: deque[ClassInfo] = deque([cls_info])
@@ -126,22 +153,27 @@ def _has_unimplemented_abstract_methods(cls_info: ClassInfo, index: ProjectIndex
             base_cls = index.classes.get(base_qual)
             if base_cls is not None and base_qual not in visited:
                 queue.append(base_cls)
-    return any(
-        _find_method_in_class_or_bases(cls_info, m, index) is None for m in required_abstract
-    )
+    res = any(_find_method_in_class_or_bases(cls_info, m, index) is None for m in required_abstract)
+    if unimpl_cache is not None:
+        unimpl_cache[cls_info.qualname] = res
+    return res
 
 
 def _concrete_interface_implementors(
     cls_info: ClassInfo,
     method_name: str,
     index: ProjectIndex,
+    *,
+    unimpl_cache: dict[str, bool] | None = None,
 ) -> list[FunctionInfo]:
     impl_fns: list[FunctionInfo] = []
     seen_fn: set[str] = set()
     if cls_info.is_protocol:
         for impl_qual in index.protocol_implementors.get(cls_info.qualname, ()):
             impl_cls = index.classes.get(impl_qual)
-            if impl_cls is None or _has_unimplemented_abstract_methods(impl_cls, index):
+            if impl_cls is None or _has_unimplemented_abstract_methods(
+                impl_cls, index, unimpl_cache=unimpl_cache
+            ):
                 continue
             fn = _find_method_in_class_or_bases(impl_cls, method_name, index)
             if fn is not None and fn.qualname not in seen_fn:
@@ -165,7 +197,7 @@ def _concrete_interface_implementors(
         if (
             method_name in sub_cls.methods
             and method_name not in sub_cls.abstract_methods
-            and not _has_unimplemented_abstract_methods(sub_cls, index)
+            and not _has_unimplemented_abstract_methods(sub_cls, index, unimpl_cache=unimpl_cache)
         ):
             fn = index.functions.get(sub_cls.methods[method_name])
             if fn is not None and fn.qualname not in seen_fn:
@@ -175,11 +207,41 @@ def _concrete_interface_implementors(
     return impl_fns
 
 
+def _resolve_callees_cached(
+    call: CallSite,
+    index: ProjectIndex,
+    cache: dict[tuple[str | None, tuple[str, ...]], list[FunctionInfo]],
+    impl_cache: dict[tuple[str, str], list[FunctionInfo]] | None = None,
+    unimpl_cache: dict[str, bool] | None = None,
+) -> list[FunctionInfo]:
+    if call.is_offloaded:
+        return []
+    key = (call.method_name, call.resolved_candidates)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    res = _resolve_project_callees_impl(
+        call, index, impl_cache=impl_cache, unimpl_cache=unimpl_cache
+    )
+    cache[key] = res
+    return res
+
+
 def resolve_project_callees(
     call: CallSite,
     index: ProjectIndex,
 ) -> list[FunctionInfo]:
     """Resolve *call* against project functions, inherited methods, and Protocol/ABC subclasses."""
+    return _resolve_project_callees_impl(call, index)
+
+
+def _resolve_project_callees_impl(
+    call: CallSite,
+    index: ProjectIndex,
+    *,
+    impl_cache: dict[tuple[str, str], list[FunctionInfo]] | None = None,
+    unimpl_cache: dict[str, bool] | None = None,
+) -> list[FunctionInfo]:
     if call.is_offloaded:
         return []
 
@@ -191,6 +253,20 @@ def resolve_project_callees(
             seen.add(fn.qualname)
             matches.append(fn)
 
+    def _get_impls(cls_info: ClassInfo, method_name: str) -> list[FunctionInfo]:
+        if impl_cache is not None:
+            ck = (cls_info.qualname, method_name)
+            if ck in impl_cache:
+                return impl_cache[ck]
+            out = _concrete_interface_implementors(
+                cls_info, method_name, index, unimpl_cache=unimpl_cache
+            )
+            impl_cache[ck] = out
+            return out
+        return _concrete_interface_implementors(
+            cls_info, method_name, index, unimpl_cache=unimpl_cache
+        )
+
     for cand in call.resolved_candidates:
         fn = index.functions.get(cand)
         if fn is not None:
@@ -198,7 +274,7 @@ def resolve_project_callees(
             if cls_info is not None and (
                 cls_info.is_protocol or fn.name in cls_info.abstract_methods
             ):
-                for impl in _concrete_interface_implementors(cls_info, fn.name, index):
+                for impl in _get_impls(cls_info, fn.name):
                     _add(impl)
             else:
                 _add(fn)
@@ -213,7 +289,7 @@ def resolve_project_callees(
             if cls_info is None:
                 continue
             if cls_info.is_protocol or call.method_name in cls_info.abstract_methods:
-                for impl in _concrete_interface_implementors(cls_info, call.method_name, index):
+                for impl in _get_impls(cls_info, call.method_name):
                     _add(impl)
             else:
                 inherited = _find_method_in_class_or_bases(cls_info, call.method_name, index)
@@ -248,9 +324,56 @@ def find_transitive_blocking_calls(
     max_depth: int,
     extra_blocking: frozenset[str],
     safe_calls: frozenset[str],
+    async_rel_filter: set[str] | None = None,
 ) -> tuple[list[TransitiveBlockingHit], list[TransitiveNestedLoopHit]]:
     """Trace shortest call chains from every `async def` through sync helpers."""
     if max_depth <= 0:
+        return [], []
+
+    callees_cache: dict[tuple[str | None, tuple[str, ...]], list[FunctionInfo]] = {}
+    impl_cache: dict[tuple[str, str], list[FunctionInfo]] = {}
+    unimpl_cache: dict[str, bool] = {}
+
+    def _callees(call: CallSite) -> list[FunctionInfo]:
+        return _resolve_callees_cached(
+            call, index, callees_cache, impl_cache=impl_cache, unimpl_cache=unimpl_cache
+        )
+
+    # Precompute reverse reachability across synchronous project functions so unreachable
+    # async entry calls skip BFS completely while preserving exact shortest chains.
+    direct_sink_fns: set[str] = set()
+    sync_reverse_edges: dict[str, set[str]] = {}
+    for sync_fn in index.functions.values():
+        if sync_fn.is_async:
+            continue
+        for call in sync_fn.calls:
+            if call.is_offloaded:
+                continue
+            if is_nested_loop_call(call, index, _callees_cache=callees_cache) is not None:
+                direct_sink_fns.add(sync_fn.qualname)
+                continue
+            if resolve_blocking_signature(call, extra_blocking, safe_calls) is not None:
+                direct_sink_fns.add(sync_fn.qualname)
+                continue
+            for next_fn in _callees(call):
+                if next_fn.is_async:
+                    continue
+                sync_reverse_edges.setdefault(next_fn.qualname, set()).add(sync_fn.qualname)
+
+    dist_to_sink: dict[str, int] = dict.fromkeys(direct_sink_fns, 1)
+    rev_queue: deque[str] = deque(direct_sink_fns)
+    while rev_queue:
+        target_qual = rev_queue.popleft()
+        cur_dist = dist_to_sink[target_qual]
+        if cur_dist >= max_depth:
+            continue
+        next_dist = cur_dist + 1
+        for caller_qual in sync_reverse_edges.get(target_qual, ()):
+            if caller_qual not in dist_to_sink:
+                dist_to_sink[caller_qual] = next_dist
+                rev_queue.append(caller_qual)
+
+    if not dist_to_sink:
         return [], []
 
     blocking_hits: list[TransitiveBlockingHit] = []
@@ -259,14 +382,16 @@ def find_transitive_blocking_calls(
     for async_fn in index.functions.values():
         if not async_fn.is_async:
             continue
+        if async_rel_filter is not None and async_fn.rel_posix not in async_rel_filter:
+            continue
 
         for entry_call in async_fn.calls:
             if entry_call.is_offloaded:
                 continue
 
-            # Only trace synchronous project helpers (async calls need `await` and stay async).
+            # Only trace synchronous project helpers capable of reaching a sink within max_depth.
             direct_sync_targets = [
-                fn for fn in resolve_project_callees(entry_call, index) if not fn.is_async
+                fn for fn in _callees(entry_call) if not fn.is_async and fn.qualname in dist_to_sink
             ]
             if not direct_sync_targets:
                 continue
@@ -314,7 +439,7 @@ def find_transitive_blocking_calls(
                     if call.is_offloaded:
                         continue
 
-                    loop_name = is_nested_loop_call(call, index)
+                    loop_name = is_nested_loop_call(call, index, _callees_cache=callees_cache)
                     if loop_name is not None:
                         term_key = (
                             current_fn.rel_posix,
@@ -383,8 +508,11 @@ def find_transitive_blocking_calls(
                         continue
 
                     if depth < max_depth:
-                        for next_fn in resolve_project_callees(call, index):
+                        for next_fn in _callees(call):
                             if next_fn.is_async or next_fn.qualname in visited:
+                                continue
+                            req_dist = dist_to_sink.get(next_fn.qualname)
+                            if req_dist is None or depth + req_dist > max_depth:
                                 continue
                             visited.add(next_fn.qualname)
                             next_hop = CallHop(

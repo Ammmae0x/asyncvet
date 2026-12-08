@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = "2.2"
+CACHE_SCHEMA_VERSION = "2.3"
+_RACY_MTIME_GUARD_NS = 2_000_000_000
 
 
 def compute_source_sha256(data: bytes) -> str:
@@ -53,10 +54,12 @@ def load_cached_payload(
     """Return validated JSON payload for *rel_posix* or `None` on miss/corruption."""
     entry = cache_entry_path(cache_root, rel_posix)
     try:
-        if not entry.is_file():
-            return None
-        data = json.loads(entry.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raw_bytes = entry.read_bytes()
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -71,6 +74,52 @@ def load_cached_payload(
     if not isinstance(module_data, dict):
         return None
     return data
+
+
+def load_cached_payload_with_stat(
+    cache_root: Path,
+    rel_posix: str,
+    config_key: str,
+    *,
+    file_size: int,
+    file_mtime_ns: int,
+    now_ns: int,
+) -> tuple[dict[str, Any] | None, str | None, bool]:
+    """Read cache JSON once; return `(payload, cached_sha, is_stat_hit)`.
+
+    When the cache entry is valid and `(file_size, file_mtime_ns)` matches with an mtime
+    safely outside the 2-second racy-git window, `is_stat_hit=True` lets callers skip
+    opening and hashing the source file. Otherwise `(data, cached_sha, False)` is returned
+    so callers only need to compute `sha256` without re-reading the JSON cache file.
+    Returns `(None, None, False)` on miss or corruption.
+    """
+    entry = cache_entry_path(cache_root, rel_posix)
+    try:
+        raw_bytes = entry.read_bytes()
+    except OSError:
+        return None, None, False
+    try:
+        data = json.loads(raw_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None, None, False
+    if not isinstance(data, dict):
+        return None, None, False
+    if (
+        data.get("schema_version") != CACHE_SCHEMA_VERSION
+        or data.get("rel_posix") != rel_posix
+        or data.get("config_key") != config_key
+    ):
+        return None, None, False
+    module_data = data.get("module")
+    cached_sha = data.get("file_sha256")
+    if not isinstance(module_data, dict) or not isinstance(cached_sha, str) or not cached_sha:
+        return None, None, False
+    is_stat_hit = (
+        data.get("file_size") == file_size
+        and data.get("file_mtime_ns") == file_mtime_ns
+        and abs(now_ns - file_mtime_ns) > _RACY_MTIME_GUARD_NS
+    )
+    return data, cached_sha, is_stat_hit
 
 
 def write_cached_payload(

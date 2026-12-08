@@ -375,3 +375,22 @@ def test_changed_since_renames_deletes_non_ascii_spaces_shallow_hint_and_multi_t
     out = json.loads(capsys.readouterr().out)
     flagged = {d["location"]["file"] for d in out["diagnostics"]}
     assert flagged == {"caf\u00e9 helper.py", "new_svc.py"}
+
+
+def test_racy_same_size_same_second_edit_still_invalidates_cache(tmp_path: Path) -> None:
+    target = tmp_path / "svc.py"
+    cache_dir = tmp_path / ".cache"
+    cfg = AsyncVetConfig(cache_dir=str(cache_dir), use_cache=True)
+
+    code_ok = "import time\nasync def run() -> None:\n    return   None\n"
+    code_bad = "import time\nasync def run() -> None:\n    time.sleep(0)\n"
+    assert len(code_ok.encode("utf-8")) == len(code_bad.encode("utf-8"))
+
+    target.write_text(code_ok, encoding="utf-8")
+    r1 = analyze_paths([tmp_path], config=cfg, root=tmp_path)
+    assert r1.diagnostics == ()
+
+    # Immediate same-size overwrite: 2s racy-mtime guard must fall back to SHA-256
+    target.write_text(code_bad, encoding="utf-8")
+    r2 = analyze_paths([tmp_path], config=cfg, root=tmp_path)
+    assert [d.rule_id for d in r2.diagnostics] == ["AV001"]

@@ -104,12 +104,19 @@ class LineSuppressions:
         return bool(rules and rule_id.upper() in rules)
 
 
+_EMPTY_SUPPRESSIONS = LineSuppressions(frozenset(), {})
+
+
 def parse_inline_suppressions(source: str) -> LineSuppressions:
     """Parse `# asyncvet: ignore[...]` and `# noqa: AVxxx` comments using tokenize.
 
     Using Python's tokenizer prevents `# asyncvet: ignore` inside string literals
     or multi-line docstrings from accidentally suppressing diagnostics.
     """
+    lowered = source.lower()
+    if "asyncvet" not in lowered and "noqa" not in lowered:
+        return _EMPTY_SUPPRESSIONS
+
     ignore_all: set[int] = set()
     by_line: dict[int, set[str]] = {}
 

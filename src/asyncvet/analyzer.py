@@ -190,39 +190,66 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
     for mod in index.modules.values():
         if mod.cached_intra_diagnostics is None:
             raw_intra: list[RawIntraDiagnostic] = []
+            mod_sync_lock_vars = frozenset(
+                name for name, typ in mod.module_var_types.items() if typ in SYNC_LOCK_TYPES
+            )
+            has_import_create_task = any(v == "asyncio.create_task" for v in mod.imports.values())
+            has_import_gather = any(v == "asyncio.gather" for v in mod.imports.values())
             for fn in mod.functions:
                 if not fn.is_async or fn.node is None:
                     continue
-                scope_nodes = _walk_own_scope(fn.node)
-                has_limiter = _has_async_limiter_for_fn(mod, fn)
-                _check_unbounded_gather(
-                    diagnostics,
-                    mod,
-                    fn,
-                    has_limiter,
-                    config,
-                    scope_nodes=scope_nodes,
-                    occ_tracker=occ_tracker,
-                    raw_sink=raw_intra,
+                (
+                    scope_nodes,
+                    has_gather_hint,
+                    has_create_task_hint,
+                    has_with,
+                    has_async_with,
+                    has_try,
+                    has_for_or_comp,
+                    has_acquire_call,
+                    has_sync_lock_ctor,
+                ) = _scan_own_scope_summary(
+                    fn.node,
+                    has_import_create_task=has_import_create_task,
+                    has_import_gather=has_import_gather,
                 )
+                has_limiter = _has_async_limiter_for_fn(mod, fn)
+                if not has_limiter and has_gather_hint:
+                    _check_unbounded_gather(
+                        diagnostics,
+                        mod,
+                        fn,
+                        has_limiter,
+                        config,
+                        scope_nodes=scope_nodes,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_intra,
+                    )
                 _check_sync_locks_and_iterators_and_tasks(
                     diagnostics,
                     mod,
                     fn,
                     config,
                     scope_nodes=scope_nodes,
+                    mod_sync_lock_vars=mod_sync_lock_vars,
+                    has_with=has_with,
+                    has_for_or_comp=has_for_or_comp,
+                    has_acquire_call=has_acquire_call,
+                    has_sync_lock_ctor=has_sync_lock_ctor,
+                    has_create_task_hint=has_create_task_hint,
                     occ_tracker=occ_tracker,
                     raw_sink=raw_intra,
                 )
-                _check_cancellation_and_retries(
-                    diagnostics,
-                    mod,
-                    fn,
-                    config,
-                    scope_nodes=scope_nodes,
-                    occ_tracker=occ_tracker,
-                    raw_sink=raw_intra,
-                )
+                if has_try or has_with or has_async_with:
+                    _check_cancellation_and_retries(
+                        diagnostics,
+                        mod,
+                        fn,
+                        config,
+                        scope_nodes=scope_nodes,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_intra,
+                    )
             mod.cached_intra_diagnostics = raw_intra
 
         for raw in mod.cached_intra_diagnostics:
@@ -525,22 +552,31 @@ def _check_sync_locks_and_iterators_and_tasks(
     config: AsyncVetConfig,
     *,
     scope_nodes: list[ast.AST],
+    mod_sync_lock_vars: frozenset[str] | None = None,
+    has_with: bool = True,
+    has_for_or_comp: bool = True,
+    has_acquire_call: bool = True,
+    has_sync_lock_ctor: bool = True,
+    has_create_task_hint: bool = True,
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
 ) -> None:
     cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
-    sync_lock_vars: set[str] = set()
+    sync_lock_vars: set[str] = (
+        set(mod_sync_lock_vars)
+        if mod_sync_lock_vars is not None
+        else {name for name, typ in mod.module_var_types.items() if typ in SYNC_LOCK_TYPES}
+    )
     sync_lock_attrs: set[str] = set()
     blocking_iter_vars: set[str] = set()
 
-    for name, typ in mod.module_var_types.items():
-        if typ in SYNC_LOCK_TYPES:
-            sync_lock_vars.add(name)
     for name, typ in fn.local_types.items():
         if typ in SYNC_LOCK_TYPES:
             sync_lock_vars.add(name)
         else:
             sync_lock_vars.discard(name)
+            if typ in {"builtins.open", "io.open"}:
+                blocking_iter_vars.add(name)
     if cls_info is not None:
         visited_cls: set[str] = set()
         cls_queue: deque[str] = deque([cls_info.qualname])
@@ -556,10 +592,6 @@ def _check_sync_locks_and_iterators_and_tasks(
                 if typ in SYNC_LOCK_TYPES:
                     sync_lock_attrs.add(attr)
             cls_queue.extend(cobj.bases)
-
-    for name, typ in fn.local_types.items():
-        if typ in {"builtins.open", "io.open"}:
-            blocking_iter_vars.add(name)
 
     def _is_sync_lock_expr(expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name) and expr.id in sync_lock_vars:
@@ -584,103 +616,114 @@ def _check_sync_locks_and_iterators_and_tasks(
                     return resolved
         return None
 
-    for node in scope_nodes:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            raw = expr_to_dotted(node.value.func)
-            if raw in {"open", "io.open", "builtins.open"}:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        blocking_iter_vars.add(target.id)
-        elif isinstance(node, ast.With):
-            for item in node.items:
-                if (
-                    isinstance(item.context_expr, ast.Call)
-                    and expr_to_dotted(item.context_expr.func)
-                    in {"open", "io.open", "builtins.open"}
-                    and isinstance(item.optional_vars, ast.Name)
-                ):
-                    blocking_iter_vars.add(item.optional_vars.id)
+    if has_for_or_comp:
+        for node in scope_nodes:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                raw = expr_to_dotted(node.value.func)
+                if raw in {"open", "io.open", "builtins.open"}:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            blocking_iter_vars.add(target.id)
+            elif isinstance(node, ast.With):
+                for item in node.items:
+                    if (
+                        isinstance(item.context_expr, ast.Call)
+                        and expr_to_dotted(item.context_expr.func)
+                        in {"open", "io.open", "builtins.open"}
+                        and isinstance(item.optional_vars, ast.Name)
+                    ):
+                        blocking_iter_vars.add(item.optional_vars.id)
 
-    for node in scope_nodes:
-        if isinstance(node, ast.With):
-            for item in node.items:
-                lock_name = _is_sync_lock_expr(item.context_expr)
-                if lock_name is not None:
+    has_lock_candidates = bool(sync_lock_vars or sync_lock_attrs or has_sync_lock_ctor)
+    if (
+        (has_with and has_lock_candidates)
+        or (has_acquire_call and has_lock_candidates)
+        or has_for_or_comp
+    ):
+        for node in scope_nodes:
+            if isinstance(node, ast.With) and has_lock_candidates:
+                for item in node.items:
+                    lock_name = _is_sync_lock_expr(item.context_expr)
+                    if lock_name is not None:
+                        _emit(
+                            diagnostics,
+                            rule_id="AV003",
+                            mod=mod,
+                            line=item.context_expr.lineno,
+                            col=item.context_expr.col_offset + 1,
+                            end_line=getattr(item.context_expr, "end_lineno", None),
+                            end_col=getattr(item.context_expr, "end_col_offset", None),
+                            message=(
+                                f"Synchronous lock `{lock_name}` acquired via `with` in "
+                                f"async function `{fn.name}`"
+                            ),
+                            symbol=lock_name,
+                            suggestion=(
+                                "Replace `threading.Lock` with `asyncio.Lock` + `async with`."
+                            ),
+                            expression=f"with {lock_name}",
+                            config=config,
+                            enclosing_qualname=fn.qualname,
+                            occ_tracker=occ_tracker,
+                            raw_sink=raw_sink,
+                        )
+            elif isinstance(node, ast.Call) and has_acquire_call and has_lock_candidates:
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "acquire"
+                    and (lock_name := _is_sync_lock_expr(node.func.value)) is not None
+                ):
                     _emit(
                         diagnostics,
                         rule_id="AV003",
                         mod=mod,
-                        line=item.context_expr.lineno,
-                        col=item.context_expr.col_offset + 1,
-                        end_line=getattr(item.context_expr, "end_lineno", None),
-                        end_col=getattr(item.context_expr, "end_col_offset", None),
+                        line=node.lineno,
+                        col=node.col_offset + 1,
+                        end_line=getattr(node, "end_lineno", None),
+                        end_col=getattr(node, "end_col_offset", None),
                         message=(
-                            f"Synchronous lock `{lock_name}` acquired via `with` in "
+                            f"Synchronous lock `{lock_name}.acquire()` called inside "
                             f"async function `{fn.name}`"
                         ),
                         symbol=lock_name,
-                        suggestion="Replace `threading.Lock` with `asyncio.Lock` + `async with`.",
-                        expression=f"with {lock_name}",
+                        suggestion="Use `async with asyncio.Lock():` instead.",
+                        expression=f"{lock_name}.acquire()",
                         config=config,
                         enclosing_qualname=fn.qualname,
                         occ_tracker=occ_tracker,
                         raw_sink=raw_sink,
                     )
-        elif isinstance(node, ast.Call):
-            if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "acquire"
-                and (lock_name := _is_sync_lock_expr(node.func.value)) is not None
-            ):
-                _emit(
+            elif isinstance(node, (ast.For, ast.comprehension)):
+                _check_blocking_for_iter(
                     diagnostics,
-                    rule_id="AV003",
-                    mod=mod,
-                    line=node.lineno,
-                    col=node.col_offset + 1,
-                    end_line=getattr(node, "end_lineno", None),
-                    end_col=getattr(node, "end_col_offset", None),
-                    message=(
-                        f"Synchronous lock `{lock_name}.acquire()` called inside "
-                        f"async function `{fn.name}`"
-                    ),
-                    symbol=lock_name,
-                    suggestion="Use `async with asyncio.Lock():` instead.",
-                    expression=f"{lock_name}.acquire()",
-                    config=config,
-                    enclosing_qualname=fn.qualname,
+                    mod,
+                    fn,
+                    node.iter,
+                    blocking_iter_vars,
+                    config,
                     occ_tracker=occ_tracker,
                     raw_sink=raw_sink,
                 )
-        elif isinstance(node, (ast.For, ast.comprehension)):
-            _check_blocking_for_iter(
-                diagnostics,
-                mod,
-                fn,
-                node.iter,
-                blocking_iter_vars,
-                config,
-                occ_tracker=occ_tracker,
-                raw_sink=raw_sink,
-            )
 
-    _check_sync_lock_held_across_await(
-        diagnostics,
-        mod,
-        fn,
-        config,
-        is_sync_lock_expr=_is_sync_lock_expr,
-        occ_tracker=occ_tracker,
-        raw_sink=raw_sink,
-    )
-    _check_dangling_tasks(
-        diagnostics,
-        mod,
-        fn,
-        config,
-        occ_tracker=occ_tracker,
-        raw_sink=raw_sink,
-    )
+    if has_lock_candidates and (has_with or has_acquire_call):
+        _check_sync_lock_held_across_await(
+            diagnostics,
+            mod,
+            fn,
+            config,
+            is_sync_lock_expr=_is_sync_lock_expr,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
+        )
+    if has_create_task_hint:
+        _check_dangling_tasks(
+            diagnostics,
+            mod,
+            fn,
+            config,
+            occ_tracker=occ_tracker,
+            raw_sink=raw_sink,
+        )
 
 
 def _check_sync_lock_held_across_await(
@@ -2410,16 +2453,114 @@ def _is_self_recursive_call(call: ast.Call, fn: FunctionInfo) -> bool:
     )
 
 
+_LEAF_AST_TYPES: tuple[type[ast.AST], ...] = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
+_SYNC_LOCK_BASENAMES: frozenset[str] = frozenset(
+    {"Lock", "RLock", "Semaphore", "BoundedSemaphore", "Condition"}
+)
+
+
+def _scan_own_scope_summary(
+    root: ast.AST,
+    *,
+    has_import_create_task: bool,
+    has_import_gather: bool,
+) -> tuple[list[ast.AST], bool, bool, bool, bool, bool, bool, bool, bool]:
+    """Walk *root* once, returning scope nodes and lightweight rule-dispatch hints."""
+    visited: list[ast.AST] = []
+    has_gather = False
+    has_create_task = False
+    has_with = False
+    has_async_with = False
+    has_try = False
+    has_for = False
+    has_acquire = False
+    has_lock_ctor = False
+
+    stack: list[ast.AST] = list(ast.iter_child_nodes(root))
+    while stack:
+        current = stack.pop()
+        if isinstance(current, _LEAF_AST_TYPES):
+            continue
+        visited.append(current)
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(current, ast.With):
+            has_with = True
+        elif isinstance(current, ast.AsyncWith):
+            has_async_with = True
+        elif isinstance(current, (ast.Try, ast.TryStar)):
+            has_try = True
+        elif isinstance(current, (ast.For, ast.comprehension)):
+            has_for = True
+        elif isinstance(current, ast.Call):
+            fn_expr = current.func
+            if isinstance(fn_expr, ast.Attribute):
+                attr = fn_expr.attr
+                if attr == "gather":
+                    has_gather = True
+                elif attr == "create_task":
+                    has_create_task = True
+                elif attr == "acquire":
+                    has_acquire = True
+                elif attr in _SYNC_LOCK_BASENAMES:
+                    has_lock_ctor = True
+            elif isinstance(fn_expr, ast.Name):
+                nid = fn_expr.id
+                if nid == "gather" or has_import_gather:
+                    has_gather = True
+                if nid == "create_task" or has_import_create_task:
+                    has_create_task = True
+                if nid in _SYNC_LOCK_BASENAMES:
+                    has_lock_ctor = True
+        for field_name in current._fields:
+            val = getattr(current, field_name)
+            if isinstance(val, ast.AST):
+                if not isinstance(val, _LEAF_AST_TYPES):
+                    stack.append(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES):
+                        stack.append(item)
+    return (
+        visited,
+        has_gather,
+        has_create_task,
+        has_with,
+        has_async_with,
+        has_try,
+        has_for,
+        has_acquire,
+        has_lock_ctor,
+    )
+
+
 def _walk_own_scope(root: ast.AST) -> list[ast.AST]:
     """Yield AST nodes within the current function scope without entering nested defs/classes."""
     visited: list[ast.AST] = []
     stack: list[ast.AST] = list(ast.iter_child_nodes(root))
     while stack:
         current = stack.pop()
+        if isinstance(current, _LEAF_AST_TYPES):
+            continue
         visited.append(current)
         if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        stack.extend(ast.iter_child_nodes(current))
+        for field_name in current._fields:
+            val = getattr(current, field_name)
+            if isinstance(val, ast.AST):
+                if not isinstance(val, _LEAF_AST_TYPES):
+                    stack.append(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES):
+                        stack.append(item)
     return visited
 
 
