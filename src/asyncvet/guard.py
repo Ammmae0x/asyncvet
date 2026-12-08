@@ -61,6 +61,9 @@ _FALLBACK_ORIGINALS: dict[str, Any] = {
     "builtins.open": builtins.open,
     "io.open": io.open,
     "socket.socket.connect": socket.socket.connect,
+    "socket.getaddrinfo": socket.getaddrinfo,
+    "socket.gethostbyname": socket.gethostbyname,
+    "socket.gethostbyaddr": socket.gethostbyaddr,
     "subprocess.run": subprocess.run,
     "subprocess.call": subprocess.call,
     "subprocess.check_call": subprocess.check_call,
@@ -201,6 +204,29 @@ def _guarded_socket_connect(self: socket.socket, address: Any) -> Any:
     return orig(self, address)
 
 
+def _guarded_dns_factory(key: str) -> Any:
+    def _wrapper(*args: Any, **kwargs: Any) -> Any:
+        guard = _current_guard()
+        if guard is not None and guard.config.block_io:
+            target = repr(args[0]) if args else ""
+            guard._handle_violation(
+                "blocking-io",
+                f"Synchronous `{key}({target})` called on the asyncio event-loop thread; "
+                "use `await asyncio.get_running_loop().getaddrinfo(...)` or "
+                "`await asyncio.to_thread(...)`.",
+                exc_type=BlockingCallError,
+            )
+        orig = _get_original(key)
+        prev_hook = getattr(_IN_HOOK, "active", False)
+        _IN_HOOK.active = True
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            _IN_HOOK.active = prev_hook
+
+    return _wrapper
+
+
 def _guarded_subprocess_factory(key: str) -> Any:
     def _wrapper(*args: Any, **kwargs: Any) -> Any:
         guard = _current_guard()
@@ -247,6 +273,9 @@ def _guarded_create_task(
 
 _PATCHED_OPEN = _guarded_open_factory("builtins.open")
 _PATCHED_IO_OPEN = _guarded_open_factory("io.open")
+_PATCHED_GETADDRINFO = _guarded_dns_factory("socket.getaddrinfo")
+_PATCHED_GETHOSTBYNAME = _guarded_dns_factory("socket.gethostbyname")
+_PATCHED_GETHOSTBYADDR = _guarded_dns_factory("socket.gethostbyaddr")
 _PATCHED_RUN = _guarded_subprocess_factory("subprocess.run")
 _PATCHED_CALL = _guarded_subprocess_factory("subprocess.call")
 _PATCHED_CHECK_CALL = _guarded_subprocess_factory("subprocess.check_call")
@@ -259,6 +288,9 @@ _PATCH_TARGETS: dict[str, tuple[Any, str, Any]] = {
     "builtins.open": (builtins, "open", _PATCHED_OPEN),
     "io.open": (io, "open", _PATCHED_IO_OPEN),
     "socket.socket.connect": (socket.socket, "connect", _guarded_socket_connect),
+    "socket.getaddrinfo": (socket, "getaddrinfo", _PATCHED_GETADDRINFO),
+    "socket.gethostbyname": (socket, "gethostbyname", _PATCHED_GETHOSTBYNAME),
+    "socket.gethostbyaddr": (socket, "gethostbyaddr", _PATCHED_GETHOSTBYADDR),
     "subprocess.run": (subprocess, "run", _PATCHED_RUN),
     "subprocess.call": (subprocess, "call", _PATCHED_CALL),
     "subprocess.check_call": (subprocess, "check_call", _PATCHED_CHECK_CALL),
