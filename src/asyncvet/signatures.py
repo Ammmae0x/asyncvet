@@ -373,6 +373,60 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "network",
         ),
         BlockingSignature(
+            "grpc.insecure_channel",
+            "creates a synchronous gRPC channel performing blocking network I/O on the event loop",
+            "Use `grpc.aio.insecure_channel` instead.",
+            "network",
+        ),
+        BlockingSignature(
+            "grpc.secure_channel",
+            "creates a synchronous gRPC channel performing blocking network I/O on the event loop",
+            "Use `grpc.aio.secure_channel` instead.",
+            "network",
+        ),
+        BlockingSignature(
+            "dns.resolver.resolve",
+            "performs synchronous DNS resolution on the event loop",
+            "Use `dns.asyncresolver.resolve` or offload via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "dns.resolver.query",
+            "performs synchronous DNS query on the event loop",
+            "Use `dns.asyncresolver.resolve` or offload via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "dns.resolver.Resolver.resolve",
+            "performs synchronous DNS resolution via `dns.resolver.Resolver` on the event loop",
+            (
+                "Use `dns.asyncresolver.Resolver.resolve` or offload via "
+                "`await asyncio.to_thread(...)`."
+            ),
+            "network",
+        ),
+        BlockingSignature(
+            "dns.resolver.Resolver.query",
+            "performs synchronous DNS query via `dns.resolver.Resolver` on the event loop",
+            (
+                "Use `dns.asyncresolver.Resolver.resolve` or offload via "
+                "`await asyncio.to_thread(...)`."
+            ),
+            "network",
+        ),
+        BlockingSignature(
+            "ldap3.Connection",
+            "performs synchronous LDAP connection I/O on the event loop",
+            "Offload `ldap3` calls via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
+            "ldap3.Server",
+            "performs synchronous LDAP server discovery I/O on the event loop",
+            "Offload `ldap3` calls via `await asyncio.to_thread(...)`.",
+            "network",
+        ),
+        BlockingSignature(
             "hashlib.pbkdf2_hmac",
             "runs CPU-intensive key derivation directly on the event loop",
             "Offload CPU-heavy hashing via `await asyncio.to_thread(hashlib.pbkdf2_hmac, ...)`.",
@@ -487,6 +541,16 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
                 f"performs synchronous TAR I/O via `TarFile.{tar_op}` on the event loop",
                 f"Offload `tf.{tar_op}(...)` with `await asyncio.to_thread(...)`.",
                 "filesystem",
+            )
+        )
+
+    for sftp_op in ("get", "put", "listdir"):
+        sigs.append(
+            BlockingSignature(
+                f"paramiko.SFTPClient.{sftp_op}",
+                f"performs blocking SFTP I/O via `SFTPClient.{sftp_op}` on the event loop",
+                "Use `asyncssh` or offload via `await asyncio.to_thread(...)`.",
+                "network",
             )
         )
 
