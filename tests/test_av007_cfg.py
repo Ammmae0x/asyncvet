@@ -470,3 +470,79 @@ async def redefined_module_member(child, replacement):
 """
     )
     assert [d.rule_id for d in report.diagnostics] == ["AV007"] * 10
+
+
+def test_contextmanager_exit_bridges_do_not_trigger_av007(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+from contextlib import asynccontextmanager as context_bridge
+
+async def sync_bridge(cm):
+    try:
+        yield cm.__enter__()
+    except BaseException as exc:
+        if not cm.__exit__(type(exc), exc, exc.__traceback__):
+            raise
+
+@context_bridge
+async def async_bridge(cm):
+    try:
+        yield await cm.__aenter__()
+    except BaseException as exc:
+        if not await cm.__aexit__(type(exc), exc, exc.__traceback__):
+            raise
+"""
+    )
+    assert [d.rule_id for d in report.diagnostics if d.rule_id == "AV007"] == []
+
+
+def test_similar_non_protocol_guards_still_trigger_av007(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def unrelated_manager(cm, other):
+    try:
+        yield cm.__enter__()
+    except BaseException as exc:
+        if not other.__exit__(type(exc), exc, exc.__traceback__):
+            raise
+
+@asynccontextmanager
+async def missing_await(cm):
+    try:
+        yield await cm.__aenter__()
+    except BaseException as exc:
+        if not cm.__aexit__(type(exc), exc, exc.__traceback__):
+            raise
+
+@asynccontextmanager
+async def missing_exception_details(cm):
+    try:
+        yield cm.__enter__()
+    except BaseException:
+        if not cm.__exit__(None, None, None):
+            raise
+
+async def unrelated_yield(cm):
+    try:
+        yield await run()
+    except BaseException as exc:
+        if not cm.__exit__(type(exc), exc, exc.__traceback__):
+            raise
+
+async def swallow(log_only):
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        if log_only:
+            pass
+"""
+    )
+    assert [d.rule_id for d in report.diagnostics if d.rule_id == "AV007"] == ["AV007"] * 5

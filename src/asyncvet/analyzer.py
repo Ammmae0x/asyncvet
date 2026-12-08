@@ -2136,7 +2136,11 @@ def _check_cancellation_block(
                     catches_cancel
                     and not _block_always_terminates_by_raise(handler.body)
                     and not (
-                        isinstance(node, ast.Try) and _is_task_cancelling_cleanup(handler, mod, fn)
+                        isinstance(node, ast.Try)
+                        and (
+                            _is_task_cancelling_cleanup(handler, mod, fn)
+                            or _is_contextmanager_exit_bridge(node, handler)
+                        )
                     )
                 ):
                     def_ok, def_groups = _deferred_reraise_termination(
@@ -2398,6 +2402,61 @@ def _is_task_cancelling_cleanup(
         )
         and _guard_refers_to_import(current.func, frozenset({"asyncio.current_task"}), mod, fn)
     )
+
+
+def _is_contextmanager_exit_bridge(node: ast.Try, handler: ast.ExceptHandler) -> bool:
+    """Recognize direct delegation of exception suppression to the entered manager."""
+    if handler.name is None:
+        return False
+
+    match handler.body:
+        case [
+            ast.If(
+                test=ast.UnaryOp(op=ast.Not(), operand=exit_expr),
+                body=[ast.Raise(exc=None, cause=None)],
+                orelse=[],
+            )
+        ]:
+            pass
+        case _:
+            return False
+
+    match node.body:
+        case [ast.Expr(value=ast.Yield(value=enter_expr))] if enter_expr is not None:
+            pass
+        case _:
+            return False
+
+    if isinstance(enter_expr, ast.Await) and isinstance(exit_expr, ast.Await):
+        enter_expr, exit_expr = enter_expr.value, exit_expr.value
+        enter_name, exit_name = "__aenter__", "__aexit__"
+    else:
+        enter_name, exit_name = "__enter__", "__exit__"
+
+    enter = _zero_arg_call(enter_expr)
+    if not (
+        enter is not None
+        and isinstance(enter.func, ast.Attribute)
+        and enter.func.attr == enter_name
+        and isinstance(enter.func.value, ast.Name)
+        and isinstance(exit_expr, ast.Call)
+        and isinstance(exit_expr.func, ast.Attribute)
+        and exit_expr.func.attr == exit_name
+        and isinstance(exit_expr.func.value, ast.Name)
+        and enter.func.value.id == exit_expr.func.value.id != handler.name
+        and not exit_expr.keywords
+    ):
+        return False
+
+    match exit_expr.args:
+        case [
+            ast.Call(func=ast.Name(id="type"), args=[ast.Name(id=type_arg)], keywords=[]),
+            ast.Name(id=value_arg),
+            ast.Attribute(value=ast.Name(id=traceback_arg), attr="__traceback__"),
+        ]:
+            return type_arg == value_arg == traceback_arg == handler.name
+        case _:
+            return False
 
 
 def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -> bool:
