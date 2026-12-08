@@ -1264,6 +1264,28 @@ def index_project(
     return index
 
 
+def save_module_to_cache(
+    mod: ModuleInfo,
+    root: Path,
+    config: AsyncVetConfig,
+) -> None:
+    """Persist a single freshly analyzed module to the JSON disk cache."""
+    if not config.use_cache or mod.from_cache or not mod.file_sha256:
+        return
+    import asyncvet
+
+    resolved_root = root.resolve()
+    cache_root = Path(config.cache_dir)
+    if not cache_root.is_absolute():
+        cache_root = resolved_root / cache_root
+    config_key = make_cache_config_key(
+        tool_version=asyncvet.__version__,
+        extra_offloads=tuple(sorted(config.offload_functions)),
+    )
+    payload = _serialize_cached_module(mod, config_key)
+    write_cached_payload(cache_root, mod.rel_posix, payload)
+
+
 def save_uncached_modules_to_cache(
     index: ProjectIndex,
     config: AsyncVetConfig,
@@ -1286,6 +1308,133 @@ def save_uncached_modules_to_cache(
             continue
         payload = _serialize_cached_module(mod, config_key)
         write_cached_payload(cache_root, mod.rel_posix, payload)
+
+
+def update_module_in_index(
+    index: ProjectIndex,
+    file_path: Path,
+    source: str | None,
+    config: AsyncVetConfig,
+    *,
+    is_unsaved: bool = False,
+) -> tuple[ModuleInfo | None, str | None]:
+    """Incrementally re-index *file_path* inside *index* without re-parsing other files.
+
+    When *source* is provided, parses the in-memory text; when *source* is `None`, reads
+    from disk (or removes the module if the file was deleted). On `SyntaxError` or decode
+    failure, leaves the existing *index* untouched and returns `(None, error_message)`.
+    """
+    resolved_root = index.root.resolve()
+    resolved_file = file_path.resolve()
+    try:
+        rel_posix = resolved_file.relative_to(resolved_root).as_posix()
+    except ValueError:
+        rel_posix = file_path.name
+    module_name = _module_name_for_path(file_path, resolved_root, rel_posix=rel_posix)
+
+    file_size = 0
+    file_mtime_ns = 0
+    file_sha256 = ""
+
+    if source is None:
+        if not resolved_file.is_file():
+            old_mod = index.modules.pop(module_name, None)
+            if old_mod is not None:
+                for old_fn in old_mod.functions:
+                    index.functions.pop(old_fn.qualname, None)
+                for old_cls in old_mod.classes:
+                    index.classes.pop(old_cls, None)
+                index.files_scanned = len(index.modules)
+                _build_class_hierarchy(index)
+            return None, None
+        try:
+            st = resolved_file.stat()
+            file_size = st.st_size
+            file_mtime_ns = st.st_mtime_ns
+            if file_size > config.max_file_size_bytes:
+                return None, f"Skipped file exceeding {config.max_file_size_bytes} bytes"
+            raw_bytes = resolved_file.read_bytes()
+            text = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return None, str(exc)
+        if config.use_cache and not is_unsaved:
+            file_sha256 = compute_source_sha256(raw_bytes)
+    else:
+        raw_bytes = source.encode("utf-8")
+        file_size = len(raw_bytes)
+        if file_size > config.max_file_size_bytes:
+            return None, f"Skipped file exceeding {config.max_file_size_bytes} bytes"
+        text = source
+        if config.use_cache and not is_unsaved:
+            try:
+                if resolved_file.is_file():
+                    st = resolved_file.stat()
+                    file_mtime_ns = st.st_mtime_ns
+            except OSError:
+                file_mtime_ns = 0
+            file_sha256 = compute_source_sha256(raw_bytes)
+
+    try:
+        tree = ast.parse(text, filename=str(resolved_file))
+    except SyntaxError as exc:
+        return None, f"SyntaxError at line {exc.lineno}: {exc.msg}"
+
+    # Remove only the old module's symbol entries after AST parsing succeeds.
+    old_mod = index.modules.pop(module_name, None)
+    if old_mod is not None:
+        for old_fn in old_mod.functions:
+            index.functions.pop(old_fn.qualname, None)
+        for old_cls in old_mod.classes:
+            index.classes.pop(old_cls, None)
+
+    mod = ModuleInfo(
+        module_name=module_name,
+        file=resolved_file,
+        rel_posix=rel_posix,
+        source=text,
+        lines=tuple(text.splitlines()),
+        tree=tree,
+        suppressions=parse_inline_suppressions(text),
+        file_sha256=file_sha256,
+        file_size=file_size,
+        file_mtime_ns=file_mtime_ns,
+    )
+    _collect_module_symbols(mod, index)
+    mod.raw_imports = dict(mod.imports)
+    index.modules[module_name] = mod
+
+    # Refresh cross-module import aliases without re-parsing any other module.
+    for other_mod in index.modules.values():
+        if other_mod.raw_imports:
+            other_mod.imports = dict(other_mod.raw_imports)
+    _resolve_star_imports(index)
+    _resolve_sibling_imports(index)
+    _resolve_package_reexports(index)
+
+    _finalize_class_metadata(index)
+    _resolve_function_return_types(index)
+    _build_class_hierarchy(index)
+
+    extra_offloads = frozenset(config.offload_functions)
+    mod_limiters = _build_mod_limiter_name_set(mod)
+    ordered_fns = sorted(mod.functions, key=lambda f: (f.name != "__init__", f.is_async))
+    for fn in ordered_fns:
+        cls_info = mod.classes.get(fn.class_qualname) if fn.class_qualname else None
+        _FunctionBodyCollector(
+            mod,
+            fn,
+            cls_info,
+            extra_offloads,
+            index,
+            mod_limiter_names=mod_limiters,
+        ).collect()
+
+    for other_mod in index.modules.values():
+        if other_mod is not mod and other_mod.from_cache:
+            _refresh_cached_module_bindings(other_mod, index)
+
+    index.files_scanned = len(index.modules)
+    return mod, None
 
 
 def _collect_module_symbols(mod: ModuleInfo, index: ProjectIndex) -> None:

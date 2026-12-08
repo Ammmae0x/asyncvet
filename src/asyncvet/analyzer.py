@@ -181,13 +181,22 @@ def _emit(
     )
 
 
-def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnostic]:
+def analyze_index(
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+    *,
+    target_rel_paths: set[str] | None = None,
+) -> tuple[Diagnostic, ...]:
+    """Run static rules on *index* (optionally scoped to *target_rel_paths*) and return sorted."""
     diagnostics: list[Diagnostic] = []
     extra_blocking = frozenset(config.extra_blocking_calls)
     safe_calls = frozenset(config.safe_calls)
     occ_tracker: dict[tuple[str, str, str, str, str], int] = {}
 
     for mod in index.modules.values():
+        in_scope = target_rel_paths is None or mod.rel_posix in target_rel_paths
+        if not in_scope:
+            continue
         if mod.cached_intra_diagnostics is None:
             raw_intra: list[RawIntraDiagnostic] = []
             mod_sync_lock_vars = frozenset(
@@ -296,6 +305,7 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
         max_depth=config.max_depth,
         extra_blocking=extra_blocking,
         safe_calls=safe_calls,
+        async_rel_filter=target_rel_paths,
     )
     for hit in blk_hits:
         mod = index.modules[hit.async_fn.module_name]
@@ -348,7 +358,12 @@ def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnost
             occ_tracker=occ_tracker,
         )
 
-    return diagnostics
+    diagnostics.sort(key=lambda d: d.sort_key())
+    return tuple(diagnostics)
+
+
+def _run_all_rules(index: ProjectIndex, config: AsyncVetConfig) -> list[Diagnostic]:
+    return list(analyze_index(index, config))
 
 
 def _has_async_limiter_for_fn(mod: ModuleInfo, fn: FunctionInfo) -> bool:

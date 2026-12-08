@@ -289,3 +289,314 @@ def test_lsp_exit_without_shutdown_returns_one() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_lsp_incremental_large_workspace_didsave_reverse_graph_and_edge_cases(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from asyncvet.lsp import path_to_uri
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    outside_py = tmp_path / "outside.py"
+    outside_py.write_text("import time\nasync def f(): time.sleep(1)\n", encoding="utf-8")
+
+    # Build 180-file workspace: api.py -> service.py -> db.py + 177 sibling modules
+    db_py = ws / "db.py"
+    svc_py = ws / "service.py"
+    api_py = ws / "api.py"
+    db_py.write_text(
+        "import requests\n\ndef fetch_user() -> int:\n    return requests.get('https://x.invalid').status_code\n",
+        encoding="utf-8",
+    )
+    svc_py.write_text(
+        "from db import fetch_user\n\ndef load_profile() -> int:\n    return fetch_user()\n",
+        encoding="utf-8",
+    )
+    api_bad = (
+        "from service import load_profile\n\n"
+        "async def endpoint() -> int:\n"
+        "    return load_profile()\n"
+    )
+    api_py.write_text(api_bad, encoding="utf-8")
+    for idx in range(177):
+        (ws / f"mod_{idx:03d}.py").write_text(
+            f"async def sibling_{idx}(x: int) -> int:\n    return x + {idx}\n",
+            encoding="utf-8",
+        )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "asyncvet", "lsp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    try:
+        root_uri = path_to_uri(ws)
+        api_uri = path_to_uri(api_py)
+        db_uri = path_to_uri(db_py)
+
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"processId": None, "rootUri": root_uri, "capabilities": {}},
+                }
+            )
+        )
+        proc.stdin.write(_encode_lsp({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        proc.stdin.flush()
+        assert _read_until_id(proc.stdout, 1)["result"]["serverInfo"]["name"] == "asyncvet"
+
+        # Verify persistent single-module incremental engine does not re-scan disk on didChange
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": api_uri,
+                            "languageId": "python",
+                            "version": 1,
+                            "text": api_bad,
+                        }
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        pub_open = _read_until_method(proc.stdout, "textDocument/publishDiagnostics")
+        assert [d["code"] for d in pub_open["params"]["diagnostics"]] == ["AV002"]
+
+        # Ignore non-Python, non-file URIs, and out-of-workspace files cleanly without errors
+        for ignored_uri, ignored_text in [
+            ("untitled:Untitled-1", "import time"),
+            ("git:/repo/mod.py", "import time"),
+            (path_to_uri(ws / "README.md"), "# docs\n"),
+            (path_to_uri(outside_py), "import time\nasync def f(): time.sleep(1)\n"),
+        ]:
+            proc.stdin.write(
+                _encode_lsp(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didOpen",
+                        "params": {
+                            "textDocument": {
+                                "uri": ignored_uri,
+                                "languageId": "plaintext",
+                                "version": 1,
+                                "text": ignored_text,
+                            }
+                        },
+                    }
+                )
+            )
+            proc.stdin.write(
+                _encode_lsp(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didClose",
+                        "params": {"textDocument": {"uri": ignored_uri}},
+                    }
+                )
+            )
+
+        # Mid-keystroke SyntaxError followed immediately by rapid valid didChange (timed)
+        t_change_start = time.perf_counter()
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": api_uri, "version": 2},
+                        "contentChanges": [{"text": "async def endpoint(:\n    pass\n"}],
+                    },
+                }
+            )
+        )
+        api_with_sleep = api_bad + "\nimport time\nasync def slow() -> None:\n    time.sleep(0.1)\n"
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": api_uri, "version": 3},
+                        "contentChanges": [{"text": api_with_sleep}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        pub_valid = _read_until_method(proc.stdout, "textDocument/publishDiagnostics")
+        change_elapsed_s = time.perf_counter() - t_change_start
+        assert change_elapsed_s < 5.0
+        assert sorted(d["code"] for d in pub_valid["params"]["diagnostics"]) == ["AV001", "AV002"]
+
+        # Restore api.py content, fix db.py and didSave -> api.py clears via reverse call graph!
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": api_uri, "version": 4},
+                        "contentChanges": [{"text": api_bad}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        _ = _read_until_method(proc.stdout, "textDocument/publishDiagnostics")
+
+        db_clean = "def fetch_user() -> int:\n    return 42\n"
+        db_py.write_text(db_clean, encoding="utf-8")
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didSave",
+                    "params": {"textDocument": {"uri": db_uri}, "text": db_clean},
+                }
+            )
+        )
+        proc.stdin.flush()
+
+        seen_uris: dict[str, list[Any]] = {}
+        for _ in range(8):
+            note = _read_lsp_from_pipe(proc.stdout)
+            if note.get("method") == "textDocument/publishDiagnostics":
+                seen_uris[note["params"]["uri"]] = note["params"]["diagnostics"]
+                if api_uri in seen_uris:
+                    break
+        assert seen_uris[api_uri] == []
+
+        # Re-introduce blocking call in db.py and didSave -> AV002 returns on api.py
+        db_bad = (
+            "import requests\n\ndef fetch_user() -> int:\n"
+            "    return requests.get('https://x.invalid').status_code\n"
+        )
+        db_py.write_text(db_bad, encoding="utf-8")
+        proc.stdin.write(
+            _encode_lsp(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didSave",
+                    "params": {"textDocument": {"uri": db_uri}, "text": db_bad},
+                }
+            )
+        )
+        proc.stdin.flush()
+
+        seen_after_readd: dict[str, list[Any]] = {}
+        for _ in range(8):
+            note = _read_lsp_from_pipe(proc.stdout)
+            if note.get("method") == "textDocument/publishDiagnostics":
+                seen_after_readd[note["params"]["uri"]] = note["params"]["diagnostics"]
+                if api_uri in seen_after_readd:
+                    break
+        assert [d["code"] for d in seen_after_readd[api_uri]] == ["AV002"]
+
+        proc.stdin.write(
+            _encode_lsp({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
+        )
+        proc.stdin.flush()
+        assert _read_until_id(proc.stdout, 2)["result"] is None
+        proc.stdin.write(_encode_lsp({"jsonrpc": "2.0", "method": "exit", "params": None}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_lsp_didchange_never_reparses_unrelated_modules_and_survives_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+    import io
+
+    from asyncvet.lsp import AsyncVetLspServer, path_to_uri
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    a_py = ws / "a.py"
+    b_py = ws / "b.py"
+    a_py.write_text("import time\nasync def fa() -> None:\n    time.sleep(0)\n", encoding="utf-8")
+    b_py.write_text("def fb() -> int:\n    return 1\n", encoding="utf-8")
+    for idx in range(25):
+        (ws / f"m_{idx}.py").write_text(
+            f"def fn_{idx}() -> int:\n    return {idx}\n", encoding="utf-8"
+        )
+
+    orig_parse = ast.parse
+    parsed: list[str] = []
+
+    def spy_parse(
+        source: str, filename: str = "<unknown>", *args: object, **kwargs: object
+    ) -> ast.AST:
+        parsed.append(filename)
+        return orig_parse(source, filename, *args, **kwargs)  # type: ignore[call-overload]
+
+    in_buf = io.BytesIO()
+    out_buf = io.BytesIO()
+    srv = AsyncVetLspServer(in_stream=in_buf, out_stream=out_buf)
+
+    srv._handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(ws)}}
+    )
+    srv._handle_message(
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": path_to_uri(a_py),
+                    "languageId": "python",
+                    "version": 1,
+                    "text": a_py.read_text(encoding="utf-8"),
+                }
+            },
+        }
+    )
+
+    monkeypatch.setattr(ast, "parse", spy_parse)
+    srv._handle_message(
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": path_to_uri(a_py), "version": 2},
+                "contentChanges": [{"text": "async def fa() -> None:\n    return None\n"}],
+            },
+        }
+    )
+    assert len(parsed) == 1
+    assert parsed[0].endswith("a.py")
+
+    # SyntaxError mid-edit leaves existing workspace index intact
+    parsed.clear()
+    srv._handle_message(
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": path_to_uri(a_py), "version": 3},
+                "contentChanges": [{"text": "async def fa(:\n"}],
+            },
+        }
+    )
+    assert srv._index is not None and len(srv._index.modules) == 27
+
+    # Abrupt EOF in serve() exits cleanly without exception
+    srv2 = AsyncVetLspServer(in_stream=io.BytesIO(b""), out_stream=io.BytesIO())
+    assert srv2.serve() == 0

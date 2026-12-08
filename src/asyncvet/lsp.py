@@ -7,14 +7,20 @@ import os
 import sys
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from asyncvet import __version__
-from asyncvet.analyzer import analyze_paths
+from asyncvet.analyzer import analyze_index
 from asyncvet.callgraph import compute_impacted_scope
 from asyncvet.config import AsyncVetConfig, ConfigError, load_config
+from asyncvet.indexer import (
+    ProjectIndex,
+    discover_python_files,
+    index_project,
+    save_module_to_cache,
+    update_module_in_index,
+)
 from asyncvet.models import Diagnostic, Severity
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB hard cap per JSON-RPC frame
@@ -216,6 +222,7 @@ class AsyncVetLspServer:
 
         self._root: Path = Path.cwd().resolve()
         self._config: AsyncVetConfig = AsyncVetConfig()
+        self._index: ProjectIndex | None = None
         self._open_buffers: dict[Path, str] = {}
         self._published_uris: set[str] = set()
         self._shutdown_requested = False
@@ -228,7 +235,10 @@ class AsyncVetLspServer:
             self._err.flush()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        write_lsp_message(self._out, payload)
+        try:
+            write_lsp_message(self._out, payload)
+        except (BrokenPipeError, OSError):
+            self._should_exit = True
 
     def _send_response(self, req_id: Any, result: Any) -> None:
         self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
@@ -256,57 +266,60 @@ class AsyncVetLspServer:
             self._log(f"config fallback to defaults: {exc}")
             self._config = AsyncVetConfig()
 
+    def _ensure_index(self) -> ProjectIndex:
+        if self._index is None:
+            lsp_cfg = self._effective_config(use_cache=True)
+            files = discover_python_files((self._root,), self._root, lsp_cfg)
+            self._index = index_project(files, self._root, lsp_cfg)
+        return self._index
+
+    def _effective_config(self, *, use_cache: bool) -> AsyncVetConfig:
+        if self._config.use_cache == use_cache:
+            return self._config
+        return AsyncVetConfig(
+            include=self._config.include,
+            exclude=self._config.exclude,
+            select=self._config.select,
+            ignore=self._config.ignore,
+            per_file_ignores=self._config.per_file_ignores,
+            max_depth=self._config.max_depth,
+            fail_on=self._config.fail_on,
+            extra_blocking_calls=self._config.extra_blocking_calls,
+            safe_calls=self._config.safe_calls,
+            offload_functions=self._config.offload_functions,
+            max_file_size_bytes=self._config.max_file_size_bytes,
+            cache_dir=self._config.cache_dir,
+            use_cache=use_cache,
+        )
+
     def _is_within_root(self, file_path: Path) -> bool:
         try:
             return file_path.resolve().is_relative_to(self._root)
         except OSError:
             return False
 
-    def _analyze_and_publish(
+    def _rel_posix_for(self, resolved: Path) -> str:
+        try:
+            return resolved.relative_to(self._root).as_posix()
+        except ValueError:
+            return resolved.name
+
+    def _publish_rel_paths(
         self,
+        index: ProjectIndex,
+        target_rels: set[str],
         *,
-        target_files: Iterable[Path] | None = None,
-        use_overrides: bool = True,
         clear_missing: bool = False,
     ) -> None:
-        overrides = dict(self._open_buffers) if use_overrides and self._open_buffers else None
-        report = analyze_paths(
-            [self._root],
-            config=self._config,
-            root=self._root,
-            source_overrides=overrides,
-        )
-
+        diags = analyze_index(index, self._config, target_rel_paths=target_rels)
         by_uri: dict[str, list[dict[str, Any]]] = {}
-        for diag in report.diagnostics:
+        for diag in diags:
             uri = path_to_uri(diag.location.file)
             by_uri.setdefault(uri, []).append(diagnostic_to_lsp(diag))
 
-        uris_to_emit: set[str] = set()
-        if target_files is not None:
-            for tf in target_files:
-                uris_to_emit.add(path_to_uri(tf))
-            if report._index is not None:
-                changed_rels: set[str] = set()
-                for tf in target_files:
-                    try:
-                        changed_rels.add(tf.resolve().relative_to(self._root).as_posix())
-                    except ValueError:
-                        continue
-                if changed_rels:
-                    impacted = compute_impacted_scope(
-                        report._index, changed_rels, max_depth=self._config.max_depth
-                    )
-                    for fn_qual in impacted:
-                        fn_info = report._index.functions.get(fn_qual)
-                        if fn_info is not None:
-                            uris_to_emit.add(path_to_uri(fn_info.file))
-        else:
-            uris_to_emit.update(by_uri.keys())
-
+        uris_to_emit: set[str] = {path_to_uri(self._root / rel) for rel in target_rels}
         if clear_missing:
             uris_to_emit.update(self._published_uris - set(by_uri.keys()))
-
         for uri in sorted(uris_to_emit):
             self._publish(uri, by_uri.get(uri, []))
 
@@ -337,6 +350,7 @@ class AsyncVetLspServer:
             if root_path is not None and root_path.exists():
                 self._root = root_path.resolve()
             self._load_workspace_config()
+            self._index = None
             self._send_response(
                 req_id,
                 {
@@ -373,8 +387,18 @@ class AsyncVetLspServer:
                 if path is not None and path.suffix == ".py" and isinstance(text, str):
                     resolved = path.resolve()
                     if self._is_within_root(resolved):
+                        index = self._ensure_index()
                         self._open_buffers[resolved] = text
-                        self._analyze_and_publish(target_files=[resolved])
+                        mod, err = update_module_in_index(
+                            index, resolved, text, self._config, is_unsaved=True
+                        )
+                        if err is not None:
+                            self._log(f"didOpen parse skipped for {resolved}: {err}")
+                            return
+                        rel_posix = (
+                            mod.rel_posix if mod is not None else self._rel_posix_for(resolved)
+                        )
+                        self._publish_rel_paths(index, {rel_posix})
             return
 
         if method == "textDocument/didChange":
@@ -392,8 +416,19 @@ class AsyncVetLspServer:
                 if path is not None and path.suffix == ".py" and isinstance(text, str):
                     resolved = path.resolve()
                     if self._is_within_root(resolved):
+                        index = self._ensure_index()
                         self._open_buffers[resolved] = text
-                        self._analyze_and_publish(target_files=[resolved])
+                        mod, err = update_module_in_index(
+                            index, resolved, text, self._config, is_unsaved=True
+                        )
+                        if err is not None:
+                            # Keep last valid workspace index state on mid-keystroke SyntaxError.
+                            self._log(f"didChange parse skipped for {resolved}: {err}")
+                            return
+                        rel_posix = (
+                            mod.rel_posix if mod is not None else self._rel_posix_for(resolved)
+                        )
+                        self._publish_rel_paths(index, {rel_posix})
             return
 
         if method == "textDocument/didSave":
@@ -403,27 +438,57 @@ class AsyncVetLspServer:
                 if path is not None and path.suffix == ".py":
                     resolved = path.resolve()
                     if self._is_within_root(resolved):
-                        save_text = params.get("text")
-                        if isinstance(save_text, str):
+                        index = self._ensure_index()
+                        save_text_raw = params.get("text")
+                        save_text = save_text_raw if isinstance(save_text_raw, str) else None
+                        if save_text is not None:
                             self._open_buffers[resolved] = save_text
-                        elif resolved in self._open_buffers and resolved.is_file():
-                            self._open_buffers[resolved] = resolved.read_text(
-                                encoding="utf-8", errors="replace"
-                            )
-                        self._analyze_and_publish(target_files=[resolved], clear_missing=True)
+                        save_cfg = self._effective_config(use_cache=True)
+                        mod, err = update_module_in_index(
+                            index,
+                            resolved,
+                            save_text,
+                            save_cfg,
+                            is_unsaved=False,
+                        )
+                        if err is not None:
+                            self._log(f"didSave parse skipped for {resolved}: {err}")
+                            return
+                        rel_posix = (
+                            mod.rel_posix if mod is not None else self._rel_posix_for(resolved)
+                        )
+                        impacted_rels: set[str] = {rel_posix}
+                        impacted_fns = compute_impacted_scope(
+                            index, {rel_posix}, max_depth=self._config.max_depth
+                        )
+                        for fn_qual in impacted_fns:
+                            fn_info = index.functions.get(fn_qual)
+                            if fn_info is not None:
+                                impacted_rels.add(fn_info.rel_posix)
+                        self._publish_rel_paths(index, impacted_rels)
+                        if mod is not None:
+                            save_module_to_cache(mod, index.root, save_cfg)
             return
 
         if method == "textDocument/didClose":
             doc = params.get("textDocument")
             if isinstance(doc, dict) and isinstance(doc.get("uri"), str):
                 path = uri_to_path(doc["uri"])
-                if path is not None:
+                if path is not None and path.suffix == ".py":
                     resolved = path.resolve()
                     self._open_buffers.pop(resolved, None)
-                    if resolved.is_file() and self._is_within_root(resolved):
-                        self._analyze_and_publish(target_files=[resolved])
-                    else:
-                        self._publish(doc["uri"], [])
+                    if self._is_within_root(resolved):
+                        index = self._ensure_index()
+                        mod, err = update_module_in_index(
+                            index, resolved, None, self._config, is_unsaved=False
+                        )
+                        rel_posix = (
+                            mod.rel_posix if mod is not None else self._rel_posix_for(resolved)
+                        )
+                        if err is not None or mod is None:
+                            self._publish(doc["uri"], [])
+                        else:
+                            self._publish_rel_paths(index, {rel_posix})
             return
 
         if has_id:
@@ -438,8 +503,8 @@ class AsyncVetLspServer:
                 self._log(f"parse error: {exc}")
                 self._send_error(None, -32700, str(exc))
                 continue
-            except LspFramingError as exc:
-                self._log(f"framing error: {exc}")
+            except (LspFramingError, BrokenPipeError, OSError) as exc:
+                self._log(f"framing/io error: {exc}")
                 return 1
             if msg is None:
                 break
