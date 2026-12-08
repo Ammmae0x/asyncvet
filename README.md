@@ -221,16 +221,16 @@ repos:
 
 Validated across ten production Python async repositories (`1,240` files, `17,201` indexed functions, `0` parse errors, `0` `AV013` false positives, `100%` cold-vs-warm cache parity on `Python 3.12.8`; full breakdown and diagnostic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
 
-- **`encode/starlette` (`starlette/`, 36 files)**: `0` diagnostics (`385.7 ms` cold / `107.1 ms` warm, `3.60x`).
-- **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics (`269.0 ms` cold / `85.8 ms` warm, `3.14x`).
-- **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` true `AV001` in `tests/smoke.py:498` (`90.5 ms` cold / `25.0 ms` warm, `3.62x`).
-- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings (`1,563.0 ms` cold / `400.3 ms` warm, `3.90x`), plus `0` diagnostics on `tests/server/test_runner.py`.
-- **`fastapi/fastapi` (`fastapi/`, 54 files)**: `1` `AV007` conditional `cm.__exit__` boundary (`1,749.3 ms` cold / `701.0 ms` warm, `2.50x`).
-- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`1,798.0 ms` cold / `614.5 ms` warm, `2.93x`).
-- **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**: `0` `AV005`, `2` `AV006`, `4` `.cancelling()`/`CleanupError` `AV007` guards (`4,406.2 ms` cold / `942.9 ms` warm, `4.67x`).
-- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `0` `_convert_socket_error` FPs, `8` low-level runtime/nursery `AV007` boundaries (`2,571.2 ms` cold / `675.0 ms` warm, `3.81x`).
-- **`litestar-org/litestar` (`litestar/`, 308 files)**: `1` true `AV002` in `testing/client/subprocess_client.py:81`, `1` `AV006`, `9` `AV007` boundaries (`2,229.1 ms` cold).
-- **`pydantic/pydantic-ai` (`pydantic_ai_slim/pydantic_ai/`, 530 files, 9,921 functions)**: `0` `AV002`, `0` `AV013`, `8` non-awaited `AV003` lock guards, `3` `AV006`, `25` `AV007` (`40.9 s` cold / `17.1 s` warm, `2.39x`).
+- **`encode/starlette` (`starlette/`, 36 files)**: `0` diagnostics (`195.9 ms` cold / `59.9 ms` warm, `3.27x`).
+- **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics (`239.9 ms` cold / `32.1 ms` warm, `7.47x`).
+- **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` true `AV001` in `tests/smoke.py:498` (`36.8 ms` cold / `13.5 ms` warm, `2.72x`).
+- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` findings (`700.6 ms` cold / `176.1 ms` warm, `3.98x`), plus `0` diagnostics on `tests/server/test_runner.py`.
+- **`fastapi/fastapi` (`fastapi/`, 54 files)**: `1` `AV007` conditional `cm.__exit__` boundary (`269.8 ms` cold / `60.4 ms` warm, `4.47x`).
+- **`encode/uvicorn` (`uvicorn/`, 45 files)**: `1` `AV005` + `8` top-level ASGI `AV007` handlers (`280.8 ms` cold / `95.3 ms` warm, `2.95x`).
+- **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**: `0` `AV005`, `2` `AV006`, `4` `.cancelling()`/`CleanupError` `AV007` guards (`620.7 ms` cold / `110.4 ms` warm, `5.62x`).
+- **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV009`, `0` `_convert_socket_error` FPs, `8` low-level runtime/nursery `AV007` boundaries (`358.8 ms` cold / `78.4 ms` warm, `4.58x`).
+- **`litestar-org/litestar` (`litestar/`, 308 files)**: `1` true `AV002` in `testing/client/subprocess_client.py:81`, `1` `AV006`, `9` `AV007` boundaries (`822.0 ms` cold / `211.6 ms` warm, `3.88x`).
+- **`pydantic/pydantic-ai` (`pydantic_ai_slim/pydantic_ai/`, 530 files, 9,921 functions)**: `0` `AV002`, `0` `AV013`, `8` non-awaited `AV003` lock guards, `3` `AV006`, `25` `AV007` (`4.71 s` cold / `2.19 s` warm, `2.15x`).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 

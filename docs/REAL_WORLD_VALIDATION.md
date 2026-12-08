@@ -8,28 +8,39 @@ To guard against synthetic-test overfitting and benchmark both **cold** and **in
 python scripts/benchmark_corpus.py --repeats 3 --json
 ```
 
-All measurements below were recorded on Python `3.12.8` (Windows 11, x86_64) using three timed wall-clock runs per mode (cold `--no-cache` vs. warm incremental JSON cache schema `2.2` with `tracemalloc` disabled) followed by one separate `tracemalloc` peak-memory pass. Every entry verified **100% cold-vs-warm diagnostic parity** and **0 parse errors**.
+All measurements below were recorded on Python `3.12.8` (Windows 11, x86_64) using three timed wall-clock runs per mode (cold `--no-cache` vs. warm incremental JSON cache schema `2.3` with `tracemalloc` disabled) followed by one separate `tracemalloc` peak-memory pass. Every entry verified **100% cold-vs-warm diagnostic parity** and **0 parse errors**.
 
 ---
 
-## 10-Repository Corpus Results (`v0.3.0` Development Benchmark)
+## 10-Repository Corpus Results (`v0.3.0` Optimized Benchmark)
 
 | Repository Target | Commit | Files | Functions | Parse Errors | Cold Median (ms) | Warm Median (ms) | Cache Speedup | Peak Memory (MiB) | Diagnostics | Notes |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| [`encode/starlette`](https://github.com/encode/starlette) (`starlette/`) | `3b1f01e` | 36 | 519 | 0 | 385.65 | 107.09 | 3.60x | 12.38 | 0 | Zero diagnostics |
-| [`encode/httpx`](https://github.com/encode/httpx) (`httpx/`) | `e347fb5` | 23 | 429 | 0 | 269.00 | 85.81 | 3.14x | 11.20 | 0 | Zero diagnostics |
-| [`omnilib/aiosqlite`](https://github.com/omnilib/aiosqlite) (`aiosqlite/`) | `9b127ce` | 10 | 130 | 0 | 90.48 | 24.99 | 3.62x | 2.77 | 1 (`AV001`) | 0 in library code; 1 TP in `aiosqlite/tests/smoke.py:498` |
-| [`modelcontextprotocol/python-sdk`](https://github.com/modelcontextprotocol/python-sdk) (`src/`) | `77001c9` | 136 | 1,107 | 0 | 1,562.99 | 400.26 | 3.90x | 48.19 | 2 (`AV008`) | 2 confirmed `AV008` findings; `test_runner.py` -> 0 (`7.90x` warm) |
-| [`fastapi/fastapi`](https://github.com/fastapi/fastapi) (`fastapi/`) | `0124309` | 54 | 453 | 0 | 1,749.27 | 701.03 | 2.50x | 26.20 | 1 (`AV007`) | Conditional `if not ok: raise` after `cm.__exit__` in `fastapi/concurrency.py:40` |
-| [`encode/uvicorn`](https://github.com/encode/uvicorn) (`uvicorn/`) | `f2f6590` | 45 | 341 | 0 | 1,797.97 | 614.45 | 2.93x | 12.72 | 9 (`1 AV005`, `8 AV007`) | 1 local `create_task` in `lifespan/on.py:51`; 8 ASGI protocol error boundaries |
-| [`aio-libs/aiohttp`](https://github.com/aio-libs/aiohttp) (`aiohttp/`) | `1f05ba0` | 52 | 1,462 | 0 | 4,406.18 | 942.90 | 4.67x | 39.21 | 6 (`2 AV006`, `4 AV007`) | `0 AV005`; 2 dynamic `*gather`; 4 `.cancelling()`/`CleanupError` guards |
-| [`agronholm/anyio`](https://github.com/agronholm/anyio) (`src/anyio/`) | `ab0a88f` | 46 | 1,030 | 0 | 2,571.20 | 674.98 | 3.81x | 21.23 | 8 (`AV007`) | `0 AV009`; `0` `_convert_socket_error` FPs; 8 low-level runtime/nursery boundaries |
-| [`litestar-org/litestar`](https://github.com/litestar-org/litestar) (`litestar/`) | `e767d69` | 308 | 1,809 | 0 | 2,229.10 | 3,529.11 | 0.63x | 58.27 | 11 (`1 AV002`, `1 AV006`, `9 AV007`) | 1 genuine `AV002` in `testing/client/subprocess_client.py:81`; 1 `AV006`; 9 `AV007` cancellation/suppress boundaries |
-| [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai) (`pydantic_ai_slim/pydantic_ai/`) | `5cdc8fa` | 530 | 9,921 | 0 | 40,929.09 | 17,133.19 | 2.39x | 360.20 | 36 (`3 AV006`, `8 AV003`, `25 AV007`) | `0 AV002` (fixed shadowed `requests: CompactionRequests`); 8 `AV003` fast non-awaited `threading` lock guards (`0 AV013`) |
+| [`encode/starlette`](https://github.com/encode/starlette) (`starlette/`) | `3b1f01e` | 36 | 519 | 0 | 195.87 | 59.90 | 3.27x | 12.58 | 0 | Zero diagnostics |
+| [`encode/httpx`](https://github.com/encode/httpx) (`httpx/`) | `e347fb5` | 23 | 429 | 0 | 239.90 | 32.11 | 7.47x | 11.39 | 0 | Zero diagnostics |
+| [`omnilib/aiosqlite`](https://github.com/omnilib/aiosqlite) (`aiosqlite/`) | `9b127ce` | 10 | 130 | 0 | 36.75 | 13.52 | 2.72x | 2.77 | 1 (`AV001`) | 0 in library code; 1 TP in `aiosqlite/tests/smoke.py:498` |
+| [`modelcontextprotocol/python-sdk`](https://github.com/modelcontextprotocol/python-sdk) (`src/`) | `77001c9` | 136 | 1,107 | 0 | 700.59 | 176.10 | 3.98x | 48.48 | 2 (`AV008`) | 2 confirmed `AV008` findings; `test_runner.py` -> 0 (`4.38x` warm) |
+| [`fastapi/fastapi`](https://github.com/fastapi/fastapi) (`fastapi/`) | `0124309` | 54 | 453 | 0 | 269.79 | 60.37 | 4.47x | 26.20 | 1 (`AV007`) | Conditional `if not ok: raise` after `cm.__exit__` in `fastapi/concurrency.py:40` |
+| [`encode/uvicorn`](https://github.com/encode/uvicorn) (`uvicorn/`) | `f2f6590` | 45 | 341 | 0 | 280.84 | 95.33 | 2.95x | 12.41 | 9 (`1 AV005`, `8 AV007`) | 1 local `create_task` in `lifespan/on.py:51`; 8 ASGI protocol error boundaries |
+| [`aio-libs/aiohttp`](https://github.com/aio-libs/aiohttp) (`aiohttp/`) | `1f05ba0` | 52 | 1,462 | 0 | 620.68 | 110.39 | 5.62x | 39.58 | 6 (`2 AV006`, `4 AV007`) | `0 AV005`; 2 dynamic `*gather`; 4 `.cancelling()`/`CleanupError` guards |
+| [`agronholm/anyio`](https://github.com/agronholm/anyio) (`src/anyio/`) | `ab0a88f` | 46 | 1,030 | 0 | 358.82 | 78.42 | 4.58x | 21.71 | 8 (`AV007`) | `0 AV009`; `0` `_convert_socket_error` FPs; 8 low-level runtime/nursery boundaries |
+| [`litestar-org/litestar`](https://github.com/litestar-org/litestar) (`litestar/`) | `e767d69` | 308 | 1,809 | 0 | 822.03 | 211.60 | 3.88x | 58.94 | 11 (`1 AV002`, `1 AV006`, `9 AV007`) | 1 genuine `AV002` in `testing/client/subprocess_client.py:81`; 1 `AV006`; 9 `AV007` cancellation/suppress boundaries |
+| [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai) (`pydantic_ai_slim/pydantic_ai/`) | `5cdc8fa` | 530 | 9,921 | 0 | 4,712.12 | 2,189.57 | 2.15x | 365.93 | 36 (`3 AV006`, `8 AV003`, `25 AV007`) | `0 AV002` (fixed shadowed `requests: CompactionRequests`); 8 `AV003` fast non-awaited `threading` lock guards (`0 AV013`) |
 
 **Totals across the 10 package targets**: **1,240 files**, **17,201 indexed functions**, **0 parse errors**, **100% cold-vs-warm cache parity**, and **0 `AV013` false positives** across all 10 repositories. Production library modules also reported **0 false positives** across `AV001`, `AV002`, `AV004`, `AV005`, `AV008`, `AV009`, `AV010`, `AV011`, `AV012`, and `AV013`.
 
-*(Supplemental targeted check: `mcp-python-sdk/tests/server/test_runner.py` (1 file, 196 functions) runs in 148.48ms cold / 18.79ms warm (`7.90x`) and reports **0 diagnostics**. Note on Windows NTFS: caching 308 mostly small/empty interface files in `litestar` incurred warm-cache small-file open overhead relative to cold in-memory reads on Windows Defender-scanned `%TEMP%`, while medium/large modules achieved `2.39x`–`7.90x` warm speedups.)*
+### Engine Optimization Impact (`v0.3.0` Profiling Sprint)
+
+| Metric | Pre-Optimization (`v0.3.0-dev`) | Post-Optimization (`v0.3.0`) | Speedup | Diagnostic Parity |
+| :--- | ---: | ---: | ---: | :---: |
+| `pydantic-ai` Cold Median (530 files, 9,921 fns) | `40,929.09 ms` | `4,712.12 ms` | **`8.69x`** | 36 == 36 (100%) |
+| `pydantic-ai` Warm Median (incremental JSON cache) | `17,133.19 ms` | `2,189.57 ms` | **`7.82x`** | 36 == 36 (100%) |
+| `litestar` Cold / Warm Median (308 files) | `2,229.10 ms` / `3,529.11 ms` | `822.03 ms` / `211.60 ms` | **`2.71x`** / **`16.68x`** | 11 == 11 (100%) |
+| `fastapi` Cold / Warm Median (54 files) | `1,749.27 ms` / `701.03 ms` | `269.79 ms` / `60.37 ms` | **`6.48x`** / **`11.61x`** | 1 == 1 (100%) |
+| `anyio` Cold / Warm Median (46 files) | `2,571.20 ms` / `674.98 ms` | `358.82 ms` / `78.42 ms` | **`7.17x`** / **`8.61x`** | 8 == 8 (100%) |
+| `aiohttp` Cold / Warm Median (52 files) | `4,406.18 ms` / `942.90 ms` | `620.68 ms` / `110.39 ms` | **`7.10x`** / **`8.54x`** | 6 == 6 (100%) |
+
+*(Supplemental targeted check: `mcp-python-sdk/tests/server/test_runner.py` (1 file, 196 functions) runs in `66.87 ms` cold / `15.26 ms` warm (`4.38x`) and reports **0 diagnostics**.)*
 
 ---
 
