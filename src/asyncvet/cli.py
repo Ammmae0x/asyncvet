@@ -545,6 +545,7 @@ def _merge_cli_overrides(
         extra_blocking_calls=config.extra_blocking_calls,
         safe_calls=config.safe_calls,
         offload_functions=config.offload_functions,
+        offload_wrappers=config.offload_wrappers,
         max_file_size_bytes=config.max_file_size_bytes,
         cache_dir=cache_dir,
         use_cache=use_cache,

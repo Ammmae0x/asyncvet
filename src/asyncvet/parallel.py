@@ -1137,7 +1137,7 @@ def index_project_parallel(
     import asyncvet
 
     resolved_root = root.resolve()
-    extra_offloads = tuple(sorted(frozenset(config.offload_functions)))
+    extra_offloads = config.serialized_offloads()
     resolved_overrides = (
         {p.resolve(): text for p, text in source_overrides.items()} if source_overrides else {}
     )

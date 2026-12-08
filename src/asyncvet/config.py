@@ -62,6 +62,7 @@ class AsyncVetConfig:
     extra_blocking_calls: tuple[str, ...] = ()
     safe_calls: tuple[str, ...] = ()
     offload_functions: tuple[str, ...] = ()
+    offload_wrappers: dict[str, int | str] = field(default_factory=dict)
     max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
     cache_dir: str = ".asyncvet_cache"
     use_cache: bool = False
@@ -89,6 +90,39 @@ class AsyncVetConfig:
             if any(fnmatch.fnmatch(part, pattern) for part in rel_posix_path.split("/")):
                 return True
         return False
+
+    def effective_offload_map(self) -> dict[str, int | str]:
+        """Return merged map of custom offload callables -> positional arg index or kwarg name."""
+        merged: dict[str, int | str] = {}
+        for entry in self.offload_functions:
+            name, target = parse_offload_spec(entry)
+            merged[name] = target
+        merged.update(self.offload_wrappers)
+        return merged
+
+    def serialized_offloads(self) -> tuple[str, ...]:
+        """Return deterministic string specs for caching and worker IPC."""
+        merged = self.effective_offload_map()
+        out: list[str] = []
+        for name in sorted(merged):
+            target = merged[name]
+            out.append(name if target == 0 else f"{name}:{target}")
+        return tuple(out)
+
+
+def parse_offload_spec(entry: str) -> tuple[str, int | str]:
+    """Parse an offload entry (`name`, `name:1`, or `name:func`) into `(name, index_or_kw)`."""
+    text = entry.strip()
+    if ":" not in text:
+        return text, 0
+    name, raw_target = text.rsplit(":", 1)
+    name = name.strip()
+    raw_target = raw_target.strip()
+    if not name or not raw_target:
+        return text, 0
+    if raw_target.isdigit():
+        return name, int(raw_target)
+    return name, raw_target
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +213,32 @@ def _parse_per_file_ignores(value: Any) -> dict[str, tuple[str, ...]]:
     return parsed
 
 
+def _parse_offload_wrappers(value: Any) -> dict[str, int | str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("Configuration key 'offload-wrappers' must be a table.")
+    parsed: dict[str, int | str] = {}
+    for name, target in value.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("All keys in 'offload-wrappers' must be non-empty strings.")
+        if isinstance(target, bool):
+            raise ConfigError(
+                f"Invalid offload target for {name!r}: expected non-negative int or kwarg name."
+            )
+        if isinstance(target, int):
+            if target < 0:
+                raise ConfigError(f"Invalid offload arg index for {name!r}: must be >= 0.")
+            parsed[name.strip()] = target
+        elif isinstance(target, str) and target.strip():
+            parsed[name.strip()] = target.strip()
+        else:
+            raise ConfigError(
+                f"Invalid offload target for {name!r}: expected non-negative int or kwarg name."
+            )
+    return parsed
+
+
 _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "include",
@@ -192,6 +252,7 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "extra-blocking-calls",
         "safe-calls",
         "offload-functions",
+        "offload-wrappers",
         "max-file-size-bytes",
         "cache-dir",
         "jobs",
@@ -278,6 +339,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         extra_blocking_calls=_as_str_tuple(raw.get("extra-blocking-calls"), "extra-blocking-calls"),
         safe_calls=_as_str_tuple(raw.get("safe-calls"), "safe-calls"),
         offload_functions=_as_str_tuple(raw.get("offload-functions"), "offload-functions"),
+        offload_wrappers=_parse_offload_wrappers(raw.get("offload-wrappers")),
         max_file_size_bytes=max_size_raw,
         cache_dir=cache_dir_raw.strip(),
         jobs=jobs,

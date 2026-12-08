@@ -621,6 +621,7 @@ def fix_paths(
         extra_blocking_calls=active_config.extra_blocking_calls,
         safe_calls=active_config.safe_calls,
         offload_functions=active_config.offload_functions,
+        offload_wrappers=active_config.offload_wrappers,
         max_file_size_bytes=active_config.max_file_size_bytes,
         cache_dir=active_config.cache_dir,
         use_cache=False,
