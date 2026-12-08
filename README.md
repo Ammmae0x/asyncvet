@@ -200,7 +200,7 @@ Add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/Ammmae0x/asyncvet
-    rev: v0.2.0
+    rev: v0.3.0
     hooks:
       - id: asyncvet
 ```
@@ -208,7 +208,7 @@ repos:
 ### GitHub Actions
 
 ```yaml
-- uses: Ammmae0x/asyncvet@v0.2.0
+- uses: Ammmae0x/asyncvet@v0.3.0
   with:
     paths: src
     format: sarif
@@ -241,6 +241,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/A
 - **Static AST Boundaries**: `asyncvet` cannot prove arbitrary runtime object lifetimes across cross-function heap aliases (`AV005`), resolve unannotated `metaclass`/computed `getattr()` targets (`AV002`, though annotated `Protocol`/ABC/FastAPI `Depends`/Litestar `Provide` interfaces are resolved up to `MAX_DISPATCH_FANOUT = 8`), or parse third-party `site-packages` internals (use `extra-blocking-calls` in config).
 - **Structured Cancellation Guards (`AV007`)**: A direct `asyncio.current_task().cancelling()` guard, or the single-assignment `(task := asyncio.current_task()) and task.cancelling()` form, can re-raise current-task cancellation while allowing a cancelled child to finish cleanup. AV007 recognizes these forms in a plain `except asyncio.CancelledError` handler. Other conditional guards are still checked conservatively; suppress explicitly with `# asyncvet: ignore[AV007]` when intentional.
 - **By-Value Imports Under `loop_guard`**: Functions imported by value before guard entry (for example `from time import sleep`) hold their own reference rather than going through `time.sleep`.
+
+---
+
+## Contributing
+
+Contributions are welcome! Browse our categorized [Contributor Roadmap & Good First Issues](docs/GOOD_FIRST_ISSUES.md) and read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup (`uv sync --group dev`), test commands, and architecture guidelines before opening a pull request.
 
 ---
 

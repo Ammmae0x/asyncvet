@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Blocking call signatures and factory return-type tracking (`_KNOWN_RETURN_TYPES`) for `grpc.insecure_channel` / `grpc.secure_channel`, `dns.resolver` / `dns.resolver.Resolver` / `get_default_resolver`, `ldap3.Connection` / `ldap3.Server`, and `paramiko.SFTPClient` (`get`, `put`, `listdir`, `open_sftp`, `from_transport`) with clean `grpc.aio` and `dns.asyncresolver` controls (contributed by @techkayacodes in #21, closing #17).
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
