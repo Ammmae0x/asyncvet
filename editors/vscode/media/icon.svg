@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#1e293b" />
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="26" y1="26" x2="102" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#818cf8" />
+    </linearGradient>
+    <linearGradient id="boltGrad" x1="52" y1="36" x2="76" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="50%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#818cf8" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded navy badge -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgGrad)" stroke="#334155" stroke-width="2" />
+
+  <!-- Subtle inner glow ring -->
+  <circle cx="64" cy="64" r="40" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="10" />
+
+  <!-- Event-loop open arc (from -35 deg to 265 deg) -->
+  <path
+    d="M 96.77 41.06 A 40 40 0 1 1 60.51 24.15"
+    stroke="url(#ringGrad)"
+    stroke-width="8"
+    stroke-linecap="round"
+  />
+
+  <!-- Loop arrowhead node -->
+  <circle cx="96.77" cy="41.06" r="5" fill="#38bdf8" />
+
+  <!-- Async lightning bolt -->
+  <path
+    d="M 69 36 L 47 67 H 62 L 58 92 L 81 60 H 66 Z"
+    fill="url(#boltGrad)"
+    stroke="#0f172a"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+  />
+</svg>

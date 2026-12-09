@@ -1,0 +1,13 @@
+.vscode/**
+src/**
+test/**
+out/**
+esbuild.mjs
+tsconfig.json
+tsconfig.test.json
+package-lock.json
+node_modules/**
+media/icon.svg
+*.vsix
+*.ts
+!dist/**

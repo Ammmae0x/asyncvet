@@ -1,0 +1,151 @@
+{
+  "name": "asyncvet",
+  "displayName": "AsyncVet — Async Python Static Analyzer & Call Graph",
+  "description": "Zero-dependency inter-procedural async Python static analysis, blocking call-graph visualization, inlay hints, rule explanations, and safe auto-fixes powered by asyncvet.",
+  "version": "0.5.0",
+  "publisher": "ammmae0x",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ammmae0x/asyncvet.git"
+  },
+  "homepage": "https://github.com/Ammmae0x/asyncvet#readme",
+  "bugs": {
+    "url": "https://github.com/Ammmae0x/asyncvet/issues"
+  },
+  "keywords": [
+    "python",
+    "asyncio",
+    "async",
+    "linter",
+    "static-analysis",
+    "call-graph",
+    "lsp",
+    "concurrency"
+  ],
+  "categories": [
+    "Linters",
+    "Programming Languages",
+    "Visualization"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onLanguage:python"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "test": "tsc -p tsconfig.test.json && node --test out/test/*.test.js",
+    "package": "vsce package --no-dependencies"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "asyncvet.restartServer",
+        "title": "Restart Language Server",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.showBlockingGraph",
+        "title": "Show Blocking Call Graph",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.explainRule",
+        "title": "Explain Rule",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.runDoctor",
+        "title": "Run Doctor (Environment Check)",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.safeFixCurrentFile",
+        "title": "Apply Safe Fixes to Current File",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.showOutput",
+        "title": "Show Output",
+        "category": "AsyncVet"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "asyncvet.showBlockingGraph",
+          "when": "editorLangId == python",
+          "group": "asyncvet"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AsyncVet",
+      "properties": {
+        "asyncvet.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable or disable the AsyncVet Python language server."
+        },
+        "asyncvet.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the `asyncvet` executable (supports `${workspaceFolder}`)."
+        },
+        "asyncvet.useUvxFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Fall back to `uvx --from asyncvet asyncvet` when `asyncvet` is not installed in the workspace venv or PATH."
+        },
+        "asyncvet.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional arguments passed to `asyncvet lsp` (e.g. `[\"--config\", \"asyncvet.toml\"]`)."
+        },
+        "asyncvet.inlayHints.offloaded": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show `/* ✓ offloaded */` inlay hints on thread/process-offloaded calls."
+        },
+        "asyncvet.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces communication between VS Code and the AsyncVet language server."
+        },
+        "asyncvet.debugLsp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass `--debug` to `asyncvet lsp` for verbose stderr logging in the AsyncVet output channel."
+        },
+        "asyncvet.autoFixOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically apply strictly safe `asyncvet fix` edits when saving Python files."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

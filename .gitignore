@@ -43,3 +43,9 @@ htmlcov/
 *.swo
 .DS_Store
 Thumbs.db
+
+# VS Code extension build & dependencies
+editors/vscode/node_modules/
+editors/vscode/dist/
+editors/vscode/out/
+editors/vscode/*.vsix

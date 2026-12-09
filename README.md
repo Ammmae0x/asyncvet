@@ -103,7 +103,7 @@ asyncvet check src/ --fix
 # Visualize blocking call chains (ASCII, Mermaid for PRs/docs, or Graphviz DOT)
 asyncvet graph src/ --format mermaid
 
-# Start the zero-dependency LSP server for Neovim / Helix / Zed / VS Code
+# Start the zero-dependency LSP server (or use the official VS Code extension in editors/vscode/)
 asyncvet lsp
 
 # Record runtime event-loop stalls (>25 ms) and export Chrome/Perfetto JSON
@@ -271,7 +271,7 @@ Validated across **14 production Python async repositories** (`1,820` files, `23
 - **`MagicStack/asyncpg` (`asyncpg/`, 22 files)**: `1` textbook `AV018` lost-callback race (`connection.py:164`), `1` `AV008` (`connection.py:2110`), test-cluster `AV002`/`AV004`, `5` `AV006`, `4` `AV007`.
 - **`python-websockets/websockets` (`src/websockets/`, 52 files)**: `0` findings across `AV001`–`AV006` and `AV008`–`AV019`; `6` intentional protocol/nursery `AV007` teardown handlers.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/ASGI_MIDDLEWARE.md](docs/ASGI_MIDDLEWARE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+See the official [VS Code extension](editors/vscode/README.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/ASGI_MIDDLEWARE.md](docs/ASGI_MIDDLEWARE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

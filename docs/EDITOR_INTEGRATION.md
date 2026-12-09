@@ -93,6 +93,15 @@ language-servers = ["ty", "ruff", "asyncvet"]
 
 ## VS Code
 
+### Official VS Code Extension (`editors/vscode/`)
+
+Install or develop the official **AsyncVet VS Code extension** from [`editors/vscode/`](../editors/vscode/) ([documentation](../editors/vscode/README.md)):
+
+- Live `asyncvet lsp` diagnostics, hover call chains, and `offloaded` inlay hints
+- Offline interactive **Blocking Call Graph** Webview panel (`AsyncVet: Show Blocking Call Graph`)
+- Interactive **Rule Explainer**, **Environment Doctor**, and **Safe Auto-Fix** commands (`AsyncVet: Explain Rule`, `AsyncVet: Run Doctor`, `AsyncVet: Safe Fix Current File`)
+- Workspace virtualenv (`.venv`, `venv`, `.conda`), `PATH`, and `uvx` automatic executable discovery (`asyncvet.executablePath`)
+
 ### Task Integration (Zero Extensions Required)
 
 Add a problem-matching task in `.vscode/tasks.json` to populate the **Problems** panel:

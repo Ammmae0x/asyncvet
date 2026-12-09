@@ -1,0 +1,66 @@
+name: VS Code Extension
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "editors/vscode/**"
+      - ".github/workflows/vscode.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "editors/vscode/**"
+      - ".github/workflows/vscode.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vscode-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    name: Typecheck, Build, Test & Package (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --group dev
+      - name: Expose workspace .venv to PATH
+        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: Install npm dependencies
+        working-directory: editors/vscode
+        run: npm ci
+      - name: Typecheck extension
+        working-directory: editors/vscode
+        run: npm run typecheck
+      - name: Build extension bundle
+        working-directory: editors/vscode
+        run: npm run build
+      - name: Run unit and live LSP stdio E2E tests
+        working-directory: editors/vscode
+        run: npm test
+      - name: Package .vsix
+        working-directory: editors/vscode
+        run: npm run package
+      - name: Verify generated .vsix artifact
+        working-directory: editors/vscode
+        run: |
+          shopt -s nullglob
+          vsix_files=(*.vsix)
+          if [ "${#vsix_files[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .vsix file, found ${#vsix_files[@]}"
+            exit 1
+          fi
+          test -s "${vsix_files[0]}"
+          ls -lh "${vsix_files[0]}"
