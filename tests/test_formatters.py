@@ -43,7 +43,7 @@ async def endpoint() -> None:
     sarif = json.loads(format_sarif(report, report.diagnostics))
     assert sarif["version"] == "2.1.0"
     run = sarif["runs"][0]
-    assert len(run["tool"]["driver"]["rules"]) == 18
+    assert len(run["tool"]["driver"]["rules"]) == 21
     res = run["results"][0]
     assert res["ruleId"] == "AV002"
     assert len(res["codeFlows"][0]["threadFlows"][0]["locations"]) == 2

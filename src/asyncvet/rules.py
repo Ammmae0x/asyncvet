@@ -1,7 +1,8 @@
-"""Static rule registry (`AV001`-`AV013`, `AV015`-`AV019`) and rule lookup helpers."""
+"""Static rule registry (`AV001`-`AV013`, `AV015`-`AV022`) and rule lookup helpers."""
 
 from __future__ import annotations
 
+from asyncvet.concurrency_rules import V060_RULE_SPECS
 from asyncvet.dataflow import V050_RULE_SPECS
 from asyncvet.models import Category, RuleSpec, Severity
 
@@ -398,6 +399,7 @@ RULES: tuple[RuleSpec, ...] = (
         ),
     ),
     *V050_RULE_SPECS,
+    *V060_RULE_SPECS,
 )
 
 RULE_MAP: dict[str, RuleSpec] = {rule.id: rule for rule in RULES}

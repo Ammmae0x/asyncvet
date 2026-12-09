@@ -144,6 +144,7 @@ class ModuleInfo:
     file_sha256: str = ""
     file_size: int = 0
     file_mtime_ns: int = 0
+    has_async_lock_usage: bool = False
     cached_intra_diagnostics: list[RawIntraDiagnostic] | None = None
 
 
@@ -1940,6 +1941,7 @@ def index_project(
         make_cache_config_key(
             tool_version=asyncvet.__version__,
             extra_offloads=tuple(sorted(extra_offloads)),
+            custom_rules=config.serialized_custom_rules(),
         )
         if config.use_cache
         else ""
@@ -2138,6 +2140,7 @@ def save_module_to_cache(
     config_key = make_cache_config_key(
         tool_version=asyncvet.__version__,
         extra_offloads=config.serialized_offloads(),
+        custom_rules=config.serialized_custom_rules(),
     )
     payload = _serialize_cached_module(mod, config_key)
     write_cached_payload(cache_root, mod.rel_posix, payload)
@@ -2159,6 +2162,7 @@ def save_uncached_modules_to_cache(
     config_key = make_cache_config_key(
         tool_version=asyncvet.__version__,
         extra_offloads=config.serialized_offloads(),
+        custom_rules=config.serialized_custom_rules(),
     )
     for mod in index.modules.values():
         if mod.from_cache or not mod.file_sha256:
@@ -2790,6 +2794,13 @@ def _register_function(
             continue
         if isinstance(current, (ast.Yield, ast.YieldFrom)):
             has_yield = True
+        elif is_async and class_qual is not None and not mod.has_async_lock_usage:
+            if isinstance(current, ast.AsyncWith) or (
+                isinstance(current, ast.Call)
+                and isinstance(current.func, ast.Attribute)
+                and current.func.attr == "acquire"
+            ):
+                mod.has_async_lock_usage = True
         elif (
             not may_invoke_param
             and param_ids
@@ -3141,7 +3152,11 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
                 "by_line": {
                     str(k): sorted(v) for k, v in mod.suppressions.ignore_rules_by_line.items()
                 },
+                "asyncvet_by_line": {
+                    str(k): sorted(v) for k, v in mod.suppressions.asyncvet_rules_by_line.items()
+                },
             },
+            **({"has_async_lock_usage": True} if mod.has_async_lock_usage else {}),
             "classes": classes_payload,
             "functions": functions_payload,
             "intra_diagnostics": intra_payload,
@@ -3160,11 +3175,19 @@ def _deserialize_cached_module(
     try:
         mdata = data["module"]
         sup_raw = mdata["suppressions"]
+        by_line_parsed = {
+            int(k): frozenset(str(r) for r in v) for k, v in sup_raw["by_line"].items()
+        }
+        av_by_line_raw = sup_raw.get("asyncvet_by_line")
+        asyncvet_by_line_parsed = (
+            {int(k): frozenset(str(r) for r in v) for k, v in av_by_line_raw.items()}
+            if isinstance(av_by_line_raw, dict)
+            else by_line_parsed
+        )
         suppressions = LineSuppressions(
             ignore_all_lines=frozenset(int(x) for x in sup_raw["ignore_all"]),
-            ignore_rules_by_line={
-                int(k): frozenset(str(r) for r in v) for k, v in sup_raw["by_line"].items()
-            },
+            ignore_rules_by_line=by_line_parsed,
+            asyncvet_rules_by_line=asyncvet_by_line_parsed,
         )
         raw_imports = {str(k): str(v) for k, v in mdata["raw_imports"].items()}
         dunder_all_raw = mdata.get("dunder_all")
@@ -3334,5 +3357,6 @@ def _deserialize_cached_module(
         classes=classes,
         functions=functions,
         from_cache=True,
+        has_async_lock_usage=bool(mdata.get("has_async_lock_usage", False)),
         cached_intra_diagnostics=intra_diags,
     )

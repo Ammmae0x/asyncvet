@@ -17,6 +17,7 @@ from asyncvet.cache import (
     make_cache_config_key,
 )
 from asyncvet.cfg import ControlFlowGraph, build_cfg
+from asyncvet.concurrency_rules import collect_v060_raw_diagnostics, has_v060_rule_hints
 from asyncvet.config import AsyncVetConfig, LineSuppressions, parse_inline_suppressions
 from asyncvet.dataflow import collect_v050_raw_diagnostics, has_v050_cfg_hints
 from asyncvet.indexer import (
@@ -599,6 +600,20 @@ def _collect_module_intra_diagnostics(
 
     for fn in mod.functions:
         if not fn.is_async or not isinstance(fn.node, ast.AsyncFunctionDef):
+            if isinstance(fn.node, ast.FunctionDef):
+                may_av020, _, _ = has_v060_rule_hints(fn.node, mod=mod)
+                if may_av020:
+                    raw_intra.extend(
+                        collect_v060_raw_diagnostics(
+                            fn.node,
+                            fn,
+                            build_cfg(fn.node),
+                            mod,
+                            index,
+                            mod.rel_posix,
+                            hints=(True, False, False),
+                        )
+                    )
             continue
         fn_node = fn.node
         fn_cfg: ControlFlowGraph | None = None
@@ -705,6 +720,23 @@ def _collect_module_intra_diagnostics(
                     index,
                     mod.rel_posix,
                     hints=(has_av018_hint, has_av019_hint),
+                )
+            )
+        may_av020, may_av021, may_av022 = has_v060_rule_hints(
+            fn_node,
+            mod=mod,
+            scope_nodes=scope_nodes,
+        )
+        if may_av020 or may_av021 or may_av022:
+            raw_intra.extend(
+                collect_v060_raw_diagnostics(
+                    fn_node,
+                    fn,
+                    _get_cfg() if (may_av020 or may_av022) else None,
+                    mod,
+                    index,
+                    mod.rel_posix,
+                    hints=(may_av020, may_av021, may_av022),
                 )
             )
         for hook in extra_intra_hooks:
@@ -1148,6 +1180,7 @@ def index_project_parallel(
         make_cache_config_key(
             tool_version=asyncvet.__version__,
             extra_offloads=extra_offloads,
+            custom_rules=config.serialized_custom_rules(),
         )
         if config.use_cache
         else ""

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "asyncvet"
-version = "0.5.0"
+version = "0.6.0"
 description = "Inter-procedural static call-graph analyzer and pytest runtime event-loop guard for async Python"
 readme = "README.md"
 license = "MIT"
@@ -116,4 +116,4 @@ files = ["src/asyncvet"]
 [tool.asyncvet]
 max-depth = 8
 fail-on = "warning"
-per-file-ignores = { "tests/test_guard_*.py" = ["AV001", "AV005"] }
+per-file-ignores = { "tests/test_guard_*.py" = ["AV001", "AV005", "AV021"] }

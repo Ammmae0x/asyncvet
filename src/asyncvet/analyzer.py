@@ -1,8 +1,9 @@
-"""Main static analysis pipeline running rules `AV001`-`AV013` and `AV015`-`AV019`."""
+"""Main static analysis pipeline running rules `AV001`-`AV013` and `AV015`-`AV022`."""
 
 from __future__ import annotations
 
 import ast
+import sys
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
@@ -21,6 +22,11 @@ from asyncvet.cfg import (
     reachable_blocks,
     solve_forward_dataflow,
 )
+from asyncvet.concurrency_rules import (
+    collect_v060_raw_diagnostics,
+    evaluate_v060_interprocedural,
+    has_v060_rule_hints,
+)
 from asyncvet.config import AsyncVetConfig, load_config
 from asyncvet.dataflow import collect_v050_raw_diagnostics, has_v050_cfg_hints
 from asyncvet.indexer import (
@@ -38,10 +44,19 @@ from asyncvet.indexer import (
 from asyncvet.models import (
     AnalysisReport,
     CallHop,
+    Category,
     Diagnostic,
     Location,
     RawIntraDiagnostic,
+    Severity,
     compute_fingerprint,
+)
+from asyncvet.plugins import (
+    AsyncVetPlugin,
+    PluginContext,
+    discover_plugins,
+    evaluate_custom_rules,
+    run_plugins_on_module,
 )
 from asyncvet.rules import RULE_MAP
 from asyncvet.signatures import (
@@ -112,6 +127,44 @@ def analyze_paths(
     )
 
 
+def _ensure_module_ast_loaded(mod: ModuleInfo) -> bool:
+    """Lazily parse *mod.file* and re-attach `FunctionInfo.node` when loaded from cache."""
+    if mod.tree is not None and all(fn.node is not None for fn in mod.functions):
+        return True
+    if not mod.file.is_file():
+        return False
+    try:
+        source = mod.file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(mod.file))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return False
+
+    mod.source = source
+    mod.lines = tuple(source.splitlines())
+    mod.tree = tree
+
+    fn_nodes_by_qual: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+
+    def _collect_nodes(body: Sequence[ast.stmt], parent_qual: str) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.ClassDef):
+                cls_qual = f"{parent_qual}.{stmt.name}" if parent_qual else stmt.name
+                _collect_nodes(stmt.body, cls_qual)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{parent_qual}.{stmt.name}" if parent_qual else stmt.name
+                if qual not in fn_nodes_by_qual:
+                    fn_nodes_by_qual[qual] = stmt
+                _collect_nodes(stmt.body, f"{qual}.<locals>")
+
+    _collect_nodes(tree.body, mod.module_name)
+    for fn in mod.functions:
+        if fn.node is None:
+            matched = fn_nodes_by_qual.get(fn.qualname)
+            if matched is not None:
+                fn.node = matched
+    return True
+
+
 def _emit(
     diagnostics: list[Diagnostic],
     *,
@@ -131,6 +184,7 @@ def _emit(
     noreturn_call_groups: tuple[tuple[str, ...], ...] = (),
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
 ) -> None:
     if raw_sink is not None:
         raw_sink.append(
@@ -153,6 +207,8 @@ def _emit(
     if not config.is_rule_enabled(rule_id, mod.rel_posix):
         return
     if mod.suppressions.is_suppressed(line, rule_id):
+        if on_suppressed is not None:
+            on_suppressed(mod, line, rule_id)
         return
 
     norm_expr = " ".join(expression.split())
@@ -208,10 +264,31 @@ def analyze_index(
     safe_calls = frozenset(config.safe_calls)
     occ_tracker: dict[tuple[str, str, str, str, str], int] = {}
 
+    used_ignore_all: dict[str, set[int]] = {}
+    used_rule_ids: dict[str, dict[int, set[str]]] = {}
+
+    def _record_suppression_hit(target_mod: ModuleInfo, hit_line: int, hit_rule: str) -> None:
+        if hit_line in target_mod.suppressions.ignore_all_lines:
+            used_ignore_all.setdefault(target_mod.rel_posix, set()).add(hit_line)
+        rule_upper = hit_rule.upper()
+        if rule_upper in target_mod.suppressions.ignore_rules_by_line.get(hit_line, ()):
+            used_rule_ids.setdefault(target_mod.rel_posix, {}).setdefault(hit_line, set()).add(
+                rule_upper
+            )
+
+    loaded_plugins: tuple[AsyncVetPlugin, ...] = ()
+    if config.enable_plugins:
+        loaded_plugins, plugin_warnings = discover_plugins()
+        for warn in plugin_warnings:
+            print(f"warning: {warn}", file=sys.stderr)
+
+    in_scope_mods: list[ModuleInfo] = []
+
     for mod in index.modules.values():
         in_scope = target_rel_paths is None or mod.rel_posix in target_rel_paths
         if not in_scope:
             continue
+        in_scope_mods.append(mod)
         if mod.cached_intra_diagnostics is None:
             raw_intra: list[RawIntraDiagnostic] = []
             mod_sync_lock_vars = frozenset(
@@ -229,6 +306,20 @@ def analyze_index(
             )
             for fn in mod.functions:
                 if not fn.is_async or not isinstance(fn.node, ast.AsyncFunctionDef):
+                    if isinstance(fn.node, ast.FunctionDef):
+                        may_av020, _, _ = has_v060_rule_hints(fn.node, mod=mod)
+                        if may_av020:
+                            raw_intra.extend(
+                                collect_v060_raw_diagnostics(
+                                    fn.node,
+                                    fn,
+                                    build_cfg(fn.node),
+                                    mod,
+                                    index,
+                                    mod.rel_posix,
+                                    hints=(True, False, False),
+                                )
+                            )
                     continue
                 fn_node = fn.node
                 fn_cfg: ControlFlowGraph | None = None
@@ -337,7 +428,58 @@ def analyze_index(
                             hints=(has_av018_hint, has_av019_hint),
                         )
                     )
+                may_av020, may_av021, may_av022 = has_v060_rule_hints(
+                    fn_node,
+                    mod=mod,
+                    scope_nodes=scope_nodes,
+                )
+                if may_av020 or may_av021 or may_av022:
+                    raw_intra.extend(
+                        collect_v060_raw_diagnostics(
+                            fn_node,
+                            fn,
+                            _get_cfg() if (may_av020 or may_av022) else None,
+                            mod,
+                            index,
+                            mod.rel_posix,
+                            hints=(may_av020, may_av021, may_av022),
+                        )
+                    )
             mod.cached_intra_diagnostics = raw_intra
+
+        av001_matched_lines: set[int] = set()
+        for fn in mod.functions:
+            _check_unawaited_coroutines_cfg(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                occ_tracker=occ_tracker,
+                on_suppressed=_record_suppression_hit,
+            )
+            if not fn.is_async:
+                continue
+            _check_direct_calls(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                extra_blocking=extra_blocking,
+                safe_calls=safe_calls,
+                occ_tracker=occ_tracker,
+                av001_lines_sink=av001_matched_lines,
+                on_suppressed=_record_suppression_hit,
+            )
+
+        av020_explicitly_selected = "AV020" in {r.upper() for r in config.select}
+        av005_raw_lines = (
+            {r.line for r in mod.cached_intra_diagnostics if r.rule_id == "AV005"}
+            if not av020_explicitly_selected
+            else set()
+        )
+        av001_enabled = config.is_rule_enabled("AV001", mod.rel_posix)
 
         for raw in mod.cached_intra_diagnostics:
             if (
@@ -345,6 +487,10 @@ def analyze_index(
                 and raw.noreturn_call_groups
                 and _all_groups_noreturn(raw.noreturn_call_groups, index)
             ):
+                continue
+            if raw.rule_id == "AV020" and raw.line in av005_raw_lines:
+                continue
+            if raw.rule_id == "AV021" and av001_enabled and raw.line in av001_matched_lines:
                 continue
             _emit(
                 diagnostics,
@@ -361,29 +507,56 @@ def analyze_index(
                 config=config,
                 enclosing_qualname=raw.enclosing_qualname,
                 occ_tracker=occ_tracker,
+                on_suppressed=_record_suppression_hit,
             )
 
-        for fn in mod.functions:
-            _check_unawaited_coroutines_cfg(
-                diagnostics,
-                mod,
-                fn,
-                index,
-                config,
-                occ_tracker=occ_tracker,
-            )
-            if not fn.is_async:
-                continue
-            _check_direct_calls(
-                diagnostics,
-                mod,
-                fn,
-                index,
-                config,
-                extra_blocking=extra_blocking,
-                safe_calls=safe_calls,
-                occ_tracker=occ_tracker,
-            )
+        if (config.custom_rules or loaded_plugins) and _ensure_module_ast_loaded(mod):
+            if config.custom_rules:
+                custom_hits: list[tuple[str, int, str]] = []
+                diagnostics.extend(
+                    evaluate_custom_rules(
+                        mod.tree,
+                        mod.rel_posix,
+                        mod,
+                        config.custom_rules,
+                        config=config,
+                        suppression_hits=custom_hits,
+                    )
+                )
+                for _rel, hline, hrule in custom_hits:
+                    _record_suppression_hit(mod, hline, hrule)
+            if loaded_plugins:
+                plugin_ctx = PluginContext(module=mod, project_index=index, config=config)
+                plugin_diags, plugin_run_warnings = run_plugins_on_module(
+                    loaded_plugins, plugin_ctx
+                )
+                for warn in plugin_run_warnings:
+                    print(f"warning: {warn}", file=sys.stderr)
+                for pdiag in plugin_diags:
+                    if not config.is_rule_enabled(pdiag.rule_id, mod.rel_posix):
+                        continue
+                    if mod.suppressions.is_suppressed(pdiag.location.line, pdiag.rule_id):
+                        _record_suppression_hit(mod, pdiag.location.line, pdiag.rule_id)
+                        continue
+                    diagnostics.append(pdiag)
+
+    # Inter-procedural AV022 (cycle-safe async lock re-entrant deadlock detection).
+    if any(config.is_rule_enabled("AV022", m.rel_posix) for m in in_scope_mods):
+        for m in index.modules.values():
+            if m.from_cache and m.has_async_lock_usage:
+                _ensure_module_ast_loaded(m)
+        av022_sup_hits: list[tuple[str, int, str]] = []
+        av022_inter = evaluate_v060_interprocedural(
+            index,
+            config,
+            target_rel_paths=target_rel_paths,
+            suppression_hits=av022_sup_hits,
+        )
+        diagnostics.extend(av022_inter)
+        for rel_p, hline, hrule in av022_sup_hits:
+            target_mod = next((m for m in in_scope_mods if m.rel_posix == rel_p), None)
+            if target_mod is not None:
+                _record_suppression_hit(target_mod, hline, hrule)
 
     # Inter-procedural rules AV002 & transitive AV004.
     blk_hits, loop_hits = find_transitive_blocking_calls(
@@ -419,6 +592,7 @@ def analyze_index(
             call_chain=hit.chain,
             enclosing_qualname=hit.async_fn.qualname,
             occ_tracker=occ_tracker,
+            on_suppressed=_record_suppression_hit,
         )
 
     for loop_hit in loop_hits:
@@ -442,7 +616,58 @@ def analyze_index(
             call_chain=loop_hit.chain,
             enclosing_qualname=loop_hit.async_fn.qualname,
             occ_tracker=occ_tracker,
+            on_suppressed=_record_suppression_hit,
         )
+
+    if config.warn_unused_ignores:
+        ignored_upper = {r.upper() for r in config.ignore}
+        if "UNUSED-IGNORE" not in ignored_upper:
+            for mod in in_scope_mods:
+                used_all = used_ignore_all.get(mod.rel_posix, set())
+                used_by_line = used_rule_ids.get(mod.rel_posix, {})
+                for line in sorted(mod.suppressions.ignore_all_lines):
+                    if line not in used_all:
+                        expr = f"line:{line} # asyncvet: ignore"
+                        diagnostics.append(
+                            Diagnostic(
+                                rule_id="unused-ignore",
+                                rule_name="unused-ignore",
+                                message=(
+                                    "Unused `# asyncvet: ignore` suppression "
+                                    "(no diagnostic occurred on this line)"
+                                ),
+                                severity=Severity.WARNING,
+                                category=Category.CONCURRENCY,
+                                location=Location(file=mod.file, line=line, col=1),
+                                symbol=None,
+                                suggestion="Remove the unused `# asyncvet: ignore` comment.",
+                                fingerprint=compute_fingerprint(
+                                    mod.rel_posix, "unused-ignore", None, expr
+                                ),
+                            )
+                        )
+                for line, rids in sorted(mod.suppressions.asyncvet_rules_by_line.items()):
+                    used_here = used_by_line.get(line, set())
+                    for rid in sorted(r for r in rids if r not in used_here):
+                        expr = f"line:{line} # asyncvet: ignore[{rid}]"
+                        diagnostics.append(
+                            Diagnostic(
+                                rule_id="unused-ignore",
+                                rule_name="unused-ignore",
+                                message=(
+                                    f"Unused `# asyncvet: ignore[{rid}]` suppression "
+                                    f"(rule `{rid}` did not trigger on this line)"
+                                ),
+                                severity=Severity.WARNING,
+                                category=Category.CONCURRENCY,
+                                location=Location(file=mod.file, line=line, col=1),
+                                symbol=rid,
+                                suggestion=f"Remove unused `{rid}` suppression.",
+                                fingerprint=compute_fingerprint(
+                                    mod.rel_posix, "unused-ignore", rid, expr
+                                ),
+                            )
+                        )
 
     diagnostics.sort(key=lambda d: d.sort_key())
     return tuple(diagnostics)
@@ -476,7 +701,10 @@ def _check_direct_calls(
     extra_blocking: frozenset[str],
     safe_calls: frozenset[str],
     occ_tracker: dict[tuple[str, str, str, str, str], int],
+    av001_lines_sink: set[int] | None = None,
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
 ) -> None:
+    av001_enabled = config.is_rule_enabled("AV001", mod.rel_posix)
     for call in fn.calls:
         if call.is_offloaded:
             continue
@@ -499,6 +727,7 @@ def _check_direct_calls(
                 config=config,
                 enclosing_qualname=fn.qualname,
                 occ_tracker=occ_tracker,
+                on_suppressed=on_suppressed,
             )
             continue
 
@@ -506,6 +735,8 @@ def _check_direct_calls(
         if not (call.in_for_iter and _matches_blocking_iterator(call)):
             blk = resolve_blocking_signature(call, extra_blocking, safe_calls)
             if blk is not None:
+                if av001_enabled and av001_lines_sink is not None:
+                    av001_lines_sink.add(call.line)
                 matched_name, sig = blk
                 detail = sig.summary if sig else "performs blocking work on the event loop"
                 suggestion = (
@@ -528,6 +759,7 @@ def _check_direct_calls(
                     config=config,
                     enclosing_qualname=fn.qualname,
                     occ_tracker=occ_tracker,
+                    on_suppressed=on_suppressed,
                 )
 
         # AV011 unawaited coroutine call (bare statement calling project async def)
@@ -559,6 +791,7 @@ def _check_direct_calls(
                         config=config,
                         enclosing_qualname=fn.qualname,
                         occ_tracker=occ_tracker,
+                        on_suppressed=on_suppressed,
                     )
                     break
 
@@ -578,6 +811,7 @@ def _emit_av015(
     var_name: str | None,
     config: AsyncVetConfig,
     occ_tracker: dict[tuple[str, str, str, str, str], int],
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
 ) -> None:
     msg = (
         f"Coroutine variable `{var_name}` from `{symbol}` may go unawaited along a "
@@ -603,6 +837,7 @@ def _emit_av015(
         config=config,
         enclosing_qualname=fn.qualname,
         occ_tracker=occ_tracker,
+        on_suppressed=on_suppressed,
     )
 
 
@@ -625,6 +860,7 @@ def _check_unawaited_coroutines_cfg(
     config: AsyncVetConfig,
     *,
     occ_tracker: dict[tuple[str, str, str, str, str], int],
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
 ) -> None:
     """Emit `AV015` for stored/dropped coroutine variables and bare `-> Coroutine` sync calls."""
     seen_locs: set[tuple[int, int]] = set()
@@ -650,6 +886,7 @@ def _check_unawaited_coroutines_cfg(
             var_name=drop.var_name,
             config=config,
             occ_tracker=occ_tracker,
+            on_suppressed=on_suppressed,
         )
 
     for call in fn.calls:
@@ -676,6 +913,7 @@ def _check_unawaited_coroutines_cfg(
                             var_name=None,
                             config=config,
                             occ_tracker=occ_tracker,
+                            on_suppressed=on_suppressed,
                         )
                     break
 

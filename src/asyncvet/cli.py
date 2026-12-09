@@ -43,6 +43,11 @@ from asyncvet.formatters import (
     format_statistics_json,
     format_text,
 )
+from asyncvet.git_diff import (
+    GitDiffError,
+    filter_diagnostics_by_git_diff,
+    get_git_changed_lines,
+)
 from asyncvet.graph import (
     build_blocking_graph,
     build_full_graph,
@@ -64,6 +69,7 @@ from asyncvet.report_diff import (
     format_compare_text,
 )
 from asyncvet.rules import RULES, get_rule
+from asyncvet.stats import compute_project_stats, format_stats_json, format_stats_text
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -154,6 +160,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "--changed-since",
         default=None,
         help="Analyze changed files since <git-ref> plus all transitive async callers.",
+    )
+    check_p.add_argument(
+        "--since",
+        default=None,
+        help="Filter diagnostics to lines/callers impacted since <git-ref>.",
+    )
+    check_p.add_argument(
+        "--staged",
+        action="store_true",
+        help="Filter diagnostics to staged git changes and impacted async callers.",
+    )
+    check_p.add_argument(
+        "--diff-scope",
+        choices=("impact", "files", "lines"),
+        default="impact",
+        help="Git diff filtering mode for --since/--staged (default: impact).",
+    )
+    check_p.add_argument(
+        "--warn-unused-ignores",
+        action="store_true",
+        help="Warn on stale `# asyncvet: ignore[...]` comments that suppressed nothing.",
+    )
+    check_p.add_argument(
+        "--plugins",
+        action="store_true",
+        help="Enable installed `asyncvet.plugins` entry-point plugins.",
     )
     check_p.add_argument(
         "--cache-dir",
@@ -483,6 +515,47 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exit with code 1 if any new diagnostics were introduced in `after`.",
     )
 
+    # stats
+    stats_p = subparsers.add_parser(
+        "stats",
+        help="Compute async adoption ratio, blocking hotspots, and suppression density.",
+    )
+    stats_p.add_argument(
+        "paths",
+        nargs="*",
+        default=None,
+        help="Files or directories to scan (default: config `include` or current directory).",
+    )
+    stats_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to asyncvet.toml or pyproject.toml.",
+    )
+    stats_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Output project health stats as machine-readable JSON.",
+    )
+    stats_p.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum number of top blocking hotspots to display (default: 10).",
+    )
+    stats_p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental JSON cache and force fresh AST parsing.",
+    )
+    stats_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
+    )
+
     return parser
 
 
@@ -534,6 +607,11 @@ def _merge_cli_overrides(
             else parsed_jobs
         )
 
+    warn_unused_ignores = config.warn_unused_ignores or bool(
+        getattr(args, "warn_unused_ignores", False)
+    )
+    enable_plugins = config.enable_plugins or bool(getattr(args, "plugins", False))
+
     return AsyncVetConfig(
         include=config.include,
         exclude=config.exclude,
@@ -550,6 +628,9 @@ def _merge_cli_overrides(
         cache_dir=cache_dir,
         use_cache=use_cache,
         jobs=jobs,
+        custom_rules=config.custom_rules,
+        enable_plugins=enable_plugins,
+        warn_unused_ignores=warn_unused_ignores,
     )
 
 
@@ -674,6 +755,16 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if getattr(args, "changed_since", None) is not None:
         changed_rel_paths = _git_changed_rel_paths(args.changed_since, project_root)
 
+    diff_changed_lines: dict[str, set[int]] | None = None
+    since_ref = getattr(args, "since", None)
+    staged_flag = bool(getattr(args, "staged", False))
+    if since_ref is not None or staged_flag:
+        diff_changed_lines = get_git_changed_lines(
+            project_root,
+            since=since_ref,
+            staged=staged_flag,
+        )
+
     apply_fix = bool(getattr(args, "fix", False))
     show_diff = bool(getattr(args, "diff", False))
     include_unsafe = bool(getattr(args, "unsafe_fixes", False))
@@ -714,6 +805,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 or hop.location.as_posix_rel(report.root) in changed_rel_paths
                 for hop in d.call_chain
             )
+        )
+
+    if diff_changed_lines is not None:
+        diagnostics = filter_diagnostics_by_git_diff(
+            report,
+            diff_changed_lines,
+            scope=args.diff_scope,
+            repo_root=project_root,
+            index=report._index,
         )
 
     if getattr(args, "generate_baseline", None) is not None:
@@ -1149,6 +1249,30 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_stats(args: argparse.Namespace) -> int:
+    if args.top < 1:
+        raise ConfigError("--top must be a positive integer.")
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
+        return 2
+    targets, config = resolved
+    config = _merge_cli_overrides(config, args, default_use_cache=True)
+
+    if len(targets) == 1:
+        first = targets[0].resolve()
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    report = analyze_paths(targets, config=config, root=project_root)
+    project_stats = compute_project_stats(report, report._index, top_n=args.top)
+    if args.json:
+        print(format_stats_json(project_stats))
+    else:
+        print(format_stats_text(project_stats))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning POSIX exit code."""
     parser = _build_parser()
@@ -1176,7 +1300,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_fix(args)
         if args.command == "compare":
             return _cmd_compare(args)
-    except (ConfigError, BaselineError, CompareError, OSError) as exc:
+        if args.command == "stats":
+            return _cmd_stats(args)
+    except (ConfigError, BaselineError, CompareError, GitDiffError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 2

@@ -10,9 +10,12 @@ import tokenize
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from asyncvet.models import Severity
+
+if TYPE_CHECKING:
+    from asyncvet.plugins import CustomRuleSpec
 
 DEFAULT_EXCLUDES: tuple[str, ...] = (
     ".git",
@@ -34,6 +37,7 @@ DEFAULT_MAX_DEPTH = 8
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MiB
 
 _RULE_ID_RE = re.compile(r"\bAV\d{3}\b", re.IGNORECASE)
+_ANY_ASYNCVET_RULE_ID_RE = re.compile(r"\b[A-Z]{2,10}\d{3,4}\b", re.IGNORECASE)
 _ASYNCVET_IGNORE_RE = re.compile(
     r"#\s*asyncvet\s*:\s*ignore(?:\s*\[([^\]]+)\])?",
     re.IGNORECASE,
@@ -67,6 +71,9 @@ class AsyncVetConfig:
     cache_dir: str = ".asyncvet_cache"
     use_cache: bool = False
     jobs: int | str = 1
+    custom_rules: tuple[CustomRuleSpec, ...] = ()
+    enable_plugins: bool = False
+    warn_unused_ignores: bool = False
 
     def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
         """Return True if *rule_id* is active for *rel_posix_path*."""
@@ -109,6 +116,27 @@ class AsyncVetConfig:
             out.append(name if target == 0 else f"{name}:{target}")
         return tuple(out)
 
+    def serialized_custom_rules(self) -> tuple[str, ...]:
+        """Return deterministic string specs for custom rules (for cache invalidation)."""
+        if not self.custom_rules:
+            return ()
+        return tuple(
+            json.dumps(
+                {
+                    "id": rule.id,
+                    "name": rule.name,
+                    "severity": rule.severity.value,
+                    "message": rule.message,
+                    "calls": list(rule.calls),
+                    "async_only": rule.async_only,
+                    "suggestion": rule.suggestion,
+                    "category": rule.category.value,
+                },
+                sort_keys=True,
+            )
+            for rule in sorted(self.custom_rules, key=lambda r: r.id)
+        )
+
 
 def parse_offload_spec(entry: str) -> tuple[str, int | str]:
     """Parse an offload entry (`name`, `name:1`, or `name:func`) into `(name, index_or_kw)`."""
@@ -131,6 +159,7 @@ class LineSuppressions:
 
     ignore_all_lines: frozenset[int]
     ignore_rules_by_line: dict[int, frozenset[str]]
+    asyncvet_rules_by_line: dict[int, frozenset[str]] = field(default_factory=dict)
 
     def is_suppressed(self, line: int, rule_id: str) -> bool:
         """Return True if *rule_id* is suppressed on *line*."""
@@ -140,7 +169,7 @@ class LineSuppressions:
         return bool(rules and rule_id.upper() in rules)
 
 
-_EMPTY_SUPPRESSIONS = LineSuppressions(frozenset(), {})
+_EMPTY_SUPPRESSIONS = LineSuppressions(frozenset(), {}, {})
 
 
 def parse_inline_suppressions(source: str) -> LineSuppressions:
@@ -155,6 +184,7 @@ def parse_inline_suppressions(source: str) -> LineSuppressions:
 
     ignore_all: set[int] = set()
     by_line: dict[int, set[str]] = {}
+    asyncvet_by_line: dict[int, set[str]] = {}
 
     try:
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
@@ -170,9 +200,10 @@ def parse_inline_suppressions(source: str) -> LineSuppressions:
                 if bracket is None:
                     ignore_all.add(line)
                 else:
-                    ids = {m.upper() for m in _RULE_ID_RE.findall(bracket)}
+                    ids = {m.upper() for m in _ANY_ASYNCVET_RULE_ID_RE.findall(bracket)}
                     if ids:
                         by_line.setdefault(line, set()).update(ids)
+                        asyncvet_by_line.setdefault(line, set()).update(ids)
                 continue
 
             noqa_match = _NOQA_RE.search(comment)
@@ -189,6 +220,7 @@ def parse_inline_suppressions(source: str) -> LineSuppressions:
     return LineSuppressions(
         ignore_all_lines=frozenset(ignore_all),
         ignore_rules_by_line={k: frozenset(v) for k, v in by_line.items()},
+        asyncvet_rules_by_line={k: frozenset(v) for k, v in asyncvet_by_line.items()},
     )
 
 
@@ -256,8 +288,20 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "max-file-size-bytes",
         "cache-dir",
         "jobs",
+        "custom_rules",
+        "custom-rules",
+        "enable-plugins",
+        "enable_plugins",
+        "warn-unused-ignores",
+        "warn_unused_ignores",
     }
 )
+
+
+def _as_strict_bool(value: Any, key: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"Configuration key '{key}' must be a boolean.")
+    return value
 
 
 def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
@@ -328,6 +372,28 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
     else:
         raise ConfigError("Configuration key 'jobs' must be a positive integer or 'auto'.")
 
+    if "custom_rules" in raw and "custom-rules" in raw:
+        raise ConfigError("Specify only one of 'custom_rules' or 'custom-rules'.")
+    raw_custom_rules = raw.get("custom_rules", raw.get("custom-rules"))
+    parsed_custom_rules: tuple[CustomRuleSpec, ...] = ()
+    if raw_custom_rules is not None:
+        from asyncvet.plugins import PluginConfigError, parse_custom_rules
+
+        try:
+            parsed_custom_rules = parse_custom_rules(raw_custom_rules)
+        except PluginConfigError as exc:
+            raise ConfigError(str(exc)) from exc
+
+    if "enable-plugins" in raw and "enable_plugins" in raw:
+        raise ConfigError("Specify only one of 'enable-plugins' or 'enable_plugins'.")
+    enable_plugins_raw = raw.get("enable-plugins", raw.get("enable_plugins", False))
+    enable_plugins = _as_strict_bool(enable_plugins_raw, "enable-plugins")
+
+    if "warn-unused-ignores" in raw and "warn_unused_ignores" in raw:
+        raise ConfigError("Specify only one of 'warn-unused-ignores' or 'warn_unused_ignores'.")
+    warn_unused_raw = raw.get("warn-unused-ignores", raw.get("warn_unused_ignores", False))
+    warn_unused_ignores = _as_strict_bool(warn_unused_raw, "warn-unused-ignores")
+
     return AsyncVetConfig(
         include=_as_str_tuple(raw.get("include"), "include"),
         exclude=exclude,
@@ -343,6 +409,9 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         max_file_size_bytes=max_size_raw,
         cache_dir=cache_dir_raw.strip(),
         jobs=jobs,
+        custom_rules=parsed_custom_rules,
+        enable_plugins=enable_plugins,
+        warn_unused_ignores=warn_unused_ignores,
     )
 
 

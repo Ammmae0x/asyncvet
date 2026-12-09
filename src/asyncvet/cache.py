@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = "2.6"
+CACHE_SCHEMA_VERSION = "2.7"
 _RACY_MTIME_GUARD_NS = 2_000_000_000
 
 
@@ -24,8 +24,9 @@ def make_cache_config_key(
     *,
     tool_version: str,
     extra_offloads: tuple[str, ...],
+    custom_rules: tuple[str, ...] = (),
 ) -> str:
-    """Compute a deterministic cache invalidation key covering version, Python, and offloads."""
+    """Compute a deterministic cache invalidation key covering version, Python, and config."""
     py_minor = f"{sys.version_info.major}.{sys.version_info.minor}"
     payload = json.dumps(
         {
@@ -33,6 +34,7 @@ def make_cache_config_key(
             "version": tool_version,
             "python": py_minor,
             "offloads": sorted(extra_offloads),
+            "custom_rules": sorted(custom_rules),
         },
         sort_keys=True,
     )

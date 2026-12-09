@@ -174,8 +174,12 @@ async def io_ops(base_dir: Path) -> str:
     return target.read_text(encoding="utf-8")
 """
     )
-    assert [d.rule_id for d in report.diagnostics] == ["AV001", "AV001"]
-    assert [d.symbol for d in report.diagnostics] == ["httpx.Client.get", "pathlib.Path.read_text"]
+    assert [d.rule_id for d in report.diagnostics] == ["AV021", "AV001", "AV001"]
+    assert [d.symbol for d in report.diagnostics] == [
+        "httpx.Client",
+        "httpx.Client.get",
+        "pathlib.Path.read_text",
+    ]
 
 
 def test_star_import_chained_reexport_circular_import_multilevel_inheritance_and_custom_method(

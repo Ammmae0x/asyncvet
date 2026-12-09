@@ -189,7 +189,7 @@ async def test_blocking_endpoint_triggers_sync_and_async_callbacks_logs_and_head
         _sync_blocking_sleep(0.08)
 
     async def blocking_app(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
-        culprit_blocking_work()  # asyncvet: ignore[AV002]
+        culprit_blocking_work()
         await send({"type": "http.response.start", "status": 201, "headers": []})
         await send({"type": "http.response.body", "body": b"slow"})
 

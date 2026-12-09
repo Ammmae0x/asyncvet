@@ -4,6 +4,17 @@ All notable changes to the `asyncvet` VS Code extension are documented in this f
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this extension adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-10
+
+### Changed
+
+- **Marketplace Branding**: Added dark-theme `galleryBanner` metadata (`#0f172a`) and live Marketplace installation instructions (`ammmae0x.asyncvet`).
+- **OIDC Trusted Publishing Automation**: Configured automated Visual Studio Marketplace releases using `@vscode/vsce` (`>= 4.1.1`) `--oidc` Trusted Publishing.
+
+### Security
+
+- **DevDependency Security Update**: Resolved moderate `minimatch` advisories (`GHSA-g3hv-75wg-m249`, `GHSA-c859-jr93-m5j4`) via a scoped `@vscode/vsce` `minimatch@^11.0.12` override while keeping zero runtime dependencies in the `.vsix` bundle.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

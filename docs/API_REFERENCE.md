@@ -17,6 +17,11 @@ Scans Python files or directories and prints diagnostics.
 - `--baseline PATH`: Suppress diagnostics whose fingerprints match a baseline JSON file.
 - `--generate-baseline PATH`: Write or update a sorted JSON baseline file directly from `check` without triggering an error exit code.
 - `--changed-since GIT_REF`: Scope checking to files changed since `GIT_REF` plus any transitive callers discovered via the reverse call graph.
+- `--since GIT_REF`: Filter diagnostics to lines/callers impacted since `GIT_REF` via unified `git diff -U0`.
+- `--staged`: Filter diagnostics to staged git changes (`git diff --cached`) and impacted async callers.
+- `--diff-scope {impact,files,lines}`: Reverse-impact diff filtering mode for `--since`/`--staged` (default `impact`).
+- `--warn-unused-ignores`: Emit warnings for stale `# asyncvet: ignore[...]` comments that suppressed no diagnostics.
+- `--plugins`: Enable installed `asyncvet.plugins` entry-point plugins.
 - `--cache-dir PATH`: Override the incremental JSON cache directory (default `.asyncvet_cache`) and enable caching.
 - `--no-cache`: Bypass and do not read/write the incremental JSON cache for this run.
 - `--strict-parse`: Exit with code `2` if any target file fails UTF-8 decoding or AST parsing.
@@ -57,11 +62,11 @@ Generates a deterministic, sorted JSON baseline of current findings.
 
 ### `asyncvet rules`
 
-Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV019`) with severity and one-line summary.
+Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV022`) with severity and one-line summary.
 
 ### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV019`). Exits `2` listing all valid rule IDs on unknown input.
+Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV022`). Exits `2` listing all valid rule IDs on unknown input.
 
 ### `asyncvet graph [PATHS...] [OPTIONS]`
 
@@ -103,9 +108,13 @@ of those dependencies, the starter configuration is unchanged.
 
 Verifies the active environment, configuration discovery/validity, enabled rule counts, `pytest11` plugin entry-point registration, incremental cache directory state, and remediation hints. Exits `0` when valid or `1` when configuration loading fails.
 
+### `asyncvet stats [PATHS...] [--config PATH] [--json] [--top N] [--no-cache] [-j JOBS]`
+
+Computes codebase async health metrics: file count, total/async/sync function counts, async ratio %, maximum blocking call-chain depth, diagnostic counts by severity and rule ID, top synchronous helper and blocking sink hotspots, and suppression density.
+
 ---
 
-## Rule Reference (`AV001`–`AV013`, `AV015`–`AV019`)
+## Rule Reference (`AV001`–`AV013`, `AV015`–`AV022`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -125,6 +134,9 @@ Verifies the active environment, configuration discovery/validity, enabled rule 
 - **`AV017` (`unclosed-async-resource`, warning)**: Known async client/session/connection constructor (`aiohttp.ClientSession`, `httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, `asyncpg.connect`/`create_pool`) created inside `async def` without `async with`, guaranteed `.close()`/`.aclose()` cleanup, or ownership transfer ([docs/rules/AV017.md](rules/AV017.md)).
 - **`AV018` (`shared-state-race-across-await`, warning)**: `self.<attr>` read or membership-checked before an `await` without an enclosing async lock and subsequently mutated using that stale state or via `self.<attr> <op>= await ...` ([docs/rules/AV018.md](rules/AV018.md)).
 - **`AV019` (`unclosed-async-generator`, warning)**: Locally created async generator manually stepped via `anext()` / `__anext__()` / `asend()` without `contextlib.aclosing()`, guaranteed `await gen.aclose()`, or ownership transfer ([docs/rules/AV019.md](rules/AV019.md)).
+- **`AV020` (`fire-and-forget-task`, warning)**: `create_task()` call whose `Task` reference has no strong reference saved across all control-flow paths ([docs/rules/AV020.md](rules/AV020.md)).
+- **`AV021` (`sync-context-manager-in-async`, warning)**: Blocking synchronous `with` context manager (`open`, `requests.Session`, `httpx.Client`, `sqlite3.connect`, `urllib.request.urlopen`, `subprocess.Popen`, `socket.socket`) entered inside `async def` ([docs/rules/AV021.md](rules/AV021.md)).
+- **`AV022` (`async-lock-reentrant-deadlock`, error)**: Non-reentrant `asyncio.Lock`/`anyio.Lock`/`trio.Lock` re-acquired while already held on the same CFG path or across `await self.<method>()` calls ([docs/rules/AV022.md](rules/AV022.md)).
 
 ---
 

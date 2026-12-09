@@ -4,9 +4,18 @@ All notable changes to `asyncvet` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-10
 
 ### Added
+- **Concurrency & Deadlock Rules `AV020`–`AV022` (`src/asyncvet/concurrency_rules.py`, [docs/rules/AV020.md](docs/rules/AV020.md), [docs/rules/AV021.md](docs/rules/AV021.md), [docs/rules/AV022.md](docs/rules/AV022.md))**: Added 3 high-signal rules bringing total active rules to **`21`** (`AV014` reserved for `#32`, `CACHE_SCHEMA_VERSION = "2.7"`):
+  - **`AV020` (`fire-and-forget-task`)**: CFG-backed strong-reference tracking for `asyncio.create_task` / `loop.create_task` across both sync and async scopes without duplicating `AV005`.
+  - **`AV021` (`sync-context-manager-in-async`)**: Flags blocking synchronous `with` context managers (`open`, `requests.Session`, `httpx.Client`, `sqlite3.connect`, `socket.socket`, `subprocess.Popen`, `urlopen`) inside `async def` without duplicating `AV001`.
+  - **`AV022` (`async-lock-reentrant-deadlock`)**: Detects intra-procedural and cycle-safe inter-procedural (`self.<method>()`) re-entrant acquisition of non-reentrant `asyncio.Lock` / `anyio.Lock` / `trio.Lock` primitives with full deadlock `call_chain`s.
+- **Git Diff & Reverse Call-Graph Impact Engine (`src/asyncvet/git_diff.py`, `--since`, `--staged`, `--diff-scope`)**: Added flag-injection-hardened unified diff hunk parsing (`impact`, `files`, `lines` scopes) surfacing inter-procedural findings in unmodified callers when shared sync helpers change.
+- **Declarative Custom Rules, Plugin SDK & Health Stats (`src/asyncvet/plugins.py`, `src/asyncvet/stats.py`, [docs/PLUGINS.md](docs/PLUGINS.md), `asyncvet stats`)**: Added AST-only `[[tool.asyncvet.custom_rules]]` rules, isolated `asyncvet.plugins` entry-point protocol (`AsyncVetPlugin`), and `asyncvet stats [--json] [--top N]` hotspot & suppression-density analytics.
+- **Unused Suppression Hygiene (`--warn-unused-ignores`, `warn-unused-ignores`)**: Tracks `# asyncvet: ignore[...]` directives and warns on stale comments without touching `# noqa` linter directives.
+- **16-Repository Real-World Scale Validation (`scripts/benchmark_corpus.py`, [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md))**: Expanded validation corpus to 16 production async repositories (`1,853` files, `24,748` functions, `0` parse errors, `18/18` parity across `--jobs 1`, `--jobs auto`, and warm cache) adding `redis/redis-py` and `sqlalchemy/sqlalchemy`, achieving `0` `AV018`–`AV022` false positives (`7/7` confirmed `AV020` true positives).
+- **VS Code Extension `0.5.1` (`editors/vscode/`)**: Resolved `minimatch` devDependency advisories (`npm audit` clean: `0` vulnerabilities), added Marketplace install instructions (`ammmae0x.asyncvet`), and verified `29/29` tests + `.vsix` packaging.
 - **Extended Offload Wrappers & Eager-Call Detection (`signatures.py`, `config.py`, `indexer.py`, `lsp.py`)**: Recognized `anyio.to_process.run_sync`, `trio.to_thread.run_sync`, `concurrent.futures` executors (`ThreadPoolExecutor.submit`, `ProcessPoolExecutor.submit`, `Executor.submit`), and configurable `[tool.asyncvet.offload-wrappers]` (`"name": <index | kwarg>`) or `"name:target"` offload specs, while flagging eager call arguments such as `asyncio.to_thread(sync_work())` (contributed by @techkayacodes in #36, closing #30).
 
 ## [0.5.0] - 2026-12-08

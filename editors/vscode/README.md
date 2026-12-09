@@ -4,6 +4,22 @@ Official VS Code extension for **[`asyncvet`](https://github.com/Ammmae0x/asyncv
 
 ---
 
+## Installation
+
+Install **[`ammmae0x.asyncvet`](https://marketplace.visualstudio.com/items?itemName=ammmae0x.asyncvet)** from the Visual Studio Code Marketplace, or open Quick Open (`Ctrl+P` / `Cmd+P`) and run:
+
+```text
+ext install ammmae0x.asyncvet
+```
+
+Or via CLI:
+
+```bash
+code --install-extension ammmae0x.asyncvet
+```
+
+---
+
 ## Features
 
 ### 1. Inter-Procedural Async Diagnostics (`AV001`–`AV013`, `AV015`–`AV019`)

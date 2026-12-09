@@ -94,6 +94,14 @@ Pass `--jobs auto` (`-j auto`) or configure `jobs = "auto"` in `pyproject.toml` 
 - **`AV018`**: Flags reading `self.<attr>` (or checking `k in self._cache`) before an `await` without an enclosing async lock (`asyncio.Lock`, `anyio.Lock`, `trio.Lock`, `Semaphore`) and writing back using that stale value afterward, or `self.<attr> += await ...`. Simple state transitions (`self.state = "ready"` after `await`) and single-assignment lazy initialization (`if self._client is None: self._client = await create()`) are intentionally excluded. Guard shared read-modify-write sequences with `async with self._lock:`.
 - **`AV019`**: Flags locally created async generators manually stepped with `await anext(gen)` / `await gen.__anext__()` / `await gen.asend(...)` without `async with contextlib.aclosing(gen):`, guaranteed `await gen.aclose()` cleanup, or ownership escape (`return`/`yield`/attribute storage). Normal `async for` loops and function parameters are never flagged.
 
+## Handling `AV020`–`AV022`, Custom Rules & `--warn-unused-ignores`
+
+- **`AV020` (`fire-and-forget-task`)**: Store `create_task()` handles in a strong reference (`tasks.add(task); task.add_done_callback(tasks.discard)`), `await` them on all control-flow paths, or switch to `async with asyncio.TaskGroup() as tg:`.
+- **`AV021` (`sync-context-manager-in-async`)**: Replace synchronous `with` blocks (`open()`, `requests.Session()`, `httpx.Client()`, `sqlite3.connect()`, `socket.socket()`) inside `async def` with `aiofiles`, `httpx.AsyncClient`, `aiosqlite`, `asyncio.open_connection()`, or `await asyncio.to_thread(...)`.
+- **`AV022` (`async-lock-reentrant-deadlock`)**: Standard `asyncio.Lock`, `anyio.Lock`, and `trio.Lock` are non-reentrant. Release the lock before awaiting `self.<method>()` or extract an unlocked internal `_helper()` method.
+- **Custom Rules & Plugins**: Declarative `[[tool.asyncvet.custom_rules]]` rules run strictly via read-only AST inspection. Installed `asyncvet.plugins` entry points require opt-in `--plugins` or `enable-plugins = true`; see [docs/PLUGINS.md](PLUGINS.md).
+- **`--warn-unused-ignores`**: Flags stale `# asyncvet: ignore[...]` comments without touching `# noqa` directives from Ruff or Flake8.
+
 ## Comparing CI Reports (`asyncvet compare`)
 
 Compare two `asyncvet check --format json` snapshots in pull requests without noise from unrelated line shifts:

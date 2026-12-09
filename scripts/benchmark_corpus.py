@@ -19,7 +19,7 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
     corpus_root = (
         corpus_dir
         if corpus_dir is not None
-        else Path(tempfile.gettempdir()) / "asyncvet-corpus-v050"
+        else Path(tempfile.gettempdir()) / "asyncvet-corpus-v060"
     )
     mcp_root = corpus_root / "mcp-python-sdk"
     pydantic_root = corpus_root / "pydantic-ai"
@@ -52,6 +52,16 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
             "websockets (pkg)",
             corpus_root / "websockets" / "src" / "websockets",
             corpus_root / "websockets",
+        ),
+        (
+            "redis-py (asyncio)",
+            corpus_root / "redis-py" / "redis" / "asyncio",
+            corpus_root / "redis-py",
+        ),
+        (
+            "sqlalchemy (ext.asyncio)",
+            corpus_root / "sqlalchemy" / "lib" / "sqlalchemy" / "ext" / "asyncio",
+            corpus_root / "sqlalchemy",
         ),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
@@ -192,13 +202,13 @@ def main() -> int:
         type=Path,
         action="append",
         default=None,
-        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v050 or repo).",
+        help="Target directory to benchmark (defaults to TEMP/asyncvet-corpus-v060 or repo).",
     )
     parser.add_argument(
         "--corpus-dir",
         type=Path,
         default=None,
-        help="Directory holding shallow clones of the 14 validation repositories.",
+        help="Directory holding shallow clones of the 16 validation repositories.",
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--no-parallel", action="store_true")

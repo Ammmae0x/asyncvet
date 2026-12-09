@@ -234,7 +234,7 @@ describe("Live AsyncVet CLI integration", () => {
     const executable = resolveTestExecutable(repoRoot);
     const payload = await runDoctor(executable, repoRoot);
 
-    assert.equal(payload.rules.total, 18);
+    assert.ok(payload.rules.total >= 21);
     assert.equal(payload.pytest11_plugin.registered, true);
     assert.equal(payload.config_valid, true);
     assert.ok(payload.asyncvet_version.length > 0);

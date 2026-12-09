@@ -1,6 +1,7 @@
 # asyncvet
 
 [![PyPI version](https://img.shields.io/pypi/v/asyncvet.svg)](https://pypi.org/project/asyncvet/)
+[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/ammmae0x.asyncvet?label=VS%20Code%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=ammmae0x.asyncvet)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](pyproject.toml)
@@ -47,6 +48,9 @@ uv add --dev asyncvet
 
 # Or with pip
 pip install asyncvet
+
+# VS Code Extension (Marketplace: ammmae0x.asyncvet)
+code --install-extension ammmae0x.asyncvet
 ```
 
 ---
@@ -81,6 +85,13 @@ asyncvet check src/ --cache-dir .asyncvet_cache --jobs auto
 
 # Scan only files impacted by changes since main (via reverse call graph)
 asyncvet check src/ --changed-since origin/main
+
+# Scan only lines & callers impacted by git changes (--since / --staged, default --diff-scope impact)
+asyncvet check src/ --since origin/main --diff-scope impact
+asyncvet check src/ --staged --warn-unused-ignores
+
+# Compute async adoption ratio, blocking helper hotspots, and suppression density
+asyncvet stats src/ --json --top 10
 
 # Summarize findings per rule before generating a baseline
 asyncvet check src/ --statistics
@@ -181,7 +192,7 @@ app = AsyncVetASGIMiddleware(
 
 ---
 
-## Built-in Rules (18 Active Rules: `AV001`–`AV013`, `AV015`–`AV019`)
+## Built-in Rules (21 Active Rules: `AV001`–`AV013`, `AV015`–`AV022`)
 
 | Rule ID | Name | Severity | Summary |
 | :--- | :--- | :--- | :--- |
@@ -203,6 +214,9 @@ app = AsyncVetASGIMiddleware(
 | `AV017` | `unclosed-async-resource` | `warning` | Async client/session/connection created in `async def` without `async with` or cleanup. |
 | `AV018` | `shared-state-race-across-await` | `warning` | `self.<attr>` read or checked before `await` and mutated afterward without an async lock. |
 | `AV019` | `unclosed-async-generator` | `warning` | Local async generator manually stepped (`anext`/`asend`) without `aclosing()` or `aclose()`. |
+| `AV020` | `fire-and-forget-task` | `warning` | Fire-and-forget `create_task()` call without a strong reference across all CFG paths. |
+| `AV021` | `sync-context-manager-in-async` | `warning` | Blocking synchronous `with` context manager (`open`, `requests.Session`, `httpx.Client`, `sqlite3.connect`, `socket.socket`) in `async def`. |
+| `AV022` | `async-lock-reentrant-deadlock` | `error` | Non-reentrant `asyncio.Lock`/`anyio.Lock`/`trio.Lock` re-acquired intra-procedurally or across `self.<method>()` calls. |
 
 ---
 
@@ -258,20 +272,23 @@ repos:
 
 ## Real-World Validation
 
-Validated across **14 production Python async repositories** (`1,820` files, `23,479` indexed functions, `0` parse errors, `0` `AV013`/`AV015`/`AV018`/`AV019` false positives, `0` `AV017` false positives in production library modules, and `100%` diagnostic parity across `--jobs 1`, `--jobs auto`, and warm cache on `Python 3.12.8`; full breakdown and forensic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+Validated across **16 production Python async repositories** (`1,853` files, `24,748` indexed functions, `0` parse errors, `0` `AV013`/`AV015`/`AV018`/`AV019`/`AV020`/`AV021`/`AV022` false positives, `0` `AV017` false positives in production library modules, and `100%` diagnostic parity across `--jobs 1`, `--jobs auto`, and warm cache on `Python 3.12.8`; full breakdown and forensic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
 
-- **`encode/starlette` (`starlette/`, 36 files)** & **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics each (`282.7 ms` / `197.2 ms` cold).
+- **`encode/starlette` (`starlette/`, 36 files)** & **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics each (`187.0 ms` / `142.1 ms` cold).
 - **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` `AV001` + `4` intentional unclosed test fixtures (`AV017`) in `tests/smoke.py`.
-- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` + `1` true `AV018` reconnect race in `streamable_http.py:980` (`183.8 ms` warm, `6.76x`).
-- **`fastapi/fastapi` (`fastapi/`, 54 files)**, **`encode/uvicorn` (`uvicorn/`, 45 files)**, **`aio-libs/aiohttp` (`aiohttp/`, 52 files)**, & **`agronholm/anyio` (`src/anyio/`, 46 files)**: `0` `AV018`/`AV019` false positives across all 4 frameworks (`1`–`9` expected `AV005`/`AV006`/`AV007` boundaries).
-- **`litestar-org/litestar` (`litestar/`, 308 files)**: `1` true `AV002` (`subprocess_client.py:81`), `0` `AV018`/`AV019` (`1.32 s` cold / `1.16 s` parallel / `325.0 ms` warm).
-- **`pydantic/pydantic-ai` (`pydantic_ai_slim/pydantic_ai/`, 531 files, 9,988 functions)**: `2` true `AV018` (`agent/__init__.py:5341`, `_agent_graph.py:4737`), `0` `AV002`/`AV013`/`AV015`/`AV017`/`AV019` (`8.00 s` cold -> `4.80 s` `--jobs auto` [`1.67x`] / `1.16 s` warm [`6.92x`]).
-- **`Textualize/textual` (`src/textual/`, 247 files)**: `1` true `AV019` unclosed async generator (`src/textual/command.py:1100`), `1` `AV001` + `1` `AV016` busy-wait (`_sleep.py:44`), `7` `AV002` (`1.16x`–`1.78x` `--jobs auto`).
-- **`strawberry-graphql/strawberry` (`strawberry/`, 258 files)**: `0` `AV001`/`AV002`/`AV015`/`AV017`/`AV018`/`AV019` (`4.56 s` cold -> `1.43 s` `--jobs auto` [`3.18x`] / `1.26 s` warm).
-- **`MagicStack/asyncpg` (`asyncpg/`, 22 files)**: `1` textbook `AV018` lost-callback race (`connection.py:164`), `1` `AV008` (`connection.py:2110`), test-cluster `AV002`/`AV004`, `5` `AV006`, `4` `AV007`.
-- **`python-websockets/websockets` (`src/websockets/`, 52 files)**: `0` findings across `AV001`–`AV006` and `AV008`–`AV019`; `6` intentional protocol/nursery `AV007` teardown handlers.
+- **`modelcontextprotocol/python-sdk` (`src/`, 136 files)**: `2` true `AV008` + `1` true `AV018` reconnect race in `streamable_http.py:980`.
+- **`fastapi/fastapi` (`fastapi/`, 54 files)** & **`encode/uvicorn` (`uvicorn/`, 45 files)**: `0` `AV018`–`AV022` false positives (`1` `AV007` in `fastapi`; `1` `AV005` + `8` `AV007` in `uvicorn`).
+- **`aio-libs/aiohttp` (`aiohttp/`, 52 files)** & **`agronholm/anyio` (`src/anyio/`, 46 files)**: `1` true sync `AV020` in each (`streams.py:552` `# TODO: Save and await`; `_asyncio.py:2796`), `0` `AV018`/`AV019`/`AV021`/`AV022`.
+- **`litestar-org/litestar` (`litestar/`, 308 files)**: `1` true `AV002` (`subprocess_client.py:81`), `0` `AV018`–`AV022`.
+- **`pydantic/pydantic-ai` (`pydantic_ai_slim/pydantic_ai/`, 533 files, 10,076 functions)**: `2` true `AV018` (`agent/__init__.py:5341`, `_agent_graph.py:4737`), `1` true sync `AV020` (`_sync_stream.py:161`), `0` `AV013`/`AV015`/`AV017`/`AV019`/`AV021`/`AV022` (`7.51 s` cold -> `4.70 s` `--jobs auto` [`1.60x`]).
+- **`Textualize/textual` (`src/textual/`, 247 files)**: `1` true `AV019` unclosed async generator (`src/textual/command.py:1100`), `1` `AV001` + `1` `AV016` busy-wait (`_sleep.py:44`), `7` `AV002`, `0` `AV020`–`AV022`.
+- **`strawberry-graphql/strawberry` (`strawberry/`, 258 files)**: `0` `AV001`/`AV002`/`AV015`/`AV017`–`AV022`.
+- **`MagicStack/asyncpg` (`asyncpg/`, 22 files)**: `1` textbook `AV018` (`connection.py:164`), `4` true sync `AV020` (`connection.py:1724,1735,1748,1969`), `1` `AV008`, `7` `AV002`, `2` `AV004`, `5` `AV006`, `4` `AV007`.
+- **`python-websockets/websockets` (`src/websockets/`, 52 files)**: `0` findings across `AV001`–`AV006` and `AV008`–`AV022`; `6` intentional protocol/nursery `AV007` handlers.
+- **`redis/redis-py` (`redis/asyncio/`, 24 files, 897 functions)**: `20` `AV006` (`*gather` fan-outs), `4` `AV007`, `0` `AV001`–`AV005` and `0` `AV008`–`AV022`.
+- **`sqlalchemy/sqlalchemy` (`lib/sqlalchemy/ext/asyncio/`, 7 files, 282 functions)**: `2` intentional `AV007` greenlet/`__aexit__` guards (`base.py:60,235`), `0` findings across all other 20 rules.
 
-See the official [VS Code extension](editors/vscode/README.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/ASGI_MIDDLEWARE.md](docs/ASGI_MIDDLEWARE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+See the official [VS Code extension](editors/vscode/README.md) ([Marketplace](https://marketplace.visualstudio.com/items?itemName=ammmae0x.asyncvet)), [docs/PLUGINS.md](docs/PLUGINS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/ASGI_MIDDLEWARE.md](docs/ASGI_MIDDLEWARE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
