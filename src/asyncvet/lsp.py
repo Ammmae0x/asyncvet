@@ -368,6 +368,7 @@ class AsyncVetLspServer:
             extra_blocking_calls=self._config.extra_blocking_calls,
             safe_calls=self._config.safe_calls,
             offload_functions=self._config.offload_functions,
+            offload_wrappers=self._config.offload_wrappers,
             max_file_size_bytes=self._config.max_file_size_bytes,
             cache_dir=self._config.cache_dir,
             use_cache=use_cache,
@@ -432,7 +433,7 @@ class AsyncVetLspServer:
     def _is_offload_site(self, call: CallSite) -> bool:
         if call.is_offloaded:
             return True
-        extra = frozenset(self._config.offload_functions)
+        extra = frozenset(self._config.effective_offload_map())
         for cand in call.resolved_candidates:
             if cand in OFFLOAD_CALLABLES or cand in extra:
                 return True

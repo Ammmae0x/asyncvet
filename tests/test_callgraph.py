@@ -205,3 +205,101 @@ def test_sibling_script_imports_from_parent_root(tmp_path: Path) -> None:
     report = analyze_paths([sub / "app.py", sub / "billing.py"], root=tmp_path)
     assert [d.rule_id for d in report.diagnostics] == ["AV002"]
     assert report.diagnostics[0].symbol == "requests.post"
+
+
+def test_issue_30_anyio_trio_executors_and_eager_call_detection(tmp_path: Path) -> None:
+    (tmp_path / "offloads.py").write_text(
+        """
+import asyncio
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import functools
+import anyio.to_process
+import trio.to_thread
+
+def sync_work() -> bytes:
+    with open("data.bin", "rb") as fh:
+        return fh.read()
+
+async def safe_offloads(
+    tpool: ThreadPoolExecutor,
+    ppool: ProcessPoolExecutor,
+) -> None:
+    await anyio.to_process.run_sync(sync_work)
+    await trio.to_thread.run_sync(sync_work)
+    fut1 = tpool.submit(sync_work)
+    await asyncio.wrap_future(fut1)
+    fut2 = ppool.submit(functools.partial(sync_work))
+    await asyncio.wrap_future(fut2)
+    with ThreadPoolExecutor() as local_pool:
+        await asyncio.wrap_future(local_pool.submit(sync_work))
+
+async def eager_call_bug() -> None:
+    # Eager call sync_work() runs on the event loop before to_thread() receives its result
+    await asyncio.to_thread(sync_work())
+
+async def bare_call_bug() -> None:
+    sync_work()
+""",
+        encoding="utf-8",
+    )
+
+    report = analyze_paths([tmp_path / "offloads.py"], root=tmp_path)
+    av002 = [d for d in report.diagnostics if d.rule_id == "AV002"]
+    assert len(av002) == 2
+    assert {d.symbol for d in av002} == {"builtins.open"}
+    lines = {d.location.line for d in av002}
+    # Both eager_call_bug and bare_call_bug are flagged; safe_offloads emits 0 diagnostics
+    assert len(lines) == 2
+
+
+def test_issue_30_custom_offload_wrappers_index_and_kwarg(tmp_path: Path) -> None:
+    (tmp_path / ".asyncvet.toml").write_text(
+        """
+offload-functions = ["run_blocking"]
+
+[offload-wrappers]
+dispatch_on_pool = 1
+run_named = "target"
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "wrappers.py").write_text(
+        """
+import asyncio
+
+def sync_io() -> bytes:
+    with open("x.bin", "rb") as fh:
+        return fh.read()
+
+async def run_blocking(fn: object) -> object:
+    return await asyncio.to_thread(fn)  # type: ignore[arg-type]
+
+async def dispatch_on_pool(pool_name: str, fn: object) -> object:
+    _ = pool_name
+    return await asyncio.to_thread(fn)  # type: ignore[arg-type]
+
+async def run_named(*, target: object) -> object:
+    return await asyncio.to_thread(target)  # type: ignore[arg-type]
+
+async def safe_uses() -> None:
+    await run_blocking(sync_io)
+    await dispatch_on_pool("io", sync_io)
+    await run_named(target=sync_io)
+
+async def unsafe_eager_wrapper() -> None:
+    await dispatch_on_pool("io", sync_io())
+""",
+        encoding="utf-8",
+    )
+
+    from asyncvet.config import load_config
+
+    cfg = load_config(tmp_path)
+    assert cfg.offload_functions == ("run_blocking",)
+    assert cfg.offload_wrappers == {"dispatch_on_pool": 1, "run_named": "target"}
+
+    report = analyze_paths([tmp_path / "wrappers.py"], config=cfg, root=tmp_path)
+    av002 = [d for d in report.diagnostics if d.rule_id == "AV002"]
+    assert len(av002) == 1
+    assert av002[0].symbol == "builtins.open"
+    assert "unsafe_eager_wrapper" in (av002[0].call_chain[0].symbol if av002[0].call_chain else "")

@@ -22,6 +22,7 @@ from asyncvet.config import (
     LineSuppressions,
     load_config,
     parse_inline_suppressions,
+    parse_offload_spec,
 )
 from asyncvet.models import RawIntraDiagnostic
 from asyncvet.signatures import ASYNC_CM_DECORATORS, OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
@@ -787,6 +788,9 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self.fn_info = fn_info
         self.class_info = class_info
         self.extra_offloads = extra_offloads
+        self._extra_offload_map: dict[str, int | str] = dict(
+            parse_offload_spec(entry) for entry in extra_offloads
+        )
         self.index = index
         self._mod_limiter_names = (
             mod_limiter_names
@@ -1348,13 +1352,17 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         if not self.fn_info.has_async_limiter and _is_async_limiter_name(raw, self.module.imports):
             self._mark_async_limiter()
 
-        offload_idx = self._get_offload_target_index(raw, candidates)
-        if offload_idx is not None and len(node.args) > offload_idx:
-            target_arg = node.args[offload_idx]
-            self._mark_offloaded_expr(target_arg)
-        for kw in node.keywords:
-            if offload_idx is not None and kw.arg in {"func", "fn"}:
-                self._mark_offloaded_expr(kw.value)
+        offload_target = self._get_offload_target(raw, candidates)
+        if isinstance(offload_target, int):
+            if len(node.args) > offload_target:
+                self._mark_offloaded_expr(node.args[offload_target])
+            for kw in node.keywords:
+                if kw.arg in {"func", "fn"}:
+                    self._mark_offloaded_expr(kw.value)
+        elif isinstance(offload_target, str):
+            for kw in node.keywords:
+                if kw.arg == offload_target:
+                    self._mark_offloaded_expr(kw.value)
 
         # Scheduling helpers consume a coroutine argument cleanly without unawaited warning.
         if any(
@@ -1395,7 +1403,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         if (
             ho_names
             and (node.args or node.keywords)
-            and offload_idx is None
+            and offload_target is None
             and id(node) not in self._offloaded_nodes
             and (
                 raw.rsplit(".", 1)[-1] in ho_names
@@ -1476,23 +1484,24 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             raw = expr_to_dotted(expr)
             if raw:
                 self._offloaded_nodes.add(id(expr))
-        elif isinstance(expr, ast.Call):
-            # e.g. asyncio.to_thread(functools.partial(fn, ...))
+        elif isinstance(expr, ast.Call) and self._extract_partial_targets(expr):
+            # Only defer functools.partial(...) wrappers; eager calls like to_thread(sync_work())
+            # execute on the event loop before offloading and must still be flagged.
             self._offloaded_nodes.add(id(expr))
-            for arg in expr.args:
-                self._mark_offloaded_expr(arg)
+            if expr.args:
+                self._mark_offloaded_expr(expr.args[0])
 
-    def _get_offload_target_index(self, raw: str, candidates: tuple[str, ...]) -> int | None:
+    def _get_offload_target(self, raw: str, candidates: tuple[str, ...]) -> int | str | None:
         for cand in candidates:
             if cand in OFFLOAD_CALLABLES:
                 return OFFLOAD_CALLABLES[cand]
-            if cand in self.extra_offloads:
-                return 0
+            if cand in self._extra_offload_map:
+                return self._extra_offload_map[cand]
             method = cand.rsplit(".", maxsplit=1)[-1]
             if method in OFFLOAD_METHOD_NAMES:
                 return OFFLOAD_METHOD_NAMES[method]
-        if raw in self.extra_offloads:
-            return 0
+        if raw in self._extra_offload_map:
+            return self._extra_offload_map[raw]
         return None
 
     def _resolve_call_candidates(self, func: ast.AST) -> tuple[str, ...]:
@@ -1919,7 +1928,7 @@ def index_project(
             )
 
     index = ProjectIndex(root=root.resolve())
-    extra_offloads = frozenset(config.offload_functions)
+    extra_offloads = frozenset(config.serialized_offloads())
     resolved_root = root.resolve()
     resolved_overrides = (
         {p.resolve(): text for p, text in source_overrides.items()} if source_overrides else {}
@@ -2128,7 +2137,7 @@ def save_module_to_cache(
         cache_root = resolved_root / cache_root
     config_key = make_cache_config_key(
         tool_version=asyncvet.__version__,
-        extra_offloads=tuple(sorted(config.offload_functions)),
+        extra_offloads=config.serialized_offloads(),
     )
     payload = _serialize_cached_module(mod, config_key)
     write_cached_payload(cache_root, mod.rel_posix, payload)
@@ -2149,7 +2158,7 @@ def save_uncached_modules_to_cache(
         cache_root = resolved_root / cache_root
     config_key = make_cache_config_key(
         tool_version=asyncvet.__version__,
-        extra_offloads=tuple(sorted(config.offload_functions)),
+        extra_offloads=config.serialized_offloads(),
     )
     for mod in index.modules.values():
         if mod.from_cache or not mod.file_sha256:
@@ -2263,7 +2272,7 @@ def update_module_in_index(
     _resolve_function_return_types(index)
     _build_class_hierarchy(index)
 
-    extra_offloads = frozenset(config.offload_functions)
+    extra_offloads = frozenset(config.serialized_offloads())
     mod_limiters = _build_mod_limiter_name_set(mod)
     ordered_fns = sorted(mod.functions, key=lambda f: (f.name != "__init__", f.is_async))
     for fn in ordered_fns:
