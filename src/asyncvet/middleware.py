@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Any
 
+from asyncvet import profiler as _profiler_mod
 from asyncvet.profiler import _capture_loop_frames
 
 ASGIScope = MutableMapping[str, Any]
@@ -36,6 +37,7 @@ __all__ = [
 
 _INSTANCE_COUNTER = itertools.count(1)
 _THIS_FILE_PREFIX = f"{__file__}:"
+_PROFILER_FILE_PREFIX = f"{_profiler_mod.__file__}:"
 _MAX_EPISODES = 512
 
 
@@ -170,7 +172,14 @@ def _capture_fallback_frames() -> tuple[str, tuple[str, ...]]:
     top, frames = _capture_loop_frames(threading.get_ident())
     if not frames:
         return top, frames
-    filtered = tuple(frame for frame in frames if not frame.startswith(_THIS_FILE_PREFIX))
+    filtered = tuple(
+        frame
+        for frame in frames
+        if not frame.startswith(_THIS_FILE_PREFIX)
+        and not (
+            frame.startswith(_PROFILER_FILE_PREFIX) and frame.endswith("in _capture_loop_frames")
+        )
+    )
     if not filtered:
         return top, frames
     return filtered[0], filtered
@@ -492,7 +501,7 @@ class AsyncVetASGIMiddleware:
         now_ns: int,
         *,
         flush_stall: bool,
-    ) -> tuple[float, str, tuple[str, ...]]:
+    ) -> tuple[float, str, tuple[str, ...], bool]:
         best_lag_ms = 0.0
         best_top = ""
         best_frames: tuple[str, ...] = ()
@@ -550,10 +559,11 @@ class AsyncVetASGIMiddleware:
                     if self._loop is not None:
                         self._schedule_soon_locked(self._loop)
 
+        from_watcher = bool(best_frames)
         if best_lag_ms >= self.threshold_ms and not best_frames:
             best_top, best_frames = _capture_fallback_frames()
 
-        return best_lag_ms, best_top, best_frames
+        return best_lag_ms, best_top, best_frames, from_watcher
 
     def _finalize_request(
         self,
@@ -568,13 +578,18 @@ class AsyncVetASGIMiddleware:
     ) -> RequestStallReport | None:
         now_ns = time.perf_counter_ns()
         duration_ms = max(0.0, (now_ns - req_start_ns) / 1_000_000.0)
-        lag_ms, top_frame, frames = self._sample_request_lag(
+        lag_ms, top_frame, frames, from_watcher = self._sample_request_lag(
             req_start_ns,
             now_ns,
             flush_stall=True,
         )
         if header_lag_ms > lag_ms or (header_lag_ms == lag_ms and not frames and header_frames):
             lag_ms = header_lag_ms
+            top_frame = header_top
+            frames = header_frames
+        elif not from_watcher and header_frames:
+            # Prefer frames captured inside `self.app` at `http.response.start` over
+            # post-app `_finalize_request` fallback frames when the watcher didn't sample.
             top_frame = header_top
             frames = header_frames
 
@@ -691,7 +706,7 @@ class AsyncVetASGIMiddleware:
                 if isinstance(raw_status, int) and not isinstance(raw_status, bool):
                     status_code = raw_status
                 now_ns = time.perf_counter_ns()
-                lag_ms, top_frame, frames = self._sample_request_lag(
+                lag_ms, top_frame, frames, _ = self._sample_request_lag(
                     req_start_ns,
                     now_ns,
                     flush_stall=False,

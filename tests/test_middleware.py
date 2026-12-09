@@ -676,3 +676,32 @@ async def test_lifespan_abnormal_exit_and_dataclass_immutability() -> None:
     with pytest.raises(AttributeError):
         stats.total_requests = 999  # type: ignore[misc]
     assert _lingering_middleware_threads() == []
+
+
+@pytest.mark.asyncio
+async def test_fallback_frames_preserve_in_app_header_frames_over_finalize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When watcher sampling misses a fast stall, preserve in-app header frames over finalize."""
+
+    async def slow_without_watcher(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
+        _sync_blocking_sleep(0.05)  # asyncvet: ignore[AV002]
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    reports: list[RequestStallReport] = []
+    mw = AsyncVetASGIMiddleware(
+        slow_without_watcher,
+        threshold_ms=20.0,
+        sample_interval_ms=5.0,
+        on_stall=reports.append,
+    )
+    # Simulate delayed watcher thread that does not populate _active_stall_frames in time.
+    monkeypatch.setattr(mw, "_watcher_loop", lambda stop_event, tid: stop_event.wait(1.0))
+
+    await _run_http(mw, path="/delayed-watcher")
+    assert len(reports) == 1
+    rep = reports[0]
+    assert "_capture_loop_frames" not in rep.top_frame
+    assert any("slow_without_watcher" in f for f in (rep.top_frame, *rep.frames))
+    assert _lingering_middleware_threads() == []

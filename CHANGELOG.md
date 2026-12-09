@@ -4,6 +4,11 @@ All notable changes to `asyncvet` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Extended Offload Wrappers & Eager-Call Detection (`signatures.py`, `config.py`, `indexer.py`, `lsp.py`)**: Recognized `anyio.to_process.run_sync`, `trio.to_thread.run_sync`, `concurrent.futures` executors (`ThreadPoolExecutor.submit`, `ProcessPoolExecutor.submit`, `Executor.submit`), and configurable `[tool.asyncvet.offload-wrappers]` (`"name": <index | kwarg>`) or `"name:target"` offload specs, while flagging eager call arguments such as `asyncio.to_thread(sync_work())` (contributed by @techkayacodes in #36, closing #30).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
