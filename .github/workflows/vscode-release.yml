@@ -1,0 +1,137 @@
+name: VS Code Marketplace Release
+
+on:
+  push:
+    tags:
+      - "vscode-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vscode-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-package:
+    name: Verify & Package (.vsix)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --group dev
+      - name: Expose workspace .venv to PATH
+        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: Install npm dependencies
+        working-directory: editors/vscode
+        run: npm ci
+      - name: Verify extension manifest and tag version
+        working-directory: editors/vscode
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (pkg.publisher !== "ammmae0x" || pkg.name !== "asyncvet") {
+              throw new Error(`Unexpected extension identity: ${pkg.publisher}.${pkg.name}`);
+            }
+            const refName = process.env.GITHUB_REF_NAME || "";
+            if (refName.startsWith("vscode-v")) {
+              const tagVer = refName.slice("vscode-v".length);
+              if (tagVer !== pkg.version) {
+                throw new Error(`Tag ${refName} != package.json version ${pkg.version}`);
+              }
+            }
+            console.log(`Verified ${pkg.publisher}.${pkg.name}@${pkg.version}`);
+          '
+      - name: Typecheck extension
+        working-directory: editors/vscode
+        run: npm run typecheck
+      - name: Build extension bundle
+        working-directory: editors/vscode
+        run: npm run build
+      - name: Run unit and live LSP stdio E2E tests
+        working-directory: editors/vscode
+        run: npm test
+      - name: Package and audit .vsix
+        working-directory: editors/vscode
+        run: |
+          rm -rf dist-vsix
+          mkdir -p dist-vsix
+          npx @vscode/vsce package --no-dependencies --out dist-vsix/
+          python3 -c '
+          import glob, zipfile
+          vsixes = glob.glob("dist-vsix/*.vsix")
+          assert len(vsixes) == 1, vsixes
+          with zipfile.ZipFile(vsixes[0]) as zf:
+              names = zf.namelist()
+              assert not any("node_modules/" in n for n in names), "node_modules leaked into .vsix"
+              for req in ("extension/dist/extension.js", "extension/media/icon.png", "extension/package.json"):
+                  assert req in names, f"Missing {req} in {names}"
+          print("Audited .vsix:", vsixes[0], len(names), "entries")
+          '
+          cd dist-vsix && sha256sum *.vsix > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vscode-dist
+          path: editors/vscode/dist-vsix/
+
+  publish-marketplace:
+    name: Publish to VS Code Marketplace (OIDC)
+    needs: verify-and-package
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vscode-dist
+          path: editors/vscode/dist-vsix/
+      - name: Verify .vsix SHA-256 checksum
+        working-directory: editors/vscode/dist-vsix
+        run: sha256sum -c SHA256SUMS.txt
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: Install vsce CLI from lockfile
+        working-directory: editors/vscode
+        run: npm ci
+      - name: Publish to Visual Studio Marketplace (OIDC Trusted Publishing)
+        working-directory: editors/vscode
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          vsix_files=(dist-vsix/*.vsix)
+          if [ "${#vsix_files[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .vsix file, found ${#vsix_files[@]}"
+            exit 1
+          fi
+          VSIX_PATH="${vsix_files[0]}"
+          VSIX_SHA="$(sha256sum "$VSIX_PATH" | awk '{print $1}')"
+          EXT_VERSION="$(node -p "require('./package.json').version")"
+
+          npx @vscode/vsce publish --packagePath "$VSIX_PATH" --oidc
+
+          {
+            echo "### AsyncVet VS Code Extension Published"
+            echo ""
+            echo "- **Extension**: \`ammmae0x.asyncvet\`"
+            echo "- **Version**: \`${EXT_VERSION}\`"
+            echo "- **Package**: \`$(basename "$VSIX_PATH")\`"
+            echo "- **SHA-256**: \`${VSIX_SHA}\`"
+            echo "- **Marketplace**: https://marketplace.visualstudio.com/items?itemName=ammmae0x.asyncvet"
+          } >> "$GITHUB_STEP_SUMMARY"
