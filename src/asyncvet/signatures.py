@@ -250,6 +250,31 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
             "Offload TAR operations via `await asyncio.to_thread(...)`.",
             "filesystem",
         ),
+        # Spreadsheet and dataframe I/O (#22)
+        BlockingSignature(
+            "openpyxl.load_workbook",
+            "reads and parses a workbook synchronously on the event loop",
+            "Use `await asyncio.to_thread(openpyxl.load_workbook, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pandas.read_csv",
+            "reads and parses CSV data synchronously on the event loop",
+            "Use `await asyncio.to_thread(pandas.read_csv, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pandas.read_excel",
+            "reads and parses spreadsheet data synchronously on the event loop",
+            "Use `await asyncio.to_thread(pandas.read_excel, ...)`.",
+            "filesystem",
+        ),
+        BlockingSignature(
+            "pandas.read_sql",
+            "reads SQL results synchronously on the event loop",
+            "Offload with `asyncio.to_thread`; open thread-bound connections in the worker.",
+            "database",
+        ),
         # DB / Cache / SDKs / Crypto
         BlockingSignature(
             "sqlite3.connect",
