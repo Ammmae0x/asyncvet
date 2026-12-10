@@ -83,6 +83,9 @@ async def checkout(order_id: str, http: httpx.AsyncClient) -> int:
 # Scan your project (with incremental JSON caching and optional multi-core cold indexing)
 asyncvet check src/ --cache-dir .asyncvet_cache --jobs auto
 
+# Recheck after Python files change, are added, or are removed (Ctrl+C to stop)
+asyncvet check src/ --watch --watch-interval 0.5
+
 # Scan only files impacted by changes since main (via reverse call graph)
 asyncvet check src/ --changed-since origin/main
 
@@ -131,6 +134,12 @@ asyncvet doctor
 asyncvet rules
 asyncvet explain AV002 --json
 ```
+
+Watch mode reads its configuration at startup and reuses the normal incremental cache.
+It emits a separate report in the selected format for each scan (or replaces the file
+specified by `--output`). Restart to apply configuration changes. Diagnostics do not stop
+the loop; Ctrl+C exits with code 0. Watch mode cannot be combined with `--fix` or
+`--generate-baseline`.
 
 Example output on a multi-file FastAPI service (`examples/fastapi_service/`):
 

@@ -6,10 +6,12 @@ import argparse
 import contextlib
 import importlib.metadata
 import json
+import math
 import platform
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,16 @@ from asyncvet.report_diff import (
 )
 from asyncvet.rules import RULES, get_rule
 from asyncvet.stats import compute_project_stats, format_stats_json, format_stats_text
+
+
+def _positive_interval(raw: str) -> float:
+    try:
+        interval = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive finite number") from None
+    if not math.isfinite(interval) or interval <= 0:
+        raise argparse.ArgumentTypeError("expected a positive finite number")
+    return interval
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -197,6 +209,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help="Disable incremental JSON cache and force fresh AST parsing.",
+    )
+    check_p.add_argument(
+        "--watch",
+        action="store_true",
+        help="Recheck when Python files change (stop with Ctrl+C).",
+    )
+    check_p.add_argument(
+        "--watch-interval",
+        type=_positive_interval,
+        default=1.0,
+        metavar="SECONDS",
+        help="Seconds between file polls in watch mode (default: 1).",
     )
     check_p.add_argument(
         "--strict-parse",
@@ -751,6 +775,55 @@ def _cmd_check(args: argparse.Namespace) -> int:
     else:
         project_root = Path.cwd().resolve()
 
+    if getattr(args, "watch", False):
+        if args.fix or args.generate_baseline is not None:
+            raise ConfigError("--watch cannot be combined with --fix or --generate-baseline.")
+        return _watch_check(args, targets, config, project_root)
+    return _check_once(args, targets, config, project_root)
+
+
+def _watch_snapshot(
+    targets: tuple[Path, ...], config: AsyncVetConfig, project_root: Path
+) -> dict[Path, tuple[int, int]]:
+    snapshot: dict[Path, tuple[int, int]] = {}
+    paths = discover_python_files(tuple(p.resolve() for p in targets), project_root, config)
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            # A file can disappear between discovery and the metadata read.
+            continue
+        snapshot[path] = (stat.st_mtime_ns, stat.st_size)
+    return snapshot
+
+
+def _watch_check(
+    args: argparse.Namespace,
+    targets: tuple[Path, ...],
+    config: AsyncVetConfig,
+    project_root: Path,
+) -> int:
+    try:
+        previous = _watch_snapshot(targets, config, project_root)
+        _check_once(args, targets, config, project_root)
+        sys.stdout.flush()
+        while True:
+            time.sleep(args.watch_interval)
+            current = _watch_snapshot(targets, config, project_root)
+            if current != previous:
+                previous = current
+                _check_once(args, targets, config, project_root)
+                sys.stdout.flush()
+    except KeyboardInterrupt:
+        return 0
+
+
+def _check_once(
+    args: argparse.Namespace,
+    targets: tuple[Path, ...],
+    config: AsyncVetConfig,
+    project_root: Path,
+) -> int:
     changed_rel_paths: set[str] | None = None
     if getattr(args, "changed_since", None) is not None:
         changed_rel_paths = _git_changed_rel_paths(args.changed_since, project_root)
