@@ -178,6 +178,7 @@ Exported directly from `asyncvet` (zero third-party runtime dependencies; see [d
 ### Pytest Plugin Options & Markers
 
 - `--asyncvet`: Enable guard for all async tests.
+- `--asyncvet-summary`: Summarize tests actually run under the plugin guard, peak observed lag, and counts per violation kind. The option does not enable the guard or lag sampling. Without a configured lag threshold, lag is reported as not measured. Manually scoped guards (including the fixture) and tests skipped before entering the guard are not counted. The summary is local to the pytest process.
 - `--asyncvet-max-lag-ms <float>`: Fail async tests when loop scheduling lag exceeds threshold (must be `>= 0`; negative values raise `pytest.UsageError`).
 - `--asyncvet-allow-open`: Allow synchronous `open()` calls.
 - `--asyncvet-no-task-leaks`: Skip task-leak detection on test exit.

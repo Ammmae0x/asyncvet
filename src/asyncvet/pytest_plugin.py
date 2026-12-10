@@ -4,12 +4,33 @@ from __future__ import annotations
 
 import functools
 import inspect
+from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
 from asyncvet.guard import AsyncLoopGuard, loop_guard
+
+
+@dataclass
+class _GuardSummary:
+    guarded_tests: int = 0
+    peak_lag_ms: float | None = None
+    violations: Counter[str] = field(default_factory=Counter)
+
+    def record(self, guard: AsyncLoopGuard) -> None:
+        self.guarded_tests += 1
+        if guard.config.max_lag_ms is not None:
+            previous = self.peak_lag_ms
+            self.peak_lag_ms = (
+                guard.peak_lag_ms if previous is None else max(previous, guard.peak_lag_ms)
+            )
+        self.violations.update(v.kind for v in guard.violations)
+
+
+_SUMMARY_KEY = pytest.StashKey[_GuardSummary]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -20,6 +41,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="Enable asyncvet runtime blocking-I/O and task-leak guards on async tests.",
+    )
+    group.addoption(
+        "--asyncvet-summary",
+        action="store_true",
+        default=False,
+        help="Summarize guarded tests, observed loop lag, and runtime violations.",
     )
     group.addoption(
         "--asyncvet-max-lag-ms",
@@ -43,6 +70,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Register `asyncvet` and `no_asyncvet` markers and validate CLI options."""
+    if config.getoption("--asyncvet-summary"):
+        config.stash[_SUMMARY_KEY] = _GuardSummary()
     max_lag = config.getoption("--asyncvet-max-lag-ms", default=None)
     if max_lag is not None and max_lag < 0:
         raise pytest.UsageError("--asyncvet-max-lag-ms must be non-negative.")
@@ -97,15 +126,43 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         if getattr(orig, "_asyncvet_wrapped", False):
             continue
 
+        summary = item.config.stash.get(_SUMMARY_KEY, None)
+
         @functools.wraps(orig)
         async def _guarded_coro(
-            *args: Any, __orig: Any = orig, __kw: dict[str, Any] = guard_kwargs, **kwargs: Any
+            *args: Any,
+            __orig: Any = orig,
+            __kw: dict[str, Any] = guard_kwargs,
+            __summary: _GuardSummary | None = summary,
+            **kwargs: Any,
         ) -> Any:
-            async with loop_guard(**__kw):
-                return await __orig(*args, **kwargs)
+            guard = loop_guard(**__kw)
+            entered = False
+            try:
+                async with guard:
+                    entered = True
+                    return await __orig(*args, **kwargs)
+            finally:
+                if entered and __summary is not None:
+                    __summary.record(guard)
 
         _guarded_coro._asyncvet_wrapped = True  # type: ignore[attr-defined]
         item.obj = _guarded_coro
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """Write the opt-in summary without changing test outcomes."""
+    summary = terminalreporter.config.stash.get(_SUMMARY_KEY, None)
+    if summary is None:
+        return
+
+    terminalreporter.section("asyncvet summary")
+    terminalreporter.write_line(f"Guarded tests: {summary.guarded_tests}")
+    peak = "not measured" if summary.peak_lag_ms is None else f"{summary.peak_lag_ms:.2f} ms"
+    terminalreporter.write_line(f"Peak loop lag: {peak}")
+    terminalreporter.write_line(f"Violations: {sum(summary.violations.values())}")
+    for kind, count in sorted(summary.violations.items()):
+        terminalreporter.write_line(f"  {kind}: {count}")
 
 
 @pytest.fixture

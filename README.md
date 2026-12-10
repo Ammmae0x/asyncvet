@@ -155,6 +155,9 @@ pytest --asyncvet
 
 # Also enforce an event-loop scheduling lag budget of 25ms
 pytest --asyncvet --asyncvet-max-lag-ms=25
+
+# Include a terminal summary of guarded tests, measured peak lag, and violations
+pytest --asyncvet --asyncvet-max-lag-ms=25 --asyncvet-summary
 ```
 
 Or guard specific tests / scopes explicitly:
