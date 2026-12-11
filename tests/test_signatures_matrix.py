@@ -385,3 +385,57 @@ async def clean_calls(host: str, sftp: paramiko.SFTPClient) -> None:
 """
     )
     assert report.diagnostics == ()
+
+
+def test_spreadsheet_and_dataframe_reads_direct_transitive_and_offloaded(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+from openpyxl import load_workbook
+import pandas as pd
+
+def read_workbook() -> None:
+    load_workbook("report.xlsx")
+
+def read_csv() -> None:
+    pd.read_csv("report.csv")
+
+def read_excel() -> None:
+    pd.read_excel("report.xlsx")
+
+def read_sql(connection: object) -> None:
+    pd.read_sql("report", connection)
+
+async def blocking(connection: object) -> None:
+    load_workbook("report.xlsx")
+    pd.read_csv("report.csv")
+    pd.read_excel("report.xlsx")
+    pd.read_sql("report", connection)
+    read_workbook()
+    read_csv()
+    read_excel()
+    read_sql(connection)
+
+async def offloaded(connection: object) -> None:
+    await asyncio.to_thread(load_workbook, "report.xlsx")
+    await asyncio.to_thread(pd.read_csv, "report.csv")
+    await asyncio.to_thread(pd.read_excel, "report.xlsx")
+    await asyncio.to_thread(pd.read_sql, "report", connection)
+    await asyncio.to_thread(read_workbook)
+    await asyncio.to_thread(read_csv)
+    await asyncio.to_thread(read_excel)
+    await asyncio.to_thread(read_sql, connection)
+"""
+    )
+    assert [(d.rule_id, d.symbol) for d in report.diagnostics] == [
+        ("AV001", "openpyxl.load_workbook"),
+        ("AV001", "pandas.read_csv"),
+        ("AV001", "pandas.read_excel"),
+        ("AV001", "pandas.read_sql"),
+        ("AV002", "openpyxl.load_workbook"),
+        ("AV002", "pandas.read_csv"),
+        ("AV002", "pandas.read_excel"),
+        ("AV002", "pandas.read_sql"),
+    ]
