@@ -123,3 +123,9 @@ If `compare` exits with code `2`, verify both inputs are valid UTF-8 JSON files 
 `asyncvet suppressions --fail-on-unused` fails on stale `# asyncvet: ignore[...]` comments. `--fail-on-unexplained` fails when a suppression has no `-- reason` or `: reason` suffix. `--max-suppressions N` is a ratchet: lower it after each cleanup so the count can only go down.
 
 If `AV023` or `AV024` reports a site you believe is safe, confirm that the semaphore or limiter is visible in the same function, the awaited coroutine, or the enclosing class, and that every lock acquisition follows one global order. Suppress with a rationale, for example `# asyncvet: ignore[AV024] -- lock order enforced by LockManager`.
+
+## Legacy Adoption with Line-Resilient Baselines & `AV026`–`AV031`
+
+- **Incremental baseline workflow**: Capture pre-existing violations via `asyncvet baseline create src/ --output .asyncvet-baseline.json`, inspect progress with `asyncvet baseline status src/`, and optionally fail CI on fixed debt ready to prune via `--fail-on-stale-baseline`.
+- **Higher-order offload wrappers**: Custom wrappers that run synchronous callbacks on worker threads can be registered in `[tool.asyncvet.offload-wrappers]` (or `offload-functions`) in `pyproject.toml` so `taint_flow` (`AV002`) excludes them automatically.
+- **`AV026`–`AV031` tips**: `AV026` ignores nested sync inner thread-target functions (`def work(): asyncio.run(...)`); `AV028` resolves immediately when creating a named `Task` first (`task = asyncio.create_task(coro()); await asyncio.shield(task)`); `AV031` allows bounded queues via `asyncio.Queue(maxsize=...)`. See [docs/MIGRATION_V1.md](MIGRATION_V1.md) and [docs/STABILITY.md](STABILITY.md).

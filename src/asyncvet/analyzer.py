@@ -65,6 +65,8 @@ from asyncvet.signatures import (
     BLOCKING_ITERATOR_CALLS,
     SYNC_LOCK_TYPES,
 )
+from asyncvet.taint_flow import resolve_higher_order_blocking_calls
+from asyncvet.v1_rules import collect_v1_raw_diagnostics, has_v1_rule_hints
 
 
 def analyze_paths(
@@ -446,9 +448,27 @@ def analyze_index(
                             hints=(may_av020, may_av021, may_av022),
                         )
                     )
+                v1_hints = has_v1_rule_hints(
+                    fn_node,
+                    mod=mod,
+                    scope_nodes=scope_nodes,
+                )
+                if any(v1_hints):
+                    raw_intra.extend(
+                        collect_v1_raw_diagnostics(
+                            fn_node,
+                            fn,
+                            _get_cfg,
+                            mod,
+                            index,
+                            mod.rel_posix,
+                            hints=v1_hints,
+                        )
+                    )
             mod.cached_intra_diagnostics = raw_intra
 
         av001_matched_lines: set[int] = set()
+        av004_matched_lines: set[int] = set()
         for fn in mod.functions:
             _check_unawaited_coroutines_cfg(
                 diagnostics,
@@ -471,20 +491,37 @@ def analyze_index(
                 safe_calls=safe_calls,
                 occ_tracker=occ_tracker,
                 av001_lines_sink=av001_matched_lines,
+                av004_lines_sink=av004_matched_lines,
                 on_suppressed=_record_suppression_hit,
             )
 
-        av020_explicitly_selected = "AV020" in {r.upper() for r in config.select}
+        selected_upper = {r.upper() for r in config.select}
+        av020_explicitly_selected = "AV020" in selected_upper
+        av026_explicitly_selected = "AV026" in selected_upper
+        av029_explicitly_selected = "AV029" in selected_upper
         av005_raw_lines = (
             {r.line for r in mod.cached_intra_diagnostics if r.rule_id == "AV005"}
             if not av020_explicitly_selected
             else set()
         )
+        av007_raw_lines = (
+            {
+                r.line
+                for r in mod.cached_intra_diagnostics
+                if r.rule_id == "AV007"
+                and not (
+                    r.noreturn_call_groups and _all_groups_noreturn(r.noreturn_call_groups, index)
+                )
+            }
+            if (config.is_rule_enabled("AV007", mod.rel_posix) and not av029_explicitly_selected)
+            else set()
+        )
         av001_enabled = config.is_rule_enabled("AV001", mod.rel_posix)
+        av004_enabled = config.is_rule_enabled("AV004", mod.rel_posix)
 
         for raw in mod.cached_intra_diagnostics:
             if (
-                raw.rule_id == "AV007"
+                raw.rule_id in {"AV007", "AV029"}
                 and raw.noreturn_call_groups
                 and _all_groups_noreturn(raw.noreturn_call_groups, index)
             ):
@@ -492,6 +529,15 @@ def analyze_index(
             if raw.rule_id == "AV020" and raw.line in av005_raw_lines:
                 continue
             if raw.rule_id == "AV021" and av001_enabled and raw.line in av001_matched_lines:
+                continue
+            if (
+                raw.rule_id == "AV026"
+                and av004_enabled
+                and not av026_explicitly_selected
+                and raw.line in av004_matched_lines
+            ):
+                continue
+            if raw.rule_id == "AV029" and raw.line in av007_raw_lines:
                 continue
             _emit(
                 diagnostics,
@@ -589,14 +635,20 @@ def analyze_index(
                 _record_suppression_hit(target_mod, hline, hrule)
 
     # Inter-procedural rules AV002 & transitive AV004.
+    extra_offloads = frozenset(config.serialized_offloads())
     blk_hits, loop_hits = find_transitive_blocking_calls(
         index,
         max_depth=config.max_depth,
         extra_blocking=extra_blocking,
         safe_calls=safe_calls,
+        extra_offloads=extra_offloads,
         async_rel_filter=target_rel_paths,
     )
+    seen_av002: set[tuple[str, int, int, str]] = set()
     for hit in blk_hits:
+        seen_av002.add(
+            (hit.async_fn.rel_posix, hit.entry_call.line, hit.entry_call.col, hit.blocking_name)
+        )
         mod = index.modules[hit.async_fn.module_name]
         suggestion = (
             hit.signature.suggestion
@@ -621,6 +673,52 @@ def analyze_index(
             config=config,
             call_chain=hit.chain,
             enclosing_qualname=hit.async_fn.qualname,
+            occ_tracker=occ_tracker,
+            on_suppressed=_record_suppression_hit,
+        )
+
+    ho_hits = resolve_higher_order_blocking_calls(
+        index,
+        max_depth=config.max_depth,
+        extra_blocking=extra_blocking,
+        safe_calls=safe_calls,
+        extra_offloads=extra_offloads,
+        async_rel_filter=target_rel_paths,
+    )
+    for ho_hit in ho_hits:
+        ho_key = (
+            ho_hit.async_fn.rel_posix,
+            ho_hit.entry_call.line,
+            ho_hit.entry_call.col,
+            ho_hit.blocking_name,
+        )
+        if ho_key in seen_av002:
+            continue
+        seen_av002.add(ho_key)
+        mod = index.modules[ho_hit.async_fn.module_name]
+        suggestion = (
+            ho_hit.signature.suggestion
+            if ho_hit.signature is not None
+            else "Offload synchronous work using `await asyncio.to_thread(...)`."
+        )
+        _emit(
+            diagnostics,
+            rule_id="AV002",
+            mod=mod,
+            line=ho_hit.entry_call.line,
+            col=ho_hit.entry_call.col,
+            end_line=ho_hit.entry_call.end_line,
+            end_col=ho_hit.entry_call.end_col,
+            message=(
+                f"Transitive higher-order blocking call `{ho_hit.blocking_name}` reachable from "
+                f"`{ho_hit.async_fn.name}` via `{ho_hit.entry_call.callee_raw}`"
+            ),
+            symbol=ho_hit.blocking_name,
+            suggestion=suggestion,
+            expression=f"{ho_hit.entry_call.expression}->{ho_hit.blocking_name}",
+            config=config,
+            call_chain=ho_hit.chain,
+            enclosing_qualname=ho_hit.async_fn.qualname,
             occ_tracker=occ_tracker,
             on_suppressed=_record_suppression_hit,
         )
@@ -732,9 +830,11 @@ def _check_direct_calls(
     safe_calls: frozenset[str],
     occ_tracker: dict[tuple[str, str, str, str, str], int],
     av001_lines_sink: set[int] | None = None,
+    av004_lines_sink: set[int] | None = None,
     on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
 ) -> None:
     av001_enabled = config.is_rule_enabled("AV001", mod.rel_posix)
+    av004_enabled = config.is_rule_enabled("AV004", mod.rel_posix)
     for call in fn.calls:
         if call.is_offloaded:
             continue
@@ -742,6 +842,8 @@ def _check_direct_calls(
         # AV004 direct nested event loop call
         loop_name = is_nested_loop_call(call, index)
         if loop_name is not None:
+            if av004_enabled and av004_lines_sink is not None:
+                av004_lines_sink.add(call.line)
             _emit(
                 diagnostics,
                 rule_id="AV004",
@@ -3103,6 +3205,46 @@ def _check_cancellation_and_retries(
     )
 
 
+def _evaluate_cancellation_handler(
+    node: ast.Try | ast.TryStar,
+    handler: ast.ExceptHandler,
+    next_trailing: tuple[list[ast.stmt], ...],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    *,
+    finalbody: list[ast.stmt],
+    external_names: frozenset[str],
+) -> tuple[str, tuple[tuple[str, ...], ...]] | None:
+    """Return `(exc_label, noreturn_groups)` if *handler* unsafely swallows cancellation."""
+    if not _handler_catches_cancellation(handler, mod):
+        return None
+    if _block_always_terminates_by_raise(handler.body):
+        return None
+    if isinstance(node, ast.Try) and (
+        _is_task_cancelling_cleanup(handler, mod, fn)
+        or _is_contextmanager_exit_bridge(node, handler)
+    ):
+        return None
+    def_ok, def_groups = _deferred_reraise_termination(
+        handler,
+        next_trailing,
+        mod,
+        fn,
+        finalbody=finalbody,
+        external_names=external_names,
+    )
+    if def_ok and not def_groups:
+        return None
+    nr_ok, nr_groups = _collect_block_noreturn_groups(handler.body, mod, fn)
+    req_groups = def_groups if def_ok else (nr_groups if nr_ok else ())
+    exc_label = (
+        extract_snippet(mod.lines, handler.type, "CancelledError")
+        if handler.type
+        else "BaseException"
+    )
+    return exc_label, req_groups
+
+
 def _check_cancellation_block(
     diagnostics: list[Diagnostic],
     stmts: list[ast.stmt],
@@ -3272,56 +3414,38 @@ def _check_cancellation_block(
 
             for handler in node.handlers:
                 catches_cancel = _handler_catches_cancellation(handler, mod)
-                if (
-                    catches_cancel
-                    and not _block_always_terminates_by_raise(handler.body)
-                    and not (
-                        isinstance(node, ast.Try)
-                        and (
-                            _is_task_cancelling_cleanup(handler, mod, fn)
-                            or _is_contextmanager_exit_bridge(node, handler)
-                        )
+                unsafe = _evaluate_cancellation_handler(
+                    node,
+                    handler,
+                    next_trailing,
+                    mod,
+                    fn,
+                    finalbody=list(node.finalbody),
+                    external_names=external_names,
+                )
+                if unsafe is not None:
+                    exc_label, req_groups = unsafe
+                    _emit(
+                        diagnostics,
+                        rule_id="AV007",
+                        mod=mod,
+                        line=handler.lineno,
+                        col=handler.col_offset + 1,
+                        end_line=getattr(handler, "end_lineno", None),
+                        end_col=getattr(handler, "end_col_offset", None),
+                        message=(
+                            f"Async handler `{fn.name}` catches `{exc_label}` without "
+                            "unconditionally re-raising"
+                        ),
+                        symbol=exc_label,
+                        suggestion="Always end cancellation handlers with `raise`.",
+                        expression=f"except {exc_label}",
+                        config=config,
+                        enclosing_qualname=fn.qualname,
+                        noreturn_call_groups=req_groups,
+                        occ_tracker=occ_tracker,
+                        raw_sink=raw_sink,
                     )
-                ):
-                    def_ok, def_groups = _deferred_reraise_termination(
-                        handler,
-                        next_trailing,
-                        mod,
-                        fn,
-                        finalbody=list(node.finalbody),
-                        external_names=external_names,
-                    )
-                    if def_ok and not def_groups:
-                        pass
-                    else:
-                        nr_ok, nr_groups = _collect_block_noreturn_groups(handler.body, mod, fn)
-                        req_groups = def_groups if def_ok else (nr_groups if nr_ok else ())
-                        exc_label = (
-                            extract_snippet(mod.lines, handler.type, "CancelledError")
-                            if handler.type
-                            else "BaseException"
-                        )
-                        _emit(
-                            diagnostics,
-                            rule_id="AV007",
-                            mod=mod,
-                            line=handler.lineno,
-                            col=handler.col_offset + 1,
-                            end_line=getattr(handler, "end_lineno", None),
-                            end_col=getattr(handler, "end_col_offset", None),
-                            message=(
-                                f"Async handler `{fn.name}` catches `{exc_label}` without "
-                                "unconditionally re-raising"
-                            ),
-                            symbol=exc_label,
-                            suggestion="Always end cancellation handlers with `raise`.",
-                            expression=f"except {exc_label}",
-                            config=config,
-                            enclosing_qualname=fn.qualname,
-                            noreturn_call_groups=req_groups,
-                            occ_tracker=occ_tracker,
-                            raw_sink=raw_sink,
-                        )
 
                 if catches_cancel and fn.is_async_generator:
                     for h_stmt in handler.body:

@@ -226,15 +226,15 @@ When a request experiences `lag_ms >= threshold_ms`, the middleware builds an im
 ```python
 @dataclass(frozen=True, slots=True)
 class RequestStallReport:
-    method: str                 # e.g. "POST"
-    path: str                   # e.g. "/reports/export"
-    status_code: int | None     # HTTP status, or None if app raised before response.start
-    lag_ms: float               # Peak event-loop scheduling lag observed (ms)
-    threshold_ms: float         # Configured stall threshold (ms)
-    duration_ms: float          # Total request wall-clock duration (ms)
-    top_frame: str              # Innermost culprit frame: "file.py:42 in render_pdf"
-    frames: tuple[str, ...]     # Innermost-first stack frames captured during the stall
-    timestamp_ns: int           # Wall-clock epoch timestamp (time.time_ns())
+    method: str  # e.g. "POST"
+    path: str  # e.g. "/reports/export"
+    status_code: int | None  # HTTP status, or None if app raised before response.start
+    lag_ms: float  # Peak event-loop scheduling lag observed (ms)
+    threshold_ms: float  # Configured stall threshold (ms)
+    duration_ms: float  # Total request wall-clock duration (ms)
+    top_frame: str  # Innermost culprit frame: "file.py:42 in render_pdf"
+    frames: tuple[str, ...]  # Innermost-first stack frames captured during the stall
+    timestamp_ns: int  # Wall-clock epoch timestamp (time.time_ns())
 ```
 
 Both synchronous functions and `async def` coroutines are supported. Exceptions raised by `on_stall` are logged as warnings to `logger_name` and never disrupt the HTTP response.
@@ -325,10 +325,10 @@ Call `middleware.stats()` from any thread to obtain an immutable `ASGIStats` sna
 
 ```python
 stats = app.stats()
-print(stats.total_requests)    # int: total monitored HTTP requests
+print(stats.total_requests)  # int: total monitored HTTP requests
 print(stats.stalled_requests)  # int: total stalls (unbounded counter)
-print(stats.max_lag_ms)        # float: highest lag observed across all requests
-print(stats.recent_stalls)     # tuple[RequestStallReport, ...]: bounded by max_recent_stalls
+print(stats.max_lag_ms)  # float: highest lag observed across all requests
+print(stats.recent_stalls)  # tuple[RequestStallReport, ...]: bounded by max_recent_stalls
 
 # JSON-ready dictionary representation:
 payload = stats.to_dict()

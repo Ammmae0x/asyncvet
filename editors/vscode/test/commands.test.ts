@@ -6,11 +6,17 @@ import { describe, it } from "node:test";
 import {
   CliExecutionError,
   extractRuleIdsFromText,
+  formatAuditMarkdown,
   formatDoctorReport,
   formatExplainMarkdown,
+  formatSuppressionAuditReport,
+  runAudit,
+  runCreateBaseline,
   runDoctor,
   runExplain,
+  runExportHtmlReport,
   runSafeFix,
+  runSuppressionsAudit,
   validateRuleId,
 } from "../src/cliRunner";
 import { countAsyncVetDiagnostics, formatStatusBar } from "../src/statusBar";
@@ -258,5 +264,68 @@ describe("Live AsyncVet CLI integration", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("runs `asyncvet audit`, `suppressions`, HTML export, and `baseline create`", async () => {
+    const repoRoot = findRepoRoot();
+    const executable = resolveTestExecutable(repoRoot);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "av-v1-cmd-test-"));
+    try {
+      const pyFile = path.join(tmpDir, "svc.py");
+      fs.writeFileSync(
+        pyFile,
+        "import time\n\nasync def run() -> None:\n    time.sleep(0.1)  # asyncvet: ignore[AV999] -- stale\n",
+        "utf8",
+      );
+
+      const audit = await runAudit(executable, tmpDir, tmpDir);
+      assert.ok(typeof audit.score === "number" && audit.grade.length === 1);
+      const md = formatAuditMarkdown(audit);
+      assert.match(md, /Readiness Score/);
+
+      const supps = await runSuppressionsAudit(executable, tmpDir, tmpDir);
+      assert.equal(supps.total, 1);
+      assert.equal(supps.unused, 1);
+      assert.match(formatSuppressionAuditReport(supps), /UNUSED/);
+
+      const htmlOut = path.join(tmpDir, "asyncvet-report.html");
+      await runExportHtmlReport(executable, tmpDir, htmlOut, tmpDir);
+      const htmlText = fs.readFileSync(htmlOut, "utf8");
+      assert.match(htmlText, /<!DOCTYPE html>/);
+      assert.match(htmlText, /Readiness Score/);
+
+      const blOut = path.join(tmpDir, ".asyncvet-baseline.json");
+      const blRes = await runCreateBaseline(executable, tmpDir, blOut, tmpDir);
+      assert.equal(fs.existsSync(blRes.outputPath), true);
+      const blJson = JSON.parse(fs.readFileSync(blOut, "utf8")) as {
+        entries: Array<{ fingerprint: string }>;
+      };
+      assert.equal(blJson.entries.length, 1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("declares v1.0.0 manifest commands and warnUnusedIgnores setting", () => {
+    const repoRoot = findRepoRoot();
+    const pkgPath = path.join(repoRoot, "editors", "vscode", "package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      version: string;
+      contributes: {
+        commands: Array<{ command: string }>;
+        configuration: { properties: Record<string, unknown> };
+      };
+    };
+    assert.equal(pkg.version, "1.0.0");
+    const cmds = new Set(pkg.contributes.commands.map((c) => c.command));
+    for (const expected of [
+      "asyncvet.runAudit",
+      "asyncvet.auditSuppressions",
+      "asyncvet.exportHtmlReport",
+      "asyncvet.createBaseline",
+    ]) {
+      assert.equal(cmds.has(expected), true, `Missing command ${expected}`);
+    }
+    assert.ok("asyncvet.warnUnusedIgnores" in pkg.contributes.configuration.properties);
   });
 });

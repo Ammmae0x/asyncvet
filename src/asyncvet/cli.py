@@ -21,8 +21,11 @@ from asyncvet.analyzer import analyze_paths
 from asyncvet.audit import build_audit_report, format_audit
 from asyncvet.baseline import (
     BaselineError,
+    compute_baseline_status,
     filter_by_baseline_detailed,
+    format_baseline_status,
     load_baseline,
+    load_baseline_entries,
     write_baseline,
 )
 from asyncvet.callgraph import compute_impacted_scope
@@ -40,7 +43,9 @@ from asyncvet.formatters import (
     format_gitlab,
     format_html,
     format_json,
+    format_junit,
     format_markdown,
+    format_rdjson,
     format_sarif,
     format_statistics,
     format_statistics_json,
@@ -72,6 +77,14 @@ from asyncvet.report_diff import (
     format_compare_text,
 )
 from asyncvet.rules import RULES, get_rule
+from asyncvet.stability import (
+    STABILITY_CATEGORIES,
+    filter_rule_catalog,
+    format_rules_json,
+    format_rules_markdown,
+    format_rules_text,
+    get_rule_stability,
+)
 from asyncvet.stats import compute_project_stats, format_stats_json, format_stats_text
 from asyncvet.suppressions import collect_suppressions, format_suppressions
 
@@ -121,7 +134,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "sarif", "github", "gitlab", "markdown", "html"),
+        choices=(
+            "text",
+            "json",
+            "sarif",
+            "github",
+            "gitlab",
+            "junit",
+            "rdjson",
+            "markdown",
+            "html",
+        ),
         default="text",
         help="Output format (default: text).",
     )
@@ -169,6 +192,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Write a deterministic JSON baseline file for current diagnostics and exit 0.",
+    )
+    check_p.add_argument(
+        "--fail-on-stale-baseline",
+        action="store_true",
+        help="Exit 1 when resolved/stale baseline entries exist.",
     )
     check_p.add_argument(
         "--changed-since",
@@ -280,6 +308,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Baseline output path (default: .asyncvet-baseline.json).",
     )
     base_p.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Existing baseline file for `baseline status`.",
+    )
+    base_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output for `baseline status`.",
+    )
+    base_p.add_argument(
         "-j",
         "--jobs",
         type=str,
@@ -288,7 +327,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # rules
-    subparsers.add_parser("rules", help="List all built-in static rules.")
+    rules_p = subparsers.add_parser("rules", help="List all built-in static rules.")
+    rules_p.add_argument(
+        "--category",
+        default=None,
+        help=(
+            f"Filter by rule category ({', '.join(STABILITY_CATEGORIES)}, "
+            "or blocking-io/task-lifecycle/event-loop)."
+        ),
+    )
+    rules_p.add_argument(
+        "--severity",
+        choices=("error", "warning", "info"),
+        type=str.lower,
+        default=None,
+        help="Filter by default severity.",
+    )
+    rules_p.add_argument("--json", action="store_true", help="Output JSON.")
+    rules_p.add_argument("--markdown", action="store_true", help="Output Markdown table.")
 
     # explain
     explain_p = subparsers.add_parser(
@@ -761,6 +817,7 @@ def _merge_cli_overrides(
         custom_rules=config.custom_rules,
         enable_plugins=enable_plugins,
         warn_unused_ignores=warn_unused_ignores,
+        baseline=config.baseline,
     )
 
 
@@ -1002,9 +1059,13 @@ def _check_once(
 
     baseline_suppressed: int | None = None
     baseline_resolved: int | None = None
-    if args.baseline is not None:
-        fingerprints = load_baseline(args.baseline)
-        filtered = filter_by_baseline_detailed(diagnostics, fingerprints)
+    effective_baseline: Path | None = args.baseline
+    if effective_baseline is None and config.baseline:
+        cfg_bl = Path(config.baseline)
+        effective_baseline = cfg_bl if cfg_bl.is_absolute() else (report.root / cfg_bl)
+    if effective_baseline is not None:
+        fingerprints = load_baseline(effective_baseline)
+        filtered = filter_by_baseline_detailed(diagnostics, fingerprints, root=report.root)
         diagnostics = filtered.remaining
         baseline_suppressed = filtered.suppressed_count
         baseline_resolved = filtered.resolved_count
@@ -1042,6 +1103,10 @@ def _check_once(
         rendered = format_sarif(report, diagnostics)
     elif args.format == "gitlab":
         rendered = format_gitlab(report, diagnostics)
+    elif args.format == "junit":
+        rendered = format_junit(report, diagnostics)
+    elif args.format == "rdjson":
+        rendered = format_rdjson(report, diagnostics)
     elif args.format == "markdown":
         rendered = format_markdown(
             report,
@@ -1069,24 +1134,80 @@ def _check_once(
         return 2
 
     failing = [d for d in diagnostics if d.severity.rank >= config.fail_on.rank]
-    return 1 if failing else 0
+    stale_failed = bool(
+        getattr(args, "fail_on_stale_baseline", False) and (baseline_resolved or 0) > 0
+    )
+    if stale_failed:
+        print(
+            f"Error: {baseline_resolved} stale baseline entry(s) resolved and ready to prune.",
+            file=sys.stderr,
+        )
+    return 1 if (failing or stale_failed) else 0
 
 
 def _cmd_baseline(args: argparse.Namespace) -> int:
-    resolved = _resolve_targets_and_config(args.paths, args.config)
+    raw_paths = list(args.paths) if args.paths else []
+    action = "create"
+    if raw_paths and raw_paths[0] in ("create", "status"):
+        action = raw_paths[0]
+        raw_paths = raw_paths[1:]
+
+    resolved = _resolve_targets_and_config(raw_paths or None, args.config)
     if resolved is None:
         return 2
     targets, config = resolved
     config = _merge_cli_overrides(config, args, default_use_cache=False)
     report = analyze_paths(targets, config=config)
+
+    if action == "status":
+        baseline_path = getattr(args, "baseline", None)
+        if baseline_path is None:
+            if config.baseline:
+                cfg_bl = Path(config.baseline)
+                baseline_path = cfg_bl if cfg_bl.is_absolute() else (report.root / cfg_bl)
+            else:
+                baseline_path = Path(".asyncvet-baseline.json")
+        entries = load_baseline_entries(baseline_path)
+        status = compute_baseline_status(
+            report.diagnostics, entries, baseline_path=baseline_path, root=report.root
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(status.to_dict(root=report.root), indent=2))
+        else:
+            print(format_baseline_status(status, root=report.root))
+        return 0
+
     count = write_baseline(args.output, report.diagnostics, root=report.root)
     print(f"Wrote {count} baseline entry(s) to {args.output}")
     return 0
 
 
-def _cmd_rules() -> int:
-    for rule in RULES:
-        print(f"{rule.id:<6} [{rule.severity.value:<7}] {rule.name:<34} {rule.summary}")
+def _cmd_rules(args: argparse.Namespace) -> int:
+    valid_categories = {
+        *STABILITY_CATEGORIES,
+        "blocking-io",
+        "task-lifecycle",
+        "event-loop",
+    }
+    raw_cat = getattr(args, "category", None)
+    if raw_cat is not None:
+        norm_cat = raw_cat.strip().lower().replace("_", "-")
+        if norm_cat not in valid_categories:
+            raise ConfigError(
+                f"Invalid --category {raw_cat!r}; expected one of: "
+                f"{', '.join(sorted(STABILITY_CATEGORIES))}."
+            )
+    entries = filter_rule_catalog(
+        RULES,
+        category=raw_cat,
+        severity=getattr(args, "severity", None),
+    )
+    if getattr(args, "json", False):
+        print(format_rules_json(entries))
+    elif getattr(args, "markdown", False):
+        print(format_rules_markdown(entries))
+    elif entries:
+        print(format_rules_text(entries))
     return 0
 
 
@@ -1101,12 +1222,17 @@ def _cmd_explain(rule_id: str, *, as_json: bool = False) -> int:
         )
         return 2
     suppression = f"# asyncvet: ignore[{spec.id}]"
+    stab = get_rule_stability(spec.id)
     if as_json:
         payload = {
             "id": spec.id,
             "name": spec.name,
             "severity": spec.severity.value,
             "category": spec.category.value,
+            "stability": stab.stability if stab is not None else "stable",
+            "since_version": stab.since_version if stab is not None else "1.0.0",
+            "stability_category": stab.category if stab is not None else spec.category.value,
+            "aliases": list(stab.aliases) if stab is not None else [],
             "summary": spec.summary,
             "explanation": spec.explanation,
             "bad_example": spec.bad_example,
@@ -1539,7 +1665,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "baseline":
             return _cmd_baseline(args)
         if args.command == "rules":
-            return _cmd_rules()
+            return _cmd_rules(args)
         if args.command == "explain":
             return _cmd_explain(args.rule_id, as_json=bool(args.json))
         if args.command == "init":

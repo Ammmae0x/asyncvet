@@ -13,6 +13,7 @@ from asyncvet.signatures import (
     NESTED_LOOP_METHODS,
     BlockingSignature,
 )
+from asyncvet.taint_flow import compute_callable_invoking_params, is_offload_call_site
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,11 +212,17 @@ def _resolve_callback_callees(
     call: CallSite,
     callee_fn: FunctionInfo,
     index: ProjectIndex,
+    *,
+    invoked_params: dict[str, frozenset[str]] | None = None,
 ) -> list[FunctionInfo]:
     """Return project functions passed into synchronous callback parameters of *callee_fn*."""
-    if not callee_fn.invoked_param_names or not call.arg_callables:
+    invoked = (
+        invoked_params.get(callee_fn.qualname, frozenset())
+        if invoked_params is not None
+        else frozenset(callee_fn.invoked_param_names)
+    )
+    if not invoked or not call.arg_callables:
         return []
-    invoked = set(callee_fn.invoked_param_names)
     pos_to_name = {idx: name for idx, name in enumerate(callee_fn.param_names)}
     matched: list[FunctionInfo] = []
     seen: set[str] = set()
@@ -225,7 +232,7 @@ def _resolve_callback_callees(
             continue
         for cand in arg_cands:
             target = index.functions.get(cand)
-            if target is not None and target.qualname not in seen:
+            if target is not None and not target.is_async and target.qualname not in seen:
                 seen.add(target.qualname)
                 matched.append(target)
     return matched
@@ -348,12 +355,14 @@ def find_transitive_blocking_calls(
     max_depth: int,
     extra_blocking: frozenset[str],
     safe_calls: frozenset[str],
+    extra_offloads: frozenset[str] = frozenset(),
     async_rel_filter: set[str] | None = None,
 ) -> tuple[list[TransitiveBlockingHit], list[TransitiveNestedLoopHit]]:
     """Trace shortest call chains from every `async def` through sync helpers."""
     if max_depth <= 0:
         return [], []
 
+    invoked_params = compute_callable_invoking_params(index)
     callees_cache: dict[tuple[str | None, tuple[str, ...]], list[FunctionInfo]] = {}
     impl_cache: dict[tuple[str, str], list[FunctionInfo]] = {}
     unimpl_cache: dict[str, bool] = {}
@@ -371,7 +380,7 @@ def find_transitive_blocking_calls(
         if sync_fn.is_async:
             continue
         for call in sync_fn.calls:
-            if call.is_offloaded:
+            if is_offload_call_site(call, extra_offloads):
                 continue
             if is_nested_loop_call(call, index, _callees_cache=callees_cache) is not None:
                 direct_sink_fns.add(sync_fn.qualname)
@@ -383,7 +392,9 @@ def find_transitive_blocking_calls(
                 if next_fn.is_async:
                     continue
                 sync_reverse_edges.setdefault(next_fn.qualname, set()).add(sync_fn.qualname)
-                for cb_fn in _resolve_callback_callees(call, next_fn, index):
+                for cb_fn in _resolve_callback_callees(
+                    call, next_fn, index, invoked_params=invoked_params
+                ):
                     if not cb_fn.is_async:
                         sync_reverse_edges.setdefault(cb_fn.qualname, set()).add(sync_fn.qualname)
 
@@ -413,7 +424,7 @@ def find_transitive_blocking_calls(
             continue
 
         for entry_call in async_fn.calls:
-            if entry_call.is_offloaded:
+            if is_offload_call_site(entry_call, extra_offloads):
                 continue
 
             # Only trace synchronous project helpers capable of reaching a sink within max_depth.
@@ -422,8 +433,14 @@ def find_transitive_blocking_calls(
             ]
             callback_seed_hops: list[tuple[FunctionInfo, FunctionInfo]] = []
             for raw_callee in _callees(entry_call):
-                if raw_callee.invoked_param_names and entry_call.arg_callables:
-                    for cb_fn in _resolve_callback_callees(entry_call, raw_callee, index):
+                if (
+                    not raw_callee.is_async
+                    and invoked_params.get(raw_callee.qualname)
+                    and entry_call.arg_callables
+                ):
+                    for cb_fn in _resolve_callback_callees(
+                        entry_call, raw_callee, index, invoked_params=invoked_params
+                    ):
                         if not cb_fn.is_async and cb_fn.qualname in dist_to_sink:
                             callback_seed_hops.append((raw_callee, cb_fn))
             if not direct_sync_targets and not callback_seed_hops:
@@ -574,7 +591,9 @@ def find_transitive_blocking_calls(
                                         expression=call.expression,
                                     )
                                     queue.append((next_fn, (*hops, next_hop), depth + 1))
-                            for cb_fn in _resolve_callback_callees(call, next_fn, index):
+                            for cb_fn in _resolve_callback_callees(
+                                call, next_fn, index, invoked_params=invoked_params
+                            ):
                                 if cb_fn.is_async or cb_fn.qualname in visited:
                                     continue
                                 req_dist = dist_to_sink.get(cb_fn.qualname)
@@ -603,6 +622,7 @@ def compute_impacted_scope(
     max_depth: int = 8,
 ) -> set[str]:
     """Return function qualnames in *changed_rel_paths* or transitively calling them."""
+    invoked_params = compute_callable_invoking_params(index)
     reverse_edges: dict[str, set[str]] = {}
     for caller_fn in index.functions.values():
         for call in caller_fn.calls:
@@ -610,7 +630,9 @@ def compute_impacted_scope(
                 continue
             for callee in resolve_project_callees(call, index):
                 reverse_edges.setdefault(callee.qualname, set()).add(caller_fn.qualname)
-                for cb_fn in _resolve_callback_callees(call, callee, index):
+                for cb_fn in _resolve_callback_callees(
+                    call, callee, index, invoked_params=invoked_params
+                ):
                     reverse_edges.setdefault(cb_fn.qualname, set()).add(caller_fn.qualname)
 
     impacted: set[str] = {

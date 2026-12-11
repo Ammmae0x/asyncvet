@@ -7,15 +7,16 @@
 Scans Python files or directories and prints diagnostics.
 
 - `--config PATH`: Explicit path to `asyncvet.toml` or `pyproject.toml`.
-- `--format {text,json,sarif,github,gitlab,markdown,html}`: Output format (default `text`).
+- `--format {text,json,sarif,github,gitlab,junit,rdjson,markdown,html}`: Output format (default `text`; includes GitLab Code Quality, JUnit XML, Reviewdog `rdjson`, and interactive offline HTML).
 - `--statistics`: Emit a sorted diagnostic frequency breakdown by rule ID (text or JSON when paired with `--format json`).
 - `--output PATH`: Write formatted output to a file instead of stdout.
 - `--fail-on {error,warning,info}`: Minimum severity triggering exit code `1`.
 - `--max-depth INT`: Maximum transitive call-graph depth (default `8`, range `0..64`).
 - `--select AV001,AV002`: Comma-separated allowlist of rule IDs.
 - `--ignore AV005`: Comma-separated rule IDs to ignore.
-- `--baseline PATH`: Suppress diagnostics whose fingerprints match a baseline JSON file.
+- `--baseline PATH`: Suppress diagnostics whose line-resilient SHA-256 fingerprints match a baseline JSON file (also configurable via `baseline = ".asyncvet-baseline.json"` in `[tool.asyncvet]`).
 - `--generate-baseline PATH`: Write or update a sorted JSON baseline file directly from `check` without triggering an error exit code.
+- `--fail-on-stale-baseline`: Exit `1` when resolved/stale baseline entries exist so teams can prune fixed debt.
 - `--changed-since GIT_REF`: Scope checking to files changed since `GIT_REF` plus any transitive callers discovered via the reverse call graph.
 - `--since GIT_REF`: Filter diagnostics to lines/callers impacted since `GIT_REF` via unified `git diff -U0`.
 - `--staged`: Filter diagnostics to staged git changes (`git diff --cached`) and impacted async callers.
@@ -56,17 +57,25 @@ Compares two `asyncvet check --format json` reports using structural fingerprint
 - `--output PATH`: Write rendered diff report to a file instead of stdout.
 - `--fail-on-regression`: Exit with code `1` if one or more new diagnostics were introduced in `AFTER_JSON`.
 
-### `asyncvet baseline [PATHS...] [-o .asyncvet-baseline.json] [-j JOBS]`
+### `asyncvet baseline [create|status] [PATHS...] [-o .asyncvet-baseline.json] [--baseline PATH] [--json] [-j JOBS]`
 
-Generates a deterministic, sorted JSON baseline of current findings.
+Manages line-number-resilient SHA-256 baselines (`schema_version: "1.0"`, `tool_version`):
 
-### `asyncvet rules`
+- `asyncvet baseline create [PATHS...] [--output .asyncvet-baseline.json]` (or `asyncvet baseline [PATHS...] -o ...`): Generates a deterministic, sorted JSON baseline of current findings.
+- `asyncvet baseline status [PATHS...] [--baseline .asyncvet-baseline.json] [--json]`: Reports remaining baselined debt, new violations, and resolved/stale entries ready to prune.
 
-Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV025`) with severity and one-line summary.
+### `asyncvet rules [--category CATEGORY] [--severity {error,warning,info}] [--json] [--markdown]`
+
+Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV031`) with severity, stability tier, category, `since_version`, and one-line summary. See [docs/STABILITY.md](STABILITY.md) for stability guarantees and config alias resolution.
+
+- `--category`: Filter by `blocking`, `concurrency`, `cancellation`, `resource`, `correctness` (or rule spec categories `blocking-io`, `task-lifecycle`, `event-loop`).
+- `--severity {error,warning,info}`: Filter by default severity.
+- `--json`: Output structured JSON rule catalog.
+- `--markdown`: Output a Markdown table.
 
 ### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV025`). Exits `2` listing all valid rule IDs on unknown input.
+Displays full explanation, bad/good code examples, stability metadata, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID or alias (`AV001`–`AV013`, `AV015`–`AV031`). Exits `2` listing all valid rule IDs on unknown input.
 
 ### `asyncvet graph [PATHS...] [OPTIONS]`
 
@@ -82,7 +91,7 @@ Visualizes inter-procedural blocking chains (or bounded project call graphs) in 
 
 ### `asyncvet lsp [--config PATH] [--debug]`
 
-Starts the zero-dependency JSON-RPC 2.0 `stdio` Language Server supporting `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`, `textDocument/hover`, `textDocument/inlayHint`, `workspace/executeCommand` (`asyncvet.blockingGraph`), `$/cancelRequest`, `shutdown`, and `exit`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md).
+Starts the zero-dependency JSON-RPC 2.0 `stdio` Language Server supporting `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`, `textDocument/didClose`, `textDocument/documentSymbol`, `workspace/symbol`, `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`, `textDocument/hover`, `textDocument/inlayHint`, `textDocument/codeLens`, `workspace/executeCommand` (`asyncvet.blockingGraph`), `DiagnosticTag.Unnecessary` (via `initializationOptions.warnUnusedIgnores`), `$/cancelRequest`, `shutdown`, and `exit`. See [docs/EDITOR_INTEGRATION.md](EDITOR_INTEGRATION.md).
 
 ### `asyncvet trace [OPTIONS] [--] <SCRIPT | -m MODULE> [ARGS...]`
 
@@ -122,7 +131,7 @@ Computes the async readiness score (`0`–`100`) and grade (`A`–`F`), exact ca
 
 Audits every `# asyncvet: ignore[...]` directive with `used` and `has_reason` flags. The three CI gates exit non-zero on stale suppressions, missing rationales, or a total above the ratchet.
 
-## Rule Reference (`AV001`–`AV013`, `AV015`–`AV025`)
+## Rule Reference (`AV001`–`AV013`, `AV015`–`AV031`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -148,6 +157,12 @@ Audits every `# asyncvet: ignore[...]` directive with `used` and `has_reason` fl
 - **`AV023` (`unbounded-concurrency-gather`, warning)**: Dynamic `asyncio.gather` fan-out over task lists or comprehensions without a semaphore, capacity limiter, or fixed-size chunking ([docs/rules/AV023.md](rules/AV023.md)).
 - **`AV024` (`async-lock-order-inversion`, error)**: Inter-procedural AB-BA lock-order cycle per class or module, including transitive `await self.helper()` acquisitions ([docs/rules/AV024.md](rules/AV024.md)).
 - **`AV025` (`cancelled-task-not-awaited`, warning)**: `Task.cancel()` on a local task without a later `await`, gather, or return on the exit path ([docs/rules/AV025.md](rules/AV025.md)).
+- **`AV026` (`asyncio-run-in-async`, error)**: `asyncio.run()`, `anyio.run()`, or `trio.run()` called inside `async def` (ignoring nested sync inner thread target `def`s) ([docs/rules/AV026.md](rules/AV026.md)).
+- **`AV027` (`busy-wait-sleep-zero-loop`, warning)**: `while` loop inside `async def` whose only `await` is `sleep(0)` without real I/O or positive backoff ([docs/rules/AV027.md](rules/AV027.md)).
+- **`AV028` (`shield-raw-coroutine`, warning)**: `await asyncio.shield(coro())` wrapping a raw coroutine call instead of a retained `Task` handle ([docs/rules/AV028.md](rules/AV028.md)).
+- **`AV029` (`swallowed-cancelled-error`, warning)**: `CancelledError` or `BaseException` handler exiting normally without `raise` (excluding `except Exception:` and falsy `__aexit__`) ([docs/rules/AV029.md](rules/AV029.md)).
+- **`AV030` (`shared-global-mutation-across-await`, warning)**: Module-level mutable container or `global` variable read/checked before `await` and mutated afterward without an async lock ([docs/rules/AV030.md](rules/AV030.md)).
+- **`AV031` (`unbounded-async-queue`, info)**: `asyncio.Queue()`, `LifoQueue()`, or `PriorityQueue()` instantiated without `maxsize` (or with `0`/`None`) in a producer/worker loop ([docs/rules/AV031.md](rules/AV031.md)).
 
 ---
 
@@ -155,7 +170,18 @@ Audits every `# asyncvet: ignore[...]` directive with `used` and `has_reason` fl
 
 ```python
 from pathlib import Path
-from asyncvet import AsyncVetConfig, analyze_paths, loop_guard
+from asyncvet import (
+    AsyncVetASGIMiddleware,
+    AsyncVetConfig,
+    AsyncVetPlugin,
+    AuditReport,
+    BaselineFile,
+    CustomRuleSpec,
+    ProjectStats,
+    SuppressionAuditReport,
+    analyze_paths,
+    loop_guard,
+)
 
 report = analyze_paths([Path("src")], config=AsyncVetConfig(max_depth=8))
 for diag in report.diagnostics:

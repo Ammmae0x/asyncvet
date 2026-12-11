@@ -29,6 +29,6 @@ body:
     id: environment
     attributes:
       label: Environment
-      placeholder: "asyncvet 0.7.0, Python 3.12.8, Windows/Linux/macOS"
+      placeholder: "asyncvet 1.0.0, Python 3.12.8, Windows/Linux/macOS"
     validations:
       required: true

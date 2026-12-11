@@ -10,10 +10,11 @@
 
 `asyncvet` catches the async production bugs that intra-procedural linters (`ruff`, `flake8-async`) and type checkers (`mypy`, `pyright`) miss:
 
-- **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains, `Protocol` / `ABC` interfaces, and FastAPI/Litestar dependency injections (`async def endpoint()` → `service.process()` → `gateway.charge()` → `requests.post(...)`), with exact hop-by-hop call paths.
-- **Async architecture audit (`asyncvet audit`)**, **suppression governance (`asyncvet suppressions`)**, **AB-BA lock-order deadlocks (`AV024`)**, **unbounded fan-out (`AV023`)**, **cancelled tasks that are never awaited (`AV025`)**, and **sync locks in async code (`AV003`, `AV013`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file & CFG-tracked unawaited coroutines (`AV011`, `AV015`)**, **blocking filesystem iterators (`AV012`)**, **unbounded `while` loops without `await`/`yield` (`AV016`)**, **unclosed async HTTP/DB/WebSocket resources (`AV017`)**, **shared mutable state races across `await` (`AV018`)**, and **unclosed manually stepped async generators (`AV019`)**.
-- **Multi-Core CFG + Type-Flow Engine, CI Diff & Surgical Auto-Fixer (`parallel.py`, `cfg.py`, `dataflow.py`, `fixer.py`, `fix_recipes.py`, `report_diff.py`)**: Windows `spawn`-safe multi-core cold indexing (`--jobs auto`, `100%` diagnostic parity), intra-procedural Basic-Block CFG dataflow (`AV013`, `AV015`–`AV019`), line-shift-resilient CI report diffing (`asyncvet compare`), and format-preserving auto-fixes (`SAFE`-only by default via `asyncvet fix`, plus opt-in `--unsafe-fixes` for `AV001` `asyncio.to_thread` and `AV017` `async with`).
-- **Zero-dependency Language Server (`asyncvet lsp`), visual call graphs (`asyncvet graph`), PR/HTML reports, live stall flight recorder (`asyncvet trace`), & Production ASGI 3.0 Middleware (`AsyncVetASGIMiddleware`)**: Inline editor diagnostics, hover, inlay hints, Mermaid graph commands, PR-ready `--format markdown`, XSS-hardened standalone `--format html` reports, Chrome/Perfetto JSON stall profiling, and zero-dependency `Server-Timing` event-loop lag middleware built strictly on Python 3.11+ stdlib.
+- **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains, `Protocol` / `ABC` interfaces, FastAPI/Litestar dependency injections, and higher-order callable/`functools.partial`/`lambda` taint wrappers (`taint_flow.py`), with exact hop-by-hop call paths.
+- **30 active production-grade rules (`AV001`–`AV013`, `AV015`–`AV031`; `AV014` reserved for `#32`)** with formal `v1.0.0` stability guarantees ([docs/STABILITY.md](docs/STABILITY.md)) and upgrade guide ([docs/MIGRATION_V1.md](docs/MIGRATION_V1.md)): architecture audit (`asyncvet audit`), suppression governance (`asyncvet suppressions`), AB-BA lock-order deadlocks (`AV024`), unbounded fan-out (`AV023`), cancelled tasks never awaited (`AV025`), `asyncio.run` inside async (`AV026`), `sleep(0)` spin loops (`AV027`), unretained `asyncio.shield` coroutines (`AV028`), `CancelledError`/`BaseException` swallowing (`AV007`, `AV029`), module-global races across `await` (`AV030`), unbounded `asyncio.Queue` loops (`AV031`), sync locks across `await` (`AV003`, `AV013`), nested loops (`AV004`), task lifecycle (`AV005`, `AV020`), recursive retries (`AV008`), async `finally`/`yield` traps (`AV009`, `AV010`), unawaited coroutines (`AV011`, `AV015`), blocking iterators/CMs (`AV012`, `AV021`), busy loops (`AV016`), unclosed async resources/generators (`AV017`, `AV019`), and shared state races (`AV018`).
+- **Enterprise CI Exporters, Line-Resilient Baselines & Offline HTML Dashboard (`baseline.py`, `html_report.py`, `exporters.py`)**: 64-char SHA-256 baselines resilient to upstream line shifts (`asyncvet baseline create|status`, `--fail-on-stale-baseline`, `pyproject.toml` `baseline`), `--format sarif|gitlab|junit|rdjson|markdown|html`, and an offline zero-CDN interactive engineering HTML dashboard.
+- **Multi-Core CFG + Type-Flow Engine, CI Diff & Surgical Auto-Fixer (`parallel.py`, `cfg.py`, `dataflow.py`, `fixer.py`, `fix_recipes.py`, `report_diff.py`)**: Windows `spawn`-safe multi-core cold indexing (`--jobs auto`, `100%` diagnostic parity), intra-procedural Basic-Block CFG dataflow, line-shift-resilient CI report diffing (`asyncvet compare`), and format-preserving auto-fixes (`SAFE`-only by default via `asyncvet fix`, plus opt-in `--unsafe-fixes`).
+- **Zero-dependency Language Server (`asyncvet lsp`), VS Code Extension `1.0.0`, visual call graphs (`asyncvet graph`), live stall flight recorder (`asyncvet trace`), & Production ASGI 3.0 Middleware (`AsyncVetASGIMiddleware`)**: Hierarchical `DocumentSymbol` / `WorkspaceSymbol` / `CallHierarchy` / `DiagnosticTag.Unnecessary`, hover, inlay hints, Mermaid graph commands, Chrome/Perfetto JSON stall profiling, and zero-dependency `Server-Timing` event-loop lag middleware built strictly on Python 3.11+ stdlib.
 - **Runtime `pytest` event-loop guard (`pytest --asyncvet`)** that fails tests immediately when `time.sleep`, synchronous `open()`, blocking `socket.connect()`, `subprocess.run`, `sqlite3.connect()`, leaked background `Task`s, or excessive event-loop lag occur on the event-loop thread—while allowing `asyncio.to_thread()` and non-blocking `asyncio` I/O.
 
 ---
@@ -64,7 +65,10 @@ code --install-extension ammmae0x.asyncvet
 ```python
 # legacy_billing.py
 def submit_payment(order_id: str) -> int:
-    return requests.post("https://billing.example.invalid/charge", json={"id": order_id}, timeout=5).status_code
+    return requests.post(
+        "https://billing.example.invalid/charge", json={"id": order_id}, timeout=5
+    ).status_code
+
 
 # routes.py
 async def checkout(order_id: str) -> int:
@@ -99,9 +103,11 @@ asyncvet stats src/ --json --top 10
 # Summarize findings per rule before generating a baseline
 asyncvet check src/ --statistics
 
-# Generate SARIF 2.1.0, GitHub, GitLab, Markdown PR tables, or interactive HTML reports
+# Generate SARIF 2.1.0, GitHub, GitLab, JUnit XML, Reviewdog rdjson, Markdown, or HTML dashboard
 asyncvet check src/ --format sarif --output asyncvet.sarif
 asyncvet check src/ --format gitlab --output gl-code-quality-report.json
+asyncvet check src/ --format junit --output asyncvet-junit.xml
+asyncvet check src/ --format rdjson --output asyncvet.rdjson
 asyncvet check src/ --format markdown --output asyncvet-summary.md
 asyncvet check src/ --format html --output asyncvet-report.html
 
@@ -123,15 +129,16 @@ asyncvet lsp
 # Record runtime event-loop stalls (>25 ms) and export Chrome/Perfetto JSON
 asyncvet trace --threshold-ms 25 --trace-out stall.json -- app.py
 
-# Adopt incrementally on legacy codebases via a deterministic baseline
-asyncvet check src/ --generate-baseline .asyncvet-baseline.json
-asyncvet check src/ --baseline .asyncvet-baseline.json
+# Adopt incrementally on legacy codebases via line-resilient SHA-256 baselines
+asyncvet baseline create src/ --output .asyncvet-baseline.json
+asyncvet baseline status src/ --baseline .asyncvet-baseline.json
+asyncvet check src/ --baseline .asyncvet-baseline.json --fail-on-stale-baseline
 
 # Verify discovered config, active rules, cache state, and pytest11 plugin registration
 asyncvet doctor
 
-# Inspect built-in rules (supports --json and prints inline suppression syntax)
-asyncvet rules
+# Inspect built-in rules (supports --category, --severity, --json, --markdown)
+asyncvet rules --category concurrency --markdown
 asyncvet explain AV002 --json
 ```
 
@@ -175,9 +182,10 @@ Or guard specific tests / scopes explicitly:
 import pytest
 from asyncvet import loop_guard
 
+
 @pytest.mark.asyncvet(max_lag_ms=20.0)
-async def test_webhook_handler() -> None:
-    ...
+async def test_webhook_handler() -> None: ...
+
 
 async def test_targeted_scope() -> None:
     async with loop_guard(check_task_leaks=True, max_lag_ms=15.0):
@@ -191,8 +199,10 @@ Attach `AsyncVetASGIMiddleware` to FastAPI, Starlette, Litestar, Quart, or any A
 ```python
 from asyncvet import AsyncVetASGIMiddleware, RequestStallReport
 
+
 def alert_on_stall(report: RequestStallReport) -> None:
     print(f"Loop stall {report.lag_ms:.1f}ms on {report.method} {report.path}: {report.top_frame}")
+
 
 app = AsyncVetASGIMiddleware(
     asgi_app,
@@ -204,12 +214,14 @@ app = AsyncVetASGIMiddleware(
 
 ---
 
-## Built-in Rules (24 Active Rules: `AV001`–`AV013`, `AV015`–`AV025`)
+## Built-in Rules (30 Active Rules: `AV001`–`AV013`, `AV015`–`AV031`)
+
+See [docs/STABILITY.md](docs/STABILITY.md) for the formal `v1.0.0` rule stability contract and alias guarantees.
 
 | Rule ID | Name | Severity | Summary |
 | :--- | :--- | :--- | :--- |
 | `AV001` | `direct-blocking-call` | `error` | Blocking I/O, DNS, subprocess, sleep, or CPU call directly in `async def`. |
-| `AV002` | `transitive-blocking-call` | `error` | `async def` calls sync project helper(s) reaching a blocking operation. |
+| `AV002` | `transitive-blocking-call` | `error` | `async def` calls sync project helper(s) or higher-order wrappers reaching a blocking operation. |
 | `AV003` | `sync-lock-in-async` | `error` | `threading.Lock`/`RLock`/`Semaphore`/`Condition` used in `async def`. |
 | `AV004` | `nested-event-loop-run` | `error` | `asyncio.run` / `run_until_complete` called directly or transitively from `async def`. |
 | `AV005` | `dangling-background-task` | `warning` | `create_task()` discarded, overwritten in loop, or unretained local reference. |
@@ -232,6 +244,12 @@ app = AsyncVetASGIMiddleware(
 | `AV023` | `unbounded-concurrency-gather` | `warning` | Dynamic `asyncio.gather` fan-out over task lists or comprehensions with no `Semaphore`/`CapacityLimiter` bound. |
 | `AV024` | `async-lock-order-inversion` | `error` | Inter-procedural AB-BA async lock-order cycle across methods (including `await self.helper()` hops). |
 | `AV025` | `cancelled-task-not-awaited` | `warning` | `Task.cancel()` called without awaiting, gathering, or returning the task before the function exits. |
+| `AV026` | `asyncio-run-in-async` | `error` | `asyncio.run()`, `anyio.run()`, or `trio.run()` called inside `async def`. |
+| `AV027` | `busy-wait-sleep-zero-loop` | `warning` | `while` loop in `async def` yields only via `await sleep(0)` without real I/O. |
+| `AV028` | `shield-raw-coroutine` | `warning` | `asyncio.shield()` wraps a raw coroutine call instead of a retained `Task`. |
+| `AV029` | `swallowed-cancelled-error` | `warning` | `CancelledError` or `BaseException` handler exits normally without `raise`. |
+| `AV030` | `shared-global-mutation-across-await` | `warning` | Module-level mutable global read/checked before `await` and mutated afterward without a lock. |
+| `AV031` | `unbounded-async-queue` | `info` | `asyncio.Queue()` instantiated without `maxsize` in a producer/worker loop. |
 
 ---
 
@@ -287,7 +305,11 @@ repos:
 
 ## Real-World Validation
 
-Validated across **18 production Python async repositories** (`1,956` files, `28,697` indexed functions, `0` parse errors, `0` `AV023`/`AV024`/`AV025` false positives after a root-cause resolver fix, `0` `AV013`/`AV015`/`AV018`/`AV019`/`AV020`/`AV021`/`AV022` false positives, `0` `AV017` false positives in production library modules, and `100%` diagnostic parity across `--jobs 1`, `--jobs auto`, and warm cache on `Python 3.12.3`; full breakdown and forensic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+Validated across **20 production Python async repositories** (`2,207` files, `30,378` indexed functions, `0` parse errors, `100%` diagnostic parity across `--jobs 1`, `--jobs auto`, and warm cache, and `0` false positives across `AV026`, `AV028`, `AV029`, `AV030`, `AV031`, and higher-order `taint_flow`; full breakdown and forensic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+
+- **18 core async frameworks & libraries (`v0.7.0`–`v1.0.0`)**: Zero `AV026` & `AV029` false positives across all 20 targets; **9/9 verified True Positives** for `AV028` (`textual`, `asyncpg`, `redis-py`, `python-telegram-bot`); **1 verified True Positive** each for `AV030` (`pydantic-ai`), `AV031` (`textual`), and backend cancellation `AV027` (`anyio`).
+- **`python-telegram-bot/python-telegram-bot` (`src/telegram/`, 234 files, 1,459 functions)**: `6` `AV001`, `50` `AV002`, `4` `AV006`, `3` `AV007`, `1` `AV016`, `1` true `AV028` (`_jobqueue.py:993`), `0` parse errors.
+- **`encode/databases` (`databases/`, 16 files, 204 functions)**: `0` diagnostics, `0` parse errors.
 
 - **`encode/starlette` (`starlette/`, 36 files)** & **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics each (`187.0 ms` / `142.1 ms` cold).
 - **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` `AV001` + `4` intentional unclosed test fixtures (`AV017`) in `tests/smoke.py`.
@@ -304,7 +326,7 @@ Validated across **18 production Python async repositories** (`1,956` files, `28
 - **`redis/redis-py` (`redis/asyncio/`, 24 files, 897 functions)**: `20` `AV006` (`*gather` fan-outs), `4` `AV007`, `0` `AV001`–`AV005` and `0` `AV008`–`AV022`.
 - **`sqlalchemy/sqlalchemy` (`lib/sqlalchemy/ext/asyncio/`, 7 files, 282 functions)**: `2` intentional `AV007` greenlet/`__aexit__` guards (`base.py:60,235`), `0` findings across all other 20 rules.
 
-See the official [VS Code extension](editors/vscode/README.md) ([Marketplace](https://marketplace.visualstudio.com/items?itemName=ammmae0x.asyncvet)), [docs/PLUGINS.md](docs/PLUGINS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/ASGI_MIDDLEWARE.md](docs/ASGI_MIDDLEWARE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+See the official [VS Code extension](editors/vscode/README.md) ([Marketplace](https://marketplace.visualstudio.com/items?itemName=ammmae0x.asyncvet)), [docs/MIGRATION_V1.md](docs/MIGRATION_V1.md), [docs/STABILITY.md](docs/STABILITY.md), [docs/PLUGINS.md](docs/PLUGINS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/ASGI_MIDDLEWARE.md](docs/ASGI_MIDDLEWARE.md), [docs/EDITOR_INTEGRATION.md](docs/EDITOR_INTEGRATION.md), [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

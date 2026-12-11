@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
+import * as fs from "node:fs";
 import type {
+  AuditPayload,
   DoctorPayload,
   ExplainPayload,
   FixReportPayload,
   ResolvedExecutable,
+  SuppressionAuditPayload,
 } from "./types";
 
 const RULE_ID_PATTERN = /^AV\d{3}$/;
@@ -175,6 +178,133 @@ export function runSafeFix(
   return runAsyncVetJson<FixReportPayload>(executable, ["fix", "--json", filePath], { cwd });
 }
 
+/** Run `asyncvet audit --json <targetPath>` for architecture scorecard & ROI metrics. */
+export function runAudit(
+  executable: ResolvedExecutable,
+  targetPath: string,
+  cwd?: string,
+): Promise<AuditPayload> {
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    throw new CliExecutionError("Target path must be non-empty.");
+  }
+  return runAsyncVetJson<AuditPayload>(executable, ["audit", targetPath, "--json"], { cwd });
+}
+
+/** Run `asyncvet suppressions --json <targetPath>` to audit inline ignore comments. */
+export function runSuppressionsAudit(
+  executable: ResolvedExecutable,
+  targetPath: string,
+  cwd?: string,
+): Promise<SuppressionAuditPayload> {
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    throw new CliExecutionError("Target path must be non-empty.");
+  }
+  return runAsyncVetJson<SuppressionAuditPayload>(
+    executable,
+    ["suppressions", targetPath, "--json"],
+    { cwd },
+  );
+}
+
+async function runCliCommand(
+  executable: ResolvedExecutable,
+  subcommandArgs: string[],
+  options: { cwd?: string; allowedExitCodes: number[]; timeoutMs?: number },
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const args = [...executable.argsPrefix, ...subcommandArgs];
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  return new Promise((resolve, reject) => {
+    execFile(
+      executable.command,
+      args,
+      {
+        cwd: options.cwd,
+        shell: false,
+        timeout: timeoutMs,
+        maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
+        windowsHide: true,
+        encoding: "utf8",
+      },
+      (error, stdout, stderr) => {
+        const outText = typeof stdout === "string" ? stdout : String(stdout ?? "");
+        const errText = typeof stderr === "string" ? stderr : String(stderr ?? "");
+        if (!error) {
+          resolve({ stdout: outText, stderr: errText, exitCode: 0 });
+          return;
+        }
+        const exitCode = typeof error.code === "number" ? error.code : null;
+        if (error.killed || error.signal === "SIGTERM" || error.code === "ETIMEDOUT") {
+          reject(
+            new CliExecutionError(`AsyncVet CLI timed out after ${timeoutMs}ms.`, {
+              exitCode: error.code ?? null,
+              stderr: errText,
+              stdout: outText,
+            }),
+          );
+          return;
+        }
+        if (exitCode !== null && options.allowedExitCodes.includes(exitCode)) {
+          resolve({ stdout: outText, stderr: errText, exitCode });
+          return;
+        }
+        const detail = errText.trim() || error.message;
+        reject(
+          new CliExecutionError(
+            `AsyncVet CLI exited with code ${String(error.code ?? null)}: ${detail}`,
+            { exitCode: error.code ?? null, stderr: errText, stdout: outText },
+          ),
+        );
+      },
+    );
+  });
+}
+
+/** Run `asyncvet check <targetPath> --format html --output <outputPath>`. */
+export async function runExportHtmlReport(
+  executable: ResolvedExecutable,
+  targetPath: string,
+  outputPath: string,
+  cwd?: string,
+): Promise<string> {
+  if (!targetPath.trim() || !outputPath.trim()) {
+    throw new CliExecutionError("Target path and output path must be non-empty.");
+  }
+  await runCliCommand(
+    executable,
+    ["check", targetPath, "--format", "html", "--output", outputPath],
+    { cwd, allowedExitCodes: [0, 1] },
+  );
+  if (!fs.existsSync(outputPath)) {
+    throw new CliExecutionError(`Expected HTML report at ${outputPath}, but file was not created.`);
+  }
+  return outputPath;
+}
+
+/** Run `asyncvet baseline create <targetPath> --output <outputPath>`. */
+export async function runCreateBaseline(
+  executable: ResolvedExecutable,
+  targetPath: string,
+  outputPath: string,
+  cwd?: string,
+): Promise<{ outputPath: string; summary: string }> {
+  if (!targetPath.trim() || !outputPath.trim()) {
+    throw new CliExecutionError("Target path and output path must be non-empty.");
+  }
+  const result = await runCliCommand(
+    executable,
+    ["baseline", "create", targetPath, "--output", outputPath],
+    { cwd, allowedExitCodes: [0] },
+  );
+  if (!fs.existsSync(outputPath)) {
+    throw new CliExecutionError(`Expected baseline file at ${outputPath}, but file was not created.`);
+  }
+  return {
+    outputPath,
+    summary: result.stdout.trim() || `Updated baseline file at ${outputPath}.`,
+  };
+}
+
 /** Format an `ExplainPayload` into a readable Markdown rule card. */
 export function formatExplainMarkdown(payload: ExplainPayload): string {
   const lines = [
@@ -247,6 +377,69 @@ export function formatDoctorReport(payload: DoctorPayload): string {
     }
   }
 
+  return lines.join("\n");
+}
+
+/** Format an `AuditPayload` into a Markdown architecture scorecard. */
+export function formatAuditMarkdown(payload: AuditPayload): string {
+  const lines = [
+    "# AsyncVet Architecture Audit Scorecard",
+    "",
+    `- **Readiness Score:** \`${payload.score}/100\` (**Grade ${payload.grade}**)`,
+    `- **Files Scanned:** ${payload.files_scanned}`,
+    `- **Functions Indexed:** ${payload.functions_indexed} (${payload.async_functions} async)`,
+    `- **Diagnostics:** ${payload.total_diagnostics} (${payload.errors} errors, ${payload.warnings} warnings)`,
+    `- **Inline Suppressions:** ${payload.suppressions}`,
+    "",
+  ];
+
+  if (payload.recommendations.length > 0) {
+    lines.push("## Top Refactor ROI Hotspots", "");
+    lines.push("| Symbol | Location | Resolved Violations | Score Gain | Rules |");
+    lines.push("| --- | --- | ---: | ---: | --- |");
+    for (const rec of payload.recommendations) {
+      lines.push(
+        `| \`${rec.symbol}\` | \`${rec.location}\` | ${rec.resolved_violations} | +${rec.estimated_score_gain.toFixed(1)} | ${rec.rules.join(", ")} |`,
+      );
+    }
+    lines.push("");
+  }
+
+  if (payload.module_risks.length > 0) {
+    lines.push("## Highest-Risk Modules", "");
+    lines.push("| Module | Diagnostics | Errors | Blocking Fan-In | Deadlock Risk | Risk Score |");
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: |");
+    for (const mod of payload.module_risks) {
+      lines.push(
+        `| \`${mod.module}\` | ${mod.diagnostics} | ${mod.errors} | ${mod.blocking_fan_in} | ${mod.deadlock_risk} | ${mod.risk_score.toFixed(2)} |`,
+      );
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+/** Format a `SuppressionAuditPayload` into an actionable text report for the output channel. */
+export function formatSuppressionAuditReport(payload: SuppressionAuditPayload): string {
+  const lines = [
+    "AsyncVet Inline Suppression Audit",
+    "==================================",
+    `Total directives : ${payload.total}`,
+    `Used             : ${payload.used}`,
+    `Unused (stale)   : ${payload.unused}`,
+    `Unexplained      : ${payload.unexplained}`,
+  ];
+  if (payload.suppressions.length > 0) {
+    lines.push("", "Directives:");
+    for (const item of payload.suppressions) {
+      const status = item.used ? "used" : "UNUSED";
+      const reason = item.has_reason ? "explained" : "NO-REASON";
+      lines.push(
+        `  - ${item.file}:${item.line} [${item.rules.join(", ")}] (${status}, ${reason}) ${item.text}`,
+      );
+    }
+  }
   return lines.join("\n");
 }
 

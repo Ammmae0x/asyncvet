@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from asyncvet.models import Severity
+from asyncvet.stability import resolve_rule_id
 
 if TYPE_CHECKING:
     from asyncvet.plugins import CustomRuleSpec
@@ -74,17 +75,18 @@ class AsyncVetConfig:
     custom_rules: tuple[CustomRuleSpec, ...] = ()
     enable_plugins: bool = False
     warn_unused_ignores: bool = False
+    baseline: str | None = None
 
     def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
         """Return True if *rule_id* is active for *rel_posix_path*."""
-        rule_upper = rule_id.upper()
-        if self.select and rule_upper not in {r.upper() for r in self.select}:
+        rule_upper = resolve_rule_id(rule_id)
+        if self.select and rule_upper not in {resolve_rule_id(r) for r in self.select}:
             return False
-        if rule_upper in {r.upper() for r in self.ignore}:
+        if rule_upper in {resolve_rule_id(r) for r in self.ignore}:
             return False
         for pattern, rules in self.per_file_ignores.items():
             if fnmatch.fnmatch(rel_posix_path, pattern) and (
-                "*" in rules or rule_upper in {r.upper() for r in rules}
+                "*" in rules or rule_upper in {resolve_rule_id(r) for r in rules}
             ):
                 return False
         return True
@@ -294,6 +296,7 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "enable_plugins",
         "warn-unused-ignores",
         "warn_unused_ignores",
+        "baseline",
     }
 )
 
@@ -393,6 +396,10 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         raise ConfigError("Specify only one of 'warn-unused-ignores' or 'warn_unused_ignores'.")
     warn_unused_raw = raw.get("warn-unused-ignores", raw.get("warn_unused_ignores", False))
     warn_unused_ignores = _as_strict_bool(warn_unused_raw, "warn-unused-ignores")
+    baseline_raw = raw.get("baseline")
+    if baseline_raw is not None and (not isinstance(baseline_raw, str) or not baseline_raw.strip()):
+        raise ConfigError("'baseline' must be a non-empty string path.")
+    baseline = baseline_raw.strip() if isinstance(baseline_raw, str) else None
 
     return AsyncVetConfig(
         include=_as_str_tuple(raw.get("include"), "include"),
@@ -412,6 +419,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         custom_rules=parsed_custom_rules,
         enable_plugins=enable_plugins,
         warn_unused_ignores=warn_unused_ignores,
+        baseline=baseline,
     )
 
 

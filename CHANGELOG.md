@@ -4,6 +4,23 @@ All notable changes to `asyncvet` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-11
+
+### Added
+- **Inter-Procedural Higher-Order Callable & `partial` Taint Engine (`src/asyncvet/taint_flow.py`, `indexer.py`, `callgraph.py`, `analyzer.py`)**: Propagates callable-invoking parameters across `sync def` helpers (direct invocation, local parameter aliases, `kwonly` parameters, and multi-hop parameter forwarding) and resolves blocking sinks (`BLOCKING_SIGNATURES`, `extra_blocking`, project sync-blocking helpers) passed directly, via `functools.partial(...)`, via `lambda`, or via local callable aliases, emitting `AV002` with full higher-order call chains while excluding async offload wrappers (`asyncio.to_thread`, `run_in_executor`, `anyio`/`trio` `run_sync`, `sync_to_async`, configured `offload_wrappers`) and `async def` targets.
+- **6 Flagship `v1.0.0` Rules `AV026`–`AV031` (`src/asyncvet/v1_rules.py`, [docs/rules/AV026.md](docs/rules/AV026.md)–[docs/rules/AV031.md](docs/rules/AV031.md))**: Brings active rules to **`30`** (`AV014` remains reserved for `#32`, `CACHE_SCHEMA_VERSION = "2.9"`), lazy-gated by byte scan and own-scope AST hints with full parallel & warm-cache parity:
+  - **`AV026` (`asyncio-run-in-async`, error)**: Flags `asyncio.run()`, `anyio.run()`, and `trio.run()` inside `async def`, ignoring nested inner sync `def` thread targets.
+  - **`AV027` (`busy-wait-sleep-zero-loop`, warning)**: Flags `while` loops whose only `await` is `asyncio.sleep(0)` / `anyio.sleep(0)` / `trio.sleep(0)`.
+  - **`AV028` (`shield-raw-coroutine`, warning)**: Flags `await asyncio.shield(coro())` wrapping raw coroutine calls without a retained `Task` handle.
+  - **`AV029` (`swallowed-cancelled-error`, warning)**: Flags `CancelledError` / `BaseException` handlers exiting normally without `raise`, ignoring `except Exception:` and falsy `__aexit__` returns.
+  - **`AV030` (`shared-global-mutation-across-await`, warning)**: CFG-backed `await`-boundary race detection for module-level mutable containers and `global` variables without an enclosing `async with` lock.
+  - **`AV031` (`unbounded-async-queue`, info)**: Flags `asyncio.Queue()` / `LifoQueue()` / `PriorityQueue()` instantiated without bounded `maxsize` in producer/worker loops.
+- **Rule Stability Contract & `asyncvet rules` Catalog CLI (`src/asyncvet/stability.py`, [docs/STABILITY.md](docs/STABILITY.md), `cli.py`)**: Defines formal `v1.0.0` stability tiers (`stable`, `preview`, `deprecated`), `since_version`, stability categories (`blocking`, `concurrency`, `cancellation`, `resource`, `correctness`), rule-ID alias resolution (`resolve_rule_id`) in config & CLI, and `asyncvet rules [--category ...] [--severity ...] [--json] [--markdown]`.
+- **Line-Resilient Baseline Ratchet Engine (`src/asyncvet/baseline.py`, `config.py`, `cli.py`)**: Upgraded baseline fingerprinting to 64-char line-number-resilient SHA-256 digests (`(rule_id, rel_path, enclosing_qualname, terminal_sink, stripped_source_line)` with duplicate disambiguation), added `asyncvet baseline create`, `asyncvet baseline status [--baseline PATH] [--json]`, `--fail-on-stale-baseline` CI gate, and `[tool.asyncvet].baseline` support in `pyproject.toml`.
+- **Interactive Offline HTML Engineering Dashboard (`src/asyncvet/html_report.py`, `formatters.py`)**: Upgraded `asyncvet check --format html` into a zero-CDN, `html.escape(..., quote=True)` XSS-hardened interactive dashboard featuring KPI cards (readiness score & grade, top refactor ROI hotspot, suppression debt, baseline summary), live search, severity/rule filter chips, Flat / By File / By Rule grouping, source snippets, and expandable multi-hop call chains.
+- **Enterprise CI Exporters (`src/asyncvet/exporters.py`, `cli.py`)**: Added `--format junit` (XML 1.0 compliant JUnit testsuites) and `--format rdjson` (Reviewdog Diagnostic Format with `docs/rules/AVxxx.md` links) alongside `--format gitlab` (GitLab Code Quality JSON).
+- **LSP Symbols, Unnecessary Tags & VS Code Extension `1.0.0` (`src/asyncvet/lsp.py`, `editors/vscode/`)**: Added `textDocument/documentSymbol`, `workspace/symbol`, and `DiagnosticTag.Unnecessary` (`tags: [1]`) on stale `# asyncvet: ignore[...]` comments via `initializationOptions.warnUnusedIgnores` (`codeActionProvider` remains untouched for `#29`); bumped `editors/vscode` to `1.0.0` with `asyncvet.warnUnusedIgnores` and 4 new Command Palette commands (`asyncvet.runAudit`, `asyncvet.auditSuppressions`, `asyncvet.exportHtmlReport`, `asyncvet.createBaseline`).
+
 ## [0.7.0] - 2026-12-11
 
 ### Added

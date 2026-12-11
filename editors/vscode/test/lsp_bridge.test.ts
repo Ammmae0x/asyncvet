@@ -335,6 +335,8 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
       capabilities: {
         hoverProvider?: boolean;
         inlayHintProvider?: boolean;
+        documentSymbolProvider?: boolean;
+        workspaceSymbolProvider?: boolean;
         executeCommandProvider?: { commands?: string[] };
         callHierarchyProvider?: boolean;
         codeActionProvider?: unknown;
@@ -348,6 +350,8 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
 
     assert.equal(initResult.capabilities.hoverProvider, true);
     assert.equal(initResult.capabilities.inlayHintProvider, true);
+    assert.equal(initResult.capabilities.documentSymbolProvider, true);
+    assert.equal(initResult.capabilities.workspaceSymbolProvider, true);
     assert.equal(initResult.capabilities.callHierarchyProvider, true);
     assert.equal(
       initResult.capabilities.codeActionProvider,
@@ -488,6 +492,20 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
     assert.ok(graphMermaid.includes("time.sleep"));
     assert.ok(graphMermaid.includes("endpoint"));
 
+    // 6b. textDocument/documentSymbol & workspace/symbol
+    const docSymbols = await rpc.sendRequest<
+      Array<{ name: string; detail?: string; kind: number }>
+    >("textDocument/documentSymbol", {
+      textDocument: { uri: appUri },
+    });
+    assert.ok(docSymbols.some((s) => s.name === "endpoint" && s.detail?.includes("[async")));
+
+    const wsSymbols = await rpc.sendRequest<Array<{ name: string; kind: number }>>(
+      "workspace/symbol",
+      { query: "sync_helper" }
+    );
+    assert.ok(wsSymbols.some((s) => s.name === "sync_helper"));
+
     // 7. shutdown + exit
     const shutdownResult = await rpc.sendRequest<null>("shutdown");
     assert.equal(shutdownResult, null);
@@ -495,6 +513,67 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
     rpc.sendNotification("exit");
     const exitCode = await rpc.waitForExit();
     assert.equal(exitCode, 0);
+  } finally {
+    if (child.exitCode === null && !child.killed) {
+      child.kill();
+    }
+    fs.rmSync(tmpWorkspace, { recursive: true, force: true });
+  }
+});
+
+test("LSP emits DiagnosticTag.Unnecessary when warnUnusedIgnores is true", async () => {
+  const repoRoot = findRepoRoot();
+  const tmpWorkspace = fs.mkdtempSync(
+    path.join(os.tmpdir(), "asyncvet-lsp-unused-")
+  );
+  const filePath = path.join(tmpWorkspace, "stale.py");
+  const text =
+    "async def ok() -> None:\n    x = 1  # asyncvet: ignore[AV999] -- stale\n";
+  fs.writeFileSync(filePath, text, "utf8");
+  const fileUri = pathToFileURL(filePath).href;
+
+  const { command, args } = resolveLspSpawnCommand(repoRoot);
+  const child = spawn(command, args, {
+    cwd: tmpWorkspace,
+    stdio: ["pipe", "pipe", "pipe"],
+    shell: false,
+  });
+  const rpc = new StdioJsonRpcClient(child);
+
+  try {
+    await rpc.sendRequest("initialize", {
+      processId: process.pid,
+      rootUri: pathToFileURL(tmpWorkspace).href,
+      capabilities: {},
+      initializationOptions: { warnUnusedIgnores: true },
+    });
+    rpc.sendNotification("initialized", {});
+
+    const diagPromise = rpc.waitForNotification<{
+      uri: string;
+      diagnostics: Array<{ code?: string; tags?: number[] }>;
+    }>("textDocument/publishDiagnostics", (params) => {
+      const p = params as { uri?: unknown };
+      return typeof p?.uri === "string" && sameResolvedPath(p.uri, filePath);
+    });
+
+    rpc.sendNotification("textDocument/didOpen", {
+      textDocument: {
+        uri: fileUri,
+        languageId: "python",
+        version: 1,
+        text,
+      },
+    });
+
+    const published = await diagPromise;
+    const staleDiag = published.diagnostics.find((d) => d.code === "unused-ignore");
+    assert.ok(staleDiag, "Expected unused-ignore diagnostic");
+    assert.deepEqual(staleDiag.tags, [1]);
+
+    await rpc.sendRequest("shutdown");
+    rpc.sendNotification("exit");
+    assert.equal(await rpc.waitForExit(), 0);
   } finally {
     if (child.exitCode === null && !child.killed) {
       child.kill();

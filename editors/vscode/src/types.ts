@@ -25,6 +25,7 @@ export interface AsyncVetSettings {
   traceServer: "off" | "messages" | "verbose";
   debugLsp: boolean;
   autoFixOnSave: boolean;
+  warnUnusedIgnores: boolean;
 }
 
 export type GraphNodeKind = "async" | "sync" | "blocking";
@@ -92,4 +93,58 @@ export interface FixReportPayload {
   total_applied: number;
   total_skipped_conflicts: number;
   remaining_diagnostics?: number;
+}
+
+export interface AuditRecommendation {
+  symbol: string;
+  location: string;
+  resolved_violations: number;
+  affected_entrypoints: number;
+  rules: string[];
+  estimated_score_gain: number;
+  example_entrypoint: string;
+}
+
+export interface AuditModuleRisk {
+  module: string;
+  diagnostics: number;
+  errors: number;
+  blocking_fan_in: number;
+  deadlock_risk: number;
+  risk_score: number;
+}
+
+export interface AuditPayload {
+  schema_version: string;
+  score: number;
+  grade: string;
+  files_scanned: number;
+  functions_indexed: number;
+  async_functions: number;
+  total_diagnostics: number;
+  errors: number;
+  warnings: number;
+  suppressions: number;
+  rule_counts: Record<string, number>;
+  recommendations: AuditRecommendation[];
+  module_risks: AuditModuleRisk[];
+}
+
+export interface SuppressionItem {
+  file: string;
+  line: number;
+  rules: string[];
+  used: boolean;
+  has_reason: boolean;
+  text: string;
+}
+
+export interface SuppressionAuditPayload {
+  schema_version: string;
+  total: number;
+  used: number;
+  unused: number;
+  unexplained: number;
+  per_rule: Record<string, number>;
+  suppressions: SuppressionItem[];
 }

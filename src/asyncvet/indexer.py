@@ -94,7 +94,10 @@ class FunctionInfo:
     coro_var_drops: tuple[CoroVarDrop, ...] = ()
     local_element_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
     param_names: tuple[str, ...] = ()
+    kwonly_param_names: tuple[str, ...] = ()
     invoked_param_names: tuple[str, ...] = ()
+    param_forwards: tuple[tuple[str, tuple[str, ...], int, str | None], ...] = ()
+    invoked_param_sites: dict[str, tuple[int, int, str]] = field(default_factory=dict)
     has_overload_stub: bool = False
 
 
@@ -806,6 +809,11 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._call_func_nodes: set[int] = set()
         self._stored_var_calls: list[tuple[str, ast.Call, str, tuple[str, ...]]] = []
         self._invoked_params: set[str] = set()
+        self._invoked_param_sites: dict[str, tuple[int, int, str]] = {}
+        self._all_param_names: set[str] = set()
+        self._param_aliases: dict[str, str] = {}
+        self._local_callable_aliases: dict[str, tuple[str, ...]] = {}
+        self._param_forwards: list[tuple[str, tuple[str, ...], int, str | None]] = []
         self._func_cands_cache: dict[int, tuple[str, ...]] = {}
         self._except_depth = 0
         self._dispatch: dict[type[ast.AST], Any] = {
@@ -859,9 +867,14 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         for stmt in self.fn_info.node.body:
             self.visit(stmt)
         if self._invoked_params:
+            ordered_params = (*self.fn_info.param_names, *self.fn_info.kwonly_param_names)
             self.fn_info.invoked_param_names = tuple(
-                p for p in self.fn_info.param_names if p in self._invoked_params
+                p for p in ordered_params if p in self._invoked_params
             )
+        if self._param_forwards:
+            self.fn_info.param_forwards = tuple(self._param_forwards)
+        if self._invoked_param_sites:
+            self.fn_info.invoked_param_sites = dict(self._invoked_param_sites)
         if self._stored_var_calls:
             self.fn_info.coro_var_drops = _extract_coro_var_drops(
                 self.fn_info.node,
@@ -887,6 +900,8 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             else pos_args
         )
         self.fn_info.param_names = tuple(a.arg for a in effective_pos)
+        self.fn_info.kwonly_param_names = tuple(a.arg for a in args.kwonlyargs)
+        self._all_param_names = set(self.fn_info.param_names) | set(self.fn_info.kwonly_param_names)
         pos_defaults: list[ast.AST | None] = [None] * max(
             len(pos_args) - len(args.defaults), 0
         ) + list(args.defaults)
@@ -960,12 +975,129 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self._func_cands_cache[fid] = cands
         return cands
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        partial_targets = self._extract_partial_targets(node.value)
+    def _extract_lambda_call_targets(self, lam: ast.Lambda) -> tuple[str, ...]:
+        targets: list[str] = []
+        stack: list[ast.AST] = [lam.body]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(cur, ast.Call):
+                raw = expr_to_dotted(cur.func) or "<call>"
+                cands = self._get_func_cands(cur.func)
+                offload_target = self._get_offload_target(raw, cands)
+                if offload_target is not None:
+                    # Do not recurse into the offloaded callable expression of an offload wrapper.
+                    if isinstance(offload_target, int):
+                        for idx, arg in enumerate(cur.args):
+                            if idx != offload_target:
+                                stack.append(arg)
+                        for kw in cur.keywords:
+                            if kw.arg not in {"func", "fn"}:
+                                stack.append(kw.value)
+                    else:
+                        for arg in cur.args:
+                            stack.append(arg)
+                        for kw in cur.keywords:
+                            if kw.arg != offload_target:
+                                stack.append(kw.value)
+                    continue
+                partial_targets = self._extract_partial_targets(cur)
+                if partial_targets:
+                    for pt in partial_targets:
+                        if pt not in targets:
+                            targets.append(pt)
+                else:
+                    for c in cands:
+                        if c not in targets:
+                            targets.append(c)
+            for child in ast.iter_child_nodes(cur):
+                stack.append(child)
+        return tuple(targets)
+
+    def _extract_param_ref(self, expr: ast.AST | None) -> str | None:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Name):
+            if expr.id in self._all_param_names:
+                return expr.id
+            return self._param_aliases.get(expr.id)
+        if isinstance(expr, ast.Call):
+            func_cands = self._resolve_call_candidates(expr.func)
+            raw = expr_to_dotted(expr.func)
+            if "functools.partial" in func_cands or raw == "partial":
+                target_arg: ast.AST | None = expr.args[0] if expr.args else None
+                if target_arg is None:
+                    for kw in expr.keywords:
+                        if kw.arg == "func":
+                            target_arg = kw.value
+                            break
+                return self._extract_param_ref(target_arg)
+            return None
+        if isinstance(expr, ast.Lambda):
+            stack: list[ast.AST] = [expr.body]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(cur, ast.Call):
+                    raw = expr_to_dotted(cur.func) or "<call>"
+                    cands = self._get_func_cands(cur.func)
+                    if self._get_offload_target(raw, cands) is not None:
+                        continue
+                    if isinstance(cur.func, ast.Name):
+                        ref = self._extract_param_ref(cur.func)
+                        if ref is not None:
+                            return ref
+                for child in ast.iter_child_nodes(cur):
+                    stack.append(child)
+        return None
+
+    def _record_callable_binding(self, target: ast.AST, value: ast.AST | None) -> None:
+        if not isinstance(target, ast.Name) or value is None:
+            return
+        tname = target.id
+        if tname in self._all_param_names:
+            return
+        param_ref = self._extract_param_ref(value)
+        if param_ref is not None:
+            self._param_aliases[tname] = param_ref
+        else:
+            self._param_aliases.pop(tname, None)
+
+        partial_targets = self._extract_partial_targets(value)
         if partial_targets:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.fn_info.local_partials[target.id] = partial_targets
+            self.fn_info.local_partials[tname] = partial_targets
+            return
+        if isinstance(value, ast.Lambda):
+            lam_targets = self._extract_lambda_call_targets(value)
+            if lam_targets:
+                self._local_callable_aliases[tname] = lam_targets
+            return
+        if isinstance(value, ast.Name):
+            vid = value.id
+            if vid in self.fn_info.local_partials:
+                self.fn_info.local_partials[tname] = self.fn_info.local_partials[vid]
+            elif vid in self._local_callable_aliases:
+                self._local_callable_aliases[tname] = self._local_callable_aliases[vid]
+            elif vid in self.module.imports:
+                self._local_callable_aliases[tname] = (
+                    self.module.imports[vid],
+                    f"{self.module.module_name}.{vid}",
+                )
+            elif f"{self.module.module_name}.{vid}" in self.index.functions:
+                self._local_callable_aliases[tname] = (f"{self.module.module_name}.{vid}",)
+            return
+        if isinstance(value, ast.Attribute):
+            cands = self._resolve_call_candidates(value)
+            if cands:
+                self._local_callable_aliases[tname] = cands
+            return
+        self._local_callable_aliases.pop(tname, None)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            self._record_callable_binding(target, node.value)
         val_inner = node.value.value if isinstance(node.value, ast.Await) else node.value
         if isinstance(val_inner, ast.Call):
             cands = self._get_func_cands(val_inner.func)
@@ -999,9 +1131,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 self._bind_target_types(node.target, dep_fn.return_types)
                 bound = True
         if node.value is not None:
-            partial_targets = self._extract_partial_targets(node.value)
-            if partial_targets and isinstance(node.target, ast.Name):
-                self.fn_info.local_partials[node.target.id] = partial_targets
+            self._record_callable_binding(node.target, node.value)
             if isinstance(node.value, ast.Call) and isinstance(node.target, ast.Name):
                 cands = self._get_func_cands(node.value.func)
                 raw_call = expr_to_dotted(node.value.func) or "<call>"
@@ -1026,9 +1156,7 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        partial_targets = self._extract_partial_targets(node.value)
-        if partial_targets and isinstance(node.target, ast.Name):
-            self.fn_info.local_partials[node.target.id] = partial_targets
+        self._record_callable_binding(node.target, node.value)
         if isinstance(node.value, ast.Call) and isinstance(node.target, ast.Name):
             cands = self._get_func_cands(node.value.func)
             raw_call = expr_to_dotted(node.value.func) or "<call>"
@@ -1392,12 +1520,41 @@ class _FunctionBodyCollector(ast.NodeVisitor):
             if isinstance(node.func.value, ast.Name):
                 receiver_var = node.func.value.id
 
+        if isinstance(node.func, ast.Name) and id(node) not in self._offloaded_nodes:
+            orig_param = (
+                node.func.id
+                if node.func.id in self._all_param_names
+                else self._param_aliases.get(node.func.id)
+            )
+            if orig_param is not None:
+                self._invoked_params.add(orig_param)
+                if orig_param not in self._invoked_param_sites:
+                    invoke_expr = extract_snippet(
+                        self.module.lines, node, f"{node.func.id}(...)"
+                    ).splitlines()[0]
+                    self._invoked_param_sites[orig_param] = (
+                        node.lineno,
+                        node.col_offset + 1,
+                        invoke_expr,
+                    )
+
         if (
-            isinstance(node.func, ast.Name)
+            not self.fn_info.is_async
+            and self._all_param_names
+            and offload_target is None
             and id(node) not in self._offloaded_nodes
-            and node.func.id in self.fn_info.param_names
+            and (node.args or node.keywords)
         ):
-            self._invoked_params.add(node.func.id)
+            for pos_idx, arg in enumerate(node.args):
+                p_ref = self._extract_param_ref(arg)
+                if p_ref is not None:
+                    self._param_forwards.append((p_ref, candidates, pos_idx, None))
+            for kw in node.keywords:
+                if kw.arg is None:
+                    continue
+                p_ref = self._extract_param_ref(kw.value)
+                if p_ref is not None:
+                    self._param_forwards.append((p_ref, candidates, -1, kw.arg))
 
         arg_callables_list: list[tuple[int, str | None, tuple[str, ...]]] = []
         ho_names = self.index._higher_order_fn_names
@@ -1416,12 +1573,17 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                     aid = arg.id
                     if aid not in {"self", "cls"} and (
                         aid in self.fn_info.local_partials
+                        or aid in self._local_callable_aliases
                         or aid in self.module.imports
                         or aid not in self.fn_info.local_types
                     ):
                         arg_cands = self._resolve_call_candidates(arg)
                         if arg_cands:
                             arg_callables_list.append((pos_idx, None, arg_cands))
+                elif isinstance(arg, ast.Lambda):
+                    lam_cands = self._extract_lambda_call_targets(arg)
+                    if lam_cands:
+                        arg_callables_list.append((pos_idx, None, lam_cands))
                 elif isinstance(arg, ast.Attribute) or (
                     isinstance(arg, ast.Call) and self._extract_partial_targets(arg)
                 ):
@@ -1436,12 +1598,17 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                     kid = kv.id
                     if kid not in {"self", "cls"} and (
                         kid in self.fn_info.local_partials
+                        or kid in self._local_callable_aliases
                         or kid in self.module.imports
                         or kid not in self.fn_info.local_types
                     ):
                         arg_cands = self._resolve_call_candidates(kv)
                         if arg_cands:
                             arg_callables_list.append((-1, kw.arg, arg_cands))
+                elif isinstance(kv, ast.Lambda):
+                    lam_cands = self._extract_lambda_call_targets(kv)
+                    if lam_cands:
+                        arg_callables_list.append((-1, kw.arg, lam_cands))
                 elif isinstance(kv, ast.Attribute) or (
                     isinstance(kv, ast.Call) and self._extract_partial_targets(kv)
                 ):
@@ -1506,19 +1673,21 @@ class _FunctionBodyCollector(ast.NodeVisitor):
         return None
 
     def _resolve_call_candidates(self, func: ast.AST) -> tuple[str, ...]:
+        if isinstance(func, ast.Call):
+            partial_targets = self._extract_partial_targets(func)
+            if partial_targets:
+                return partial_targets
         candidates: list[str] = []
         raw = expr_to_dotted(func)
         if not raw:
-            if isinstance(func, ast.Call):
-                partial_targets = self._extract_partial_targets(func)
-                if partial_targets:
-                    return partial_targets
             return ()
 
         if isinstance(func, ast.Name):
             name = func.id
             if name in self.fn_info.local_partials:
                 candidates.extend(self.fn_info.local_partials[name])
+            if name in self._local_callable_aliases:
+                candidates.extend(self._local_callable_aliases[name])
             if name in self.module.imports:
                 candidates.append(self.module.imports[name])
             # Nested local function lookup
@@ -2778,11 +2947,12 @@ def _register_function(
     param_ids.discard("self")
     param_ids.discard("cls")
 
-    # Single-pass own-scope walk: detect direct yield, parameter calls, and nested functions.
+    # Single-pass own-scope walk: detect direct yield, parameter calls/forwards, and nested fns.
     has_yield = False
     may_invoke_param = False
+    local_param_aliases: set[str] = set()
     nested_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-    stack: list[ast.AST] = list(node.body)
+    stack: list[ast.AST] = list(reversed(node.body))
     while stack:
         current = stack.pop()
         if isinstance(current, _LEAF_AST_TYPES):
@@ -2801,21 +2971,29 @@ def _register_function(
                 and current.func.attr == "acquire"
             ):
                 mod.has_async_lock_usage = True
-        elif (
-            not may_invoke_param
-            and param_ids
-            and isinstance(current, ast.Call)
-            and isinstance(current.func, ast.Name)
-            and current.func.id in param_ids
-        ):
-            may_invoke_param = True
+        elif not is_async and param_ids:
+            if isinstance(current, ast.Assign) and isinstance(current.value, ast.Name):
+                if current.value.id in param_ids or current.value.id in local_param_aliases:
+                    for tgt in current.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_param_aliases.add(tgt.id)
+            elif not may_invoke_param and isinstance(current, ast.Call):
+                known_p = param_ids | local_param_aliases
+                if (isinstance(current.func, ast.Name) and current.func.id in known_p) or (
+                    any(isinstance(a, ast.Name) and a.id in known_p for a in current.args)
+                    or any(
+                        isinstance(kw.value, ast.Name) and kw.value.id in known_p
+                        for kw in current.keywords
+                    )
+                ):
+                    may_invoke_param = True
         for field_name in current._fields:
             val = getattr(current, field_name)
             if isinstance(val, ast.AST):
                 if not isinstance(val, _LEAF_AST_TYPES):
                     stack.append(val)
             elif isinstance(val, list):
-                for item in val:
+                for item in reversed(val):
                     if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES):
                         stack.append(item)
 
@@ -3053,8 +3231,30 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
             ),
             **({"param_names": list(fn.param_names)} if fn.param_names else {}),
             **(
+                {"kwonly_param_names": list(fn.kwonly_param_names)} if fn.kwonly_param_names else {}
+            ),
+            **(
                 {"invoked_param_names": list(fn.invoked_param_names)}
                 if fn.invoked_param_names
+                else {}
+            ),
+            **(
+                {
+                    "param_forwards": [
+                        [p_name, list(cands), pos_i, kw_n]
+                        for p_name, cands, pos_i, kw_n in fn.param_forwards
+                    ]
+                }
+                if fn.param_forwards
+                else {}
+            ),
+            **(
+                {
+                    "invoked_param_sites": {
+                        k: [v[0], v[1], v[2]] for k, v in fn.invoked_param_sites.items()
+                    }
+                }
+                if fn.invoked_param_sites
                 else {}
             ),
             "return_types": list(fn.return_types),
@@ -3279,7 +3479,21 @@ def _deserialize_cached_module(
                     for k, v in fdata.get("local_element_types", {}).items()
                 },
                 param_names=tuple(str(x) for x in fdata.get("param_names", ())),
+                kwonly_param_names=tuple(str(x) for x in fdata.get("kwonly_param_names", ())),
                 invoked_param_names=tuple(str(x) for x in fdata.get("invoked_param_names", ())),
+                param_forwards=tuple(
+                    (
+                        str(pf[0]),
+                        tuple(str(x) for x in pf[1]),
+                        int(pf[2]),
+                        str(pf[3]) if pf[3] is not None else None,
+                    )
+                    for pf in fdata.get("param_forwards", ())
+                ),
+                invoked_param_sites={
+                    str(k): (int(v[0]), int(v[1]), str(v[2]))
+                    for k, v in fdata.get("invoked_param_sites", {}).items()
+                },
                 return_types=tuple(str(x) for x in fdata["return_types"]),
                 param_depends={str(k): str(v) for k, v in fdata["param_depends"].items()},
                 local_partials={
@@ -3334,7 +3548,7 @@ def _deserialize_cached_module(
         index.classes[cls_qual] = cls_info
     for fn in functions:
         index.functions[fn.qualname] = fn
-        if fn.invoked_param_names:
+        if fn.invoked_param_names or fn.param_forwards:
             index._higher_order_fn_names.add(fn.name)
             if fn.name == "__call__" and fn.class_qualname is not None:
                 index._higher_order_fn_names.add(fn.class_qualname.rsplit(".", maxsplit=1)[-1])

@@ -50,6 +50,7 @@ from asyncvet.indexer import (
 )
 from asyncvet.models import Diagnostic, RawIntraDiagnostic
 from asyncvet.signatures import ASYNC_RESOURCE_CONSTRUCTORS, SYNC_LOCK_TYPES
+from asyncvet.v1_rules import collect_v1_raw_diagnostics, has_v1_rule_hints
 
 PARALLEL_MIN_FILES: int = 48
 DEFAULT_MAX_WORKERS: int = 8
@@ -737,6 +738,23 @@ def _collect_module_intra_diagnostics(
                     index,
                     mod.rel_posix,
                     hints=(may_av020, may_av021, may_av022),
+                )
+            )
+        v1_hints = has_v1_rule_hints(
+            fn_node,
+            mod=mod,
+            scope_nodes=scope_nodes,
+        )
+        if any(v1_hints):
+            raw_intra.extend(
+                collect_v1_raw_diagnostics(
+                    fn_node,
+                    fn,
+                    _get_cfg,
+                    mod,
+                    index,
+                    mod.rel_posix,
+                    hints=v1_hints,
                 )
             )
         for hook in extra_intra_hooks:

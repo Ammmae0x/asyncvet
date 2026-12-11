@@ -2,7 +2,7 @@
   "name": "asyncvet",
   "displayName": "AsyncVet \u2014 Async Python Static Analyzer & Call Graph",
   "description": "Zero-dependency inter-procedural async Python static analysis, blocking call-graph visualization, inlay hints, rule explanations, and safe auto-fixes powered by asyncvet.",
-  "version": "0.6.0",
+  "version": "1.0.0",
   "publisher": "ammmae0x",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -71,6 +71,26 @@
       {
         "command": "asyncvet.safeFixCurrentFile",
         "title": "Apply Safe Fixes to Current File",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.runAudit",
+        "title": "Run Architecture Audit Scorecard",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.auditSuppressions",
+        "title": "Audit Inline Suppressions",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.exportHtmlReport",
+        "title": "Export Interactive HTML Report",
+        "category": "AsyncVet"
+      },
+      {
+        "command": "asyncvet.createBaseline",
+        "title": "Create / Update Baseline File",
         "category": "AsyncVet"
       },
       {
@@ -143,6 +163,11 @@
           "type": "boolean",
           "default": false,
           "description": "Automatically apply strictly safe `asyncvet fix` edits when saving Python files."
+        },
+        "asyncvet.warnUnusedIgnores": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report stale `# asyncvet: ignore[...]` comments and dim them with Unnecessary tags."
         }
       }
     }

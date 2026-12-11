@@ -8,10 +8,13 @@ asyncvet lsp
 python -m asyncvet lsp
 ```
 
-Once configured, your editor maintains a persistent in-memory `ProjectIndex` across edits and displays inline squiggles for `AV001`–`AV013` and `AV015`–`AV016` with sub-second incremental latency as you type (`didOpen` / `didChange` re-parses only the edited buffer, `~1.5 ms` median on a 180-file workspace), along with reverse-call-graph transitive caller updates and `relatedInformation` links pointing to synchronous helpers on save (`didSave`).
+Once configured, your editor maintains a persistent in-memory `ProjectIndex` across edits and displays inline squiggles for all 30 built-in rules (`AV001`–`AV013` and `AV015`–`AV031`) with sub-second incremental latency as you type (`didOpen` / `didChange` re-parses only the edited buffer, `~1.5 ms` median on a 180-file workspace), along with reverse-call-graph transitive caller updates and `relatedInformation` links pointing to synchronous helpers on save (`didSave`).
 
 In addition to push diagnostics, `asyncvet lsp` exposes interactive IDE capabilities:
 
+- **`textDocument/documentSymbol` (`documentSymbolProvider`)**: Returns a hierarchical outline distinguishing `[async]` / `[async · blocking risk]` entrypoints from `[sync]` / `[sync · blocking]` helpers inside classes and modules.
+- **`workspace/symbol` (`workspaceSymbolProvider`)**: Fast workspace-wide search across all classes and functions indexed in `ProjectIndex`.
+- **`DiagnosticTag.Unnecessary`**: When `initializationOptions.warnUnusedIgnores` is `true` (or `asyncvet.warnUnusedIgnores` in VS Code), stale `# asyncvet: ignore[...]` comments carry `tags: [1]` so editors dim dead suppressions automatically.
 - **`textDocument/hover` (`hoverProvider`)**: Displays call signatures, `async`/`sync` callee classification, multi-hop blocking chains, or rule summaries + documentation links at the cursor position.
 - **`textDocument/inlayHint` (`inlayHintProvider`)**: Shows inline blocking-hop hints (`/* ⚠ blocks via ... */`) on `AV002`/`AV004` calls and `/* ✓ offloaded */` hints on thread-offloaded calls (`asyncio.to_thread`, `run_in_executor`, `run_in_threadpool`, `sync_to_async`, or `offload-functions`). Disable offloaded hints via `initializationOptions: { "inlayHints": { "offloaded": false } }`.
 - **`workspace/executeCommand` (`executeCommandProvider`)**: Executes `asyncvet.blockingGraph` (optionally scoped to a URI argument) and returns a Mermaid flowchart of the detected blocking call chains.
@@ -95,11 +98,11 @@ language-servers = ["ty", "ruff", "asyncvet"]
 
 ### Official VS Code Extension (`editors/vscode/`)
 
-Install or develop the official **AsyncVet VS Code extension** from [`editors/vscode/`](../editors/vscode/) ([documentation](../editors/vscode/README.md)):
+Install or develop the official **AsyncVet VS Code extension** (`v1.0.0`, Marketplace `ammmae0x.asyncvet`) from [`editors/vscode/`](../editors/vscode/) ([documentation](../editors/vscode/README.md)):
 
-- Live `asyncvet lsp` diagnostics, hover call chains, and `offloaded` inlay hints
+- Live `asyncvet lsp` diagnostics, `documentSymbol` outlines, `workspace/symbol` search, `Call Hierarchy`, hover call chains, `offloaded` inlay hints, and `asyncvet.warnUnusedIgnores` dimming
 - Offline interactive **Blocking Call Graph** Webview panel (`AsyncVet: Show Blocking Call Graph`)
-- Interactive **Rule Explainer**, **Environment Doctor**, and **Safe Auto-Fix** commands (`AsyncVet: Explain Rule`, `AsyncVet: Run Doctor`, `AsyncVet: Safe Fix Current File`)
+- Command Palette actions: **Run Architecture Audit Scorecard**, **Audit Inline Suppressions**, **Export Interactive HTML Report**, **Create / Update Baseline File**, **Explain Rule**, **Run Doctor**, and **Apply Safe Fixes to Current File**
 - Workspace virtualenv (`.venv`, `venv`, `.conda`), `PATH`, and `uvx` automatic executable discovery (`asyncvet.executablePath`)
 
 ### Task Integration (Zero Extensions Required)

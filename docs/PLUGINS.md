@@ -49,11 +49,12 @@ suggestion = "Use `internal_sdk.async_fetch` or offload via `await asyncio.to_th
 import internal_sdk as sdk
 from internal_sdk import sync_fetch as sf
 
+
 async def handle_request() -> None:
-    sf()                       # matches internal_sdk.sync_fetch
-    sdk.sync_fetch()           # matches internal_sdk.sync_fetch
+    sf()  # matches internal_sdk.sync_fetch
+    sdk.sync_fetch()  # matches internal_sdk.sync_fetch
     client = sdk.BlockingClient()
-    client.query("SELECT 1")   # matches internal_sdk.BlockingClient.query
+    client.query("SELECT 1")  # matches internal_sdk.BlockingClient.query
 ```
 
 Matching is boundary-aligned (`cand == pattern` or `cand.endswith(f".{pattern}")`), so unrelated names like `my_sync_fetch()` will not match `sync_fetch`.

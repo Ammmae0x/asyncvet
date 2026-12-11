@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
 import urllib.parse
 import urllib.request
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -30,7 +32,7 @@ from asyncvet.indexer import (
     save_module_to_cache,
     update_module_in_index,
 )
-from asyncvet.models import Diagnostic, Severity
+from asyncvet.models import Category, Diagnostic, Severity
 from asyncvet.rules import RULE_MAP
 from asyncvet.signatures import OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
 
@@ -281,6 +283,8 @@ def diagnostic_to_lsp(
                 }
             )
         payload["relatedInformation"] = related
+    if diag.rule_id == "unused-ignore":
+        payload["tags"] = [1]  # LSP DiagnosticTag.Unnecessary
     return payload
 
 
@@ -311,6 +315,7 @@ class AsyncVetLspServer:
         self._cancelled_ids: deque[Any] = deque(maxlen=_MAX_CANCELLED_IDS)
         self._inlay_offloaded = True
         self._code_lens_enabled = False
+        self._warn_unused_ignores = False
         self._shutdown_requested = False
         self._should_exit = False
         self._exit_code = 0
@@ -360,23 +365,13 @@ class AsyncVetLspServer:
         return self._index
 
     def _effective_config(self, *, use_cache: bool) -> AsyncVetConfig:
-        if self._config.use_cache == use_cache:
+        warn_unused = self._config.warn_unused_ignores or self._warn_unused_ignores
+        if self._config.use_cache == use_cache and self._config.warn_unused_ignores == warn_unused:
             return self._config
-        return AsyncVetConfig(
-            include=self._config.include,
-            exclude=self._config.exclude,
-            select=self._config.select,
-            ignore=self._config.ignore,
-            per_file_ignores=self._config.per_file_ignores,
-            max_depth=self._config.max_depth,
-            fail_on=self._config.fail_on,
-            extra_blocking_calls=self._config.extra_blocking_calls,
-            safe_calls=self._config.safe_calls,
-            offload_functions=self._config.offload_functions,
-            offload_wrappers=self._config.offload_wrappers,
-            max_file_size_bytes=self._config.max_file_size_bytes,
-            cache_dir=self._config.cache_dir,
+        return replace(
+            self._config,
             use_cache=use_cache,
+            warn_unused_ignores=warn_unused,
         )
 
     def _is_within_root(self, file_path: Path) -> bool:
@@ -398,7 +393,8 @@ class AsyncVetLspServer:
         *,
         clear_missing: bool = False,
     ) -> None:
-        diags = analyze_index(index, self._config, target_rel_paths=target_rels)
+        effective_cfg = self._effective_config(use_cache=self._config.use_cache)
+        diags = analyze_index(index, effective_cfg, target_rel_paths=target_rels)
         lines_by_path: dict[Path, tuple[str, ...]] = {
             mod.file.resolve(): mod.lines for mod in index.modules.values() if mod.lines
         }
@@ -850,6 +846,225 @@ class AsyncVetLspServer:
             )
         return lenses
 
+    def _source_for_uri(self, uri: str) -> str | None:
+        path = uri_to_path(uri)
+        if path is None or path.suffix != ".py":
+            return None
+        resolved = path.resolve()
+        if resolved in self._open_buffers:
+            return self._open_buffers[resolved]
+        if self._index is not None:
+            mod = self._find_module_for_resolved(self._index, resolved)
+            if mod is not None and mod.source:
+                return str(mod.source)
+        try:
+            return resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    @staticmethod
+    def _ast_node_ranges(
+        node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+        lines: list[str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        s_line = max(node.lineno - 1, 0)
+        e_line = max(s_line, (node.end_lineno or node.lineno) - 1)
+        s_text = lines[s_line] if s_line < len(lines) else ""
+        e_text = lines[e_line] if e_line < len(lines) else ""
+        s_char = _utf8_byte_offset_to_utf16(s_text, max(node.col_offset, 0))
+        if node.end_col_offset is not None:
+            e_char = _utf8_byte_offset_to_utf16(e_text, max(node.end_col_offset, 0))
+        else:
+            e_char = _utf8_byte_offset_to_utf16(e_text, len(e_text.encode("utf-8")))
+        if e_line == s_line and e_char < s_char:
+            e_char = s_char
+
+        full_range = {
+            "start": {"line": s_line, "character": s_char},
+            "end": {"line": e_line, "character": e_char},
+        }
+        name_idx = s_text.find(node.name, min(s_char, len(s_text)))
+        if name_idx >= 0:
+            sel_start = len(s_text[:name_idx].encode("utf-16-le")) // 2
+            sel_end = sel_start + len(node.name.encode("utf-16-le")) // 2
+            if e_line == s_line and sel_end > e_char:
+                sel_end = e_char
+            if sel_start < s_char:
+                sel_start = s_char
+            if sel_end < sel_start:
+                sel_end = sel_start
+            sel_range = {
+                "start": {"line": s_line, "character": sel_start},
+                "end": {"line": s_line, "character": sel_end},
+            }
+        else:
+            sel_range = full_range
+        return full_range, sel_range
+
+    def _handle_document_symbol(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        doc = params.get("textDocument")
+        if not isinstance(doc, dict) or not isinstance(doc.get("uri"), str):
+            return []
+        uri = doc["uri"]
+        source = self._source_for_uri(uri)
+        if source is None:
+            return []
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return []
+
+        lines = source.splitlines()
+        path = uri_to_path(uri)
+        resolved = path.resolve() if path is not None else None
+        index = self._index
+        mod = (
+            self._find_module_for_resolved(index, resolved)
+            if index is not None and resolved is not None
+            else None
+        )
+        fn_by_line: dict[int, FunctionInfo] = {}
+        if mod is not None:
+            for fn in mod.functions:
+                fn_by_line[fn.line] = fn
+
+        blocking_diags = [
+            d for d in self._raw_diags_by_uri.get(uri, []) if d.category is Category.BLOCKING_IO
+        ]
+        risk_qualnames = {d.enclosing_qualname for d in blocking_diags if d.enclosing_qualname}
+        risk_lines = {d.location.line for d in blocking_diags}
+        extra_blk = frozenset(self._config.extra_blocking_calls)
+        safe_calls = frozenset(self._config.safe_calls)
+
+        def build_symbols(
+            stmts: list[ast.stmt],
+            *,
+            in_class: bool,
+            prefix: str,
+        ) -> list[dict[str, Any]]:
+            symbols: list[dict[str, Any]] = []
+            for stmt in stmts:
+                if isinstance(stmt, ast.ClassDef):
+                    full_r, sel_r = self._ast_node_ranges(stmt, lines)
+                    qual = f"{prefix}.{stmt.name}" if prefix else stmt.name
+                    children = build_symbols(stmt.body, in_class=True, prefix=qual)
+                    symbols.append(
+                        {
+                            "name": stmt.name,
+                            "detail": "class",
+                            "kind": 5,
+                            "range": full_r,
+                            "selectionRange": sel_r,
+                            "children": children,
+                        }
+                    )
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    full_r, sel_r = self._ast_node_ranges(stmt, lines)
+                    fn_info = fn_by_line.get(stmt.lineno)
+                    fn_qual = (
+                        fn_info.qualname
+                        if fn_info is not None
+                        else (f"{prefix}.{stmt.name}" if prefix else stmt.name)
+                    )
+                    end_ln = stmt.end_lineno or stmt.lineno
+                    has_diag_risk = fn_qual in risk_qualnames or any(
+                        stmt.lineno <= ln <= end_ln for ln in risk_lines
+                    )
+                    if isinstance(stmt, ast.AsyncFunctionDef):
+                        detail = "[async · blocking risk]" if has_diag_risk else "[async]"
+                    else:
+                        has_sync_blocking = False
+                        if fn_info is not None:
+                            has_sync_blocking = any(
+                                resolve_blocking_signature(call, extra_blk, safe_calls) is not None
+                                for call in fn_info.calls
+                            )
+                        detail = "[sync · blocking]" if has_sync_blocking else "[sync]"
+
+                    children = build_symbols(stmt.body, in_class=False, prefix=fn_qual)
+                    entry: dict[str, Any] = {
+                        "name": stmt.name,
+                        "detail": detail,
+                        "kind": 6 if in_class else 12,
+                        "range": full_r,
+                        "selectionRange": sel_r,
+                    }
+                    if children:
+                        entry["children"] = children
+                    symbols.append(entry)
+            return symbols
+
+        mod_prefix = str(mod.module_name) if mod is not None else ""
+        return build_symbols(tree.body, in_class=False, prefix=mod_prefix)
+
+    def _handle_workspace_symbol(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_query = params.get("query")
+        query = raw_query.strip().lower() if isinstance(raw_query, str) else ""
+        index = self._ensure_index()
+        hits: list[tuple[tuple[str, int, str], dict[str, Any]]] = []
+        for mod in index.modules.values():
+            uri = path_to_uri(mod.file)
+            for cls in mod.classes.values():
+                if query and query not in cls.name.lower() and query not in cls.qualname.lower():
+                    continue
+                if cls._raw_node is not None:
+                    line_no = max(cls._raw_node.lineno - 1, 0)
+                    byte_col = max(cls._raw_node.col_offset, 0)
+                else:
+                    line_no = 0
+                    prefix = f"class {cls.name}"
+                    for idx, text in enumerate(mod.lines):
+                        if text.lstrip().startswith(prefix):
+                            line_no = idx
+                            break
+                    byte_col = 0
+                line_text = mod.lines[line_no] if line_no < len(mod.lines) else ""
+                start_char = _utf8_byte_offset_to_utf16(line_text, byte_col)
+                end_char = start_char + len(cls.name.encode("utf-16-le")) // 2
+                hits.append(
+                    (
+                        (mod.rel_posix, line_no, cls.qualname),
+                        {
+                            "name": cls.name,
+                            "kind": 5,
+                            "containerName": cls.module_name,
+                            "location": {
+                                "uri": uri,
+                                "range": {
+                                    "start": {"line": line_no, "character": start_char},
+                                    "end": {"line": line_no, "character": end_char},
+                                },
+                            },
+                        },
+                    )
+                )
+            for fn in mod.functions:
+                if query and query not in fn.name.lower() and query not in fn.qualname.lower():
+                    continue
+                line_no = max(fn.line - 1, 0)
+                line_text = mod.lines[line_no] if line_no < len(mod.lines) else ""
+                start_char = _utf8_byte_offset_to_utf16(line_text, max(fn.col - 1, 0))
+                end_char = start_char + len(fn.name.encode("utf-16-le")) // 2
+                hits.append(
+                    (
+                        (fn.rel_posix, line_no, fn.qualname),
+                        {
+                            "name": fn.name,
+                            "kind": 6 if fn.class_qualname else 12,
+                            "containerName": fn.class_qualname or fn.module_name,
+                            "location": {
+                                "uri": uri,
+                                "range": {
+                                    "start": {"line": line_no, "character": start_char},
+                                    "end": {"line": line_no, "character": end_char},
+                                },
+                            },
+                        },
+                    )
+                )
+        hits.sort(key=lambda item: item[0])
+        return [item[1] for item in hits[:250]]
+
     def _handle_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
         req_id = msg.get("id")
@@ -892,6 +1107,7 @@ class AsyncVetLspServer:
                 self._root = root_path.resolve()
             init_opts = params.get("initializationOptions")
             self._code_lens_enabled = False
+            self._warn_unused_ignores = False
             if isinstance(init_opts, dict):
                 ih_opts = init_opts.get("inlayHints")
                 if isinstance(ih_opts, dict) and ih_opts.get("offloaded") is False:
@@ -899,6 +1115,8 @@ class AsyncVetLspServer:
                 cl_opts = init_opts.get("codeLens")
                 if isinstance(cl_opts, dict) and cl_opts.get("enabled") is True:
                     self._code_lens_enabled = True
+                if isinstance(init_opts.get("warnUnusedIgnores"), bool):
+                    self._warn_unused_ignores = init_opts["warnUnusedIgnores"]
             self._load_workspace_config()
             self._index = None
             self._raw_diags_by_uri.clear()
@@ -913,6 +1131,8 @@ class AsyncVetLspServer:
                         },
                         "hoverProvider": True,
                         "inlayHintProvider": True,
+                        "documentSymbolProvider": True,
+                        "workspaceSymbolProvider": True,
                         "callHierarchyProvider": True,
                         "codeLensProvider": {"resolveProvider": False},
                         "executeCommandProvider": {
@@ -952,6 +1172,16 @@ class AsyncVetLspServer:
         if method == "textDocument/codeLens":
             if has_id:
                 self._send_response(req_id, self._handle_code_lens(params))
+            return
+
+        if method == "textDocument/documentSymbol":
+            if has_id:
+                self._send_response(req_id, self._handle_document_symbol(params))
+            return
+
+        if method == "workspace/symbol":
+            if has_id:
+                self._send_response(req_id, self._handle_workspace_symbol(params))
             return
 
         if method == "workspace/executeCommand":

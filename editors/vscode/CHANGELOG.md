@@ -4,6 +4,15 @@ All notable changes to the `asyncvet` VS Code extension are documented in this f
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this extension adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-11
+
+### Added
+
+- **Document & Workspace Symbols**: Added `textDocument/documentSymbol` hierarchical outlines (marking `[async]` / `[async · blocking risk]` and `[sync]` / `[sync · blocking]`) and `workspace/symbol` workspace-wide search across indexed classes and functions.
+- **Unused Suppression Dimming**: Added `asyncvet.warnUnusedIgnores` (forwarded in LSP `initializationOptions`) to mark stale `# asyncvet: ignore[...]` comments with `DiagnosticTag.Unnecessary`.
+- **Architecture, Suppressions, HTML Dashboard & Baseline Commands**: Added `AsyncVet: Run Architecture Audit Scorecard`, `AsyncVet: Audit Inline Suppressions`, `AsyncVet: Export Interactive HTML Report`, and `AsyncVet: Create / Update Baseline File` in the Command Palette and Quick Actions menu.
+- **Full `v1.0.0` Rule Catalog**: Updated built-in rule metadata for all 30 active static rules (`AV001`–`AV013`, `AV015`–`AV031`; `AV014` remains reserved).
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

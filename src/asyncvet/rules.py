@@ -1,4 +1,4 @@
-"""Static rule registry (`AV001`-`AV013`, `AV015`-`AV022`) and rule lookup helpers."""
+"""Static rule registry (`AV001`-`AV013`, `AV015`-`AV031`) and rule lookup helpers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from asyncvet.concurrency_rules import V060_RULE_SPECS
 from asyncvet.dataflow import V050_RULE_SPECS
 from asyncvet.lock_and_fanout_rules import V070_RULE_SPECS
 from asyncvet.models import Category, RuleSpec, Severity
+from asyncvet.stability import resolve_rule_id
+from asyncvet.v1_rules import V1_RULE_SPECS
 
 RULES: tuple[RuleSpec, ...] = (
     RuleSpec(
@@ -402,11 +404,12 @@ RULES: tuple[RuleSpec, ...] = (
     *V050_RULE_SPECS,
     *V060_RULE_SPECS,
     *V070_RULE_SPECS,
+    *V1_RULE_SPECS,
 )
 
 RULE_MAP: dict[str, RuleSpec] = {rule.id: rule for rule in RULES}
 
 
 def get_rule(rule_id: str) -> RuleSpec | None:
-    """Return the `RuleSpec` for *rule_id* (case-insensitive) or None."""
-    return RULE_MAP.get(rule_id.upper())
+    """Return the `RuleSpec` for *rule_id* (or alias, case-insensitive) or None."""
+    return RULE_MAP.get(resolve_rule_id(rule_id))

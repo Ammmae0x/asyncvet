@@ -3,11 +3,17 @@ import * as vscode from "vscode";
 import {
   CliExecutionError,
   extractRuleIdsFromText,
+  formatAuditMarkdown,
   formatDoctorReport,
   formatExplainMarkdown,
+  formatSuppressionAuditReport,
+  runAudit,
+  runCreateBaseline,
   runDoctor,
   runExplain,
+  runExportHtmlReport,
   runSafeFix,
+  runSuppressionsAudit,
   validateRuleId,
 } from "./cliRunner";
 import type { ResolvedExecutable } from "./types";
@@ -43,6 +49,18 @@ const BUILTIN_RULES: readonly BuiltinRuleChoice[] = [
   { id: "AV017", name: "unclosed-async-resource" },
   { id: "AV018", name: "shared-state-race-across-await" },
   { id: "AV019", name: "unclosed-async-generator" },
+  { id: "AV020", name: "fire-and-forget-task" },
+  { id: "AV021", name: "sync-context-manager-in-async" },
+  { id: "AV022", name: "async-lock-reentrant-deadlock" },
+  { id: "AV023", name: "unbounded-concurrency-gather" },
+  { id: "AV024", name: "async-lock-order-inversion" },
+  { id: "AV025", name: "cancelled-task-not-awaited" },
+  { id: "AV026", name: "asyncio-run-in-async" },
+  { id: "AV027", name: "busy-wait-sleep-zero-loop" },
+  { id: "AV028", name: "shield-raw-coroutine" },
+  { id: "AV029", name: "swallowed-cancelled-error" },
+  { id: "AV030", name: "shared-global-mutation-across-await" },
+  { id: "AV031", name: "unbounded-async-queue" },
 ];
 
 const CUSTOM_RULE_SENTINEL = "__custom__";
@@ -284,6 +302,102 @@ async function handleSafeFixCurrentFile(deps: CommandDeps): Promise<void> {
   }
 }
 
+async function handleRunAudit(deps: CommandDeps): Promise<void> {
+  const folder = getActiveWorkspaceFolder();
+  const targetDir = folder?.uri.fsPath;
+  if (!targetDir) {
+    void vscode.window.showInformationMessage("Open a workspace folder to run AsyncVet Audit.");
+    return;
+  }
+  const executable = await deps.resolveExec(folder);
+  if (!executable) {
+    return;
+  }
+  const payload = await runAudit(executable, targetDir, targetDir);
+  const doc = await vscode.workspace.openTextDocument({
+    content: formatAuditMarkdown(payload),
+    language: "markdown",
+  });
+  await vscode.window.showTextDocument(doc, { preview: true });
+  void vscode.window.showInformationMessage(
+    `AsyncVet Architecture Score: ${payload.score}/100 (Grade ${payload.grade}).`,
+  );
+}
+
+async function handleAuditSuppressions(deps: CommandDeps): Promise<void> {
+  const folder = getActiveWorkspaceFolder();
+  const targetDir = folder?.uri.fsPath;
+  if (!targetDir) {
+    void vscode.window.showInformationMessage(
+      "Open a workspace folder to audit inline suppressions.",
+    );
+    return;
+  }
+  const executable = await deps.resolveExec(folder);
+  if (!executable) {
+    return;
+  }
+  const payload = await runSuppressionsAudit(executable, targetDir, targetDir);
+  deps.outputChannel.appendLine("");
+  deps.outputChannel.appendLine(formatSuppressionAuditReport(payload));
+  deps.outputChannel.show(true);
+  void vscode.window.showInformationMessage(
+    `AsyncVet Suppressions: ${payload.total} total (${payload.unused} unused, ${payload.unexplained} unexplained).`,
+  );
+}
+
+async function handleExportHtmlReport(deps: CommandDeps): Promise<void> {
+  const folder = getActiveWorkspaceFolder();
+  const targetDir = folder?.uri.fsPath;
+  if (!targetDir) {
+    void vscode.window.showInformationMessage(
+      "Open a workspace folder to export an AsyncVet HTML report.",
+    );
+    return;
+  }
+  const executable = await deps.resolveExec(folder);
+  if (!executable) {
+    return;
+  }
+  const outputPath = path.join(targetDir, "asyncvet-report.html");
+  await runExportHtmlReport(executable, targetDir, outputPath, targetDir);
+  const openChoice = "Open in Browser";
+  void vscode.env.openExternal(vscode.Uri.file(outputPath));
+  const picked = await vscode.window.showInformationMessage(
+    `AsyncVet HTML dashboard exported to ${outputPath}.`,
+    openChoice,
+  );
+  if (picked === openChoice) {
+    await vscode.env.openExternal(vscode.Uri.file(outputPath));
+  }
+}
+
+async function handleCreateBaseline(deps: CommandDeps): Promise<void> {
+  const folder = getActiveWorkspaceFolder();
+  const targetDir = folder?.uri.fsPath;
+  if (!targetDir) {
+    void vscode.window.showInformationMessage(
+      "Open a workspace folder to create an AsyncVet baseline file.",
+    );
+    return;
+  }
+  const executable = await deps.resolveExec(folder);
+  if (!executable) {
+    return;
+  }
+  const outputPath = path.join(targetDir, ".asyncvet-baseline.json");
+  const result = await runCreateBaseline(executable, targetDir, outputPath, targetDir);
+  deps.outputChannel.appendLine(`[asyncvet] ${result.summary}`);
+  const picked = await vscode.window.showInformationMessage(
+    result.summary,
+    "Open Baseline File",
+  );
+  if (picked === "Open Baseline File") {
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(outputPath));
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+}
+
 async function handleShowQuickActions(): Promise<void> {
   interface ActionItem extends vscode.QuickPickItem {
     commandId: string;
@@ -304,6 +418,26 @@ async function handleShowQuickActions(): Promise<void> {
       label: "$(wrench) Apply Safe Fixes to Current File",
       description: "Run semantics-safe auto-fixes only",
       commandId: "asyncvet.safeFixCurrentFile",
+    },
+    {
+      label: "$(checklist) Run Architecture Audit Scorecard",
+      description: "Score async readiness, refactor ROI, and module risk",
+      commandId: "asyncvet.runAudit",
+    },
+    {
+      label: "$(comment-discussion) Audit Inline Suppressions",
+      description: "Report unused or unexplained asyncvet: ignore comments",
+      commandId: "asyncvet.auditSuppressions",
+    },
+    {
+      label: "$(globe) Export Interactive HTML Report",
+      description: "Generate self-contained HTML dashboard and open it",
+      commandId: "asyncvet.exportHtmlReport",
+    },
+    {
+      label: "$(shield) Create / Update Baseline File",
+      description: "Write line-resilient .asyncvet-baseline.json ratchet",
+      commandId: "asyncvet.createBaseline",
     },
     {
       label: "$(pulse) Run Doctor (Environment Check)",
@@ -355,6 +489,16 @@ export function registerAsyncVetCommands(
   register("asyncvet.runDoctor", "Run Doctor", () => handleRunDoctor(deps));
   register("asyncvet.safeFixCurrentFile", "Safe Fix Current File", () =>
     handleSafeFixCurrentFile(deps),
+  );
+  register("asyncvet.runAudit", "Run Architecture Audit Scorecard", () => handleRunAudit(deps));
+  register("asyncvet.auditSuppressions", "Audit Inline Suppressions", () =>
+    handleAuditSuppressions(deps),
+  );
+  register("asyncvet.exportHtmlReport", "Export Interactive HTML Report", () =>
+    handleExportHtmlReport(deps),
+  );
+  register("asyncvet.createBaseline", "Create / Update Baseline File", () =>
+    handleCreateBaseline(deps),
   );
   register("asyncvet.showOutput", "Show Output", () => {
     deps.outputChannel.show(true);

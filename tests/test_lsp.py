@@ -942,3 +942,119 @@ def test_lsp_call_hierarchy_works_with_warm_disk_cache(tmp_path: Path) -> None:
     assert prepared[0]["name"] == "fetch_sync"
     incoming = responses[3]["result"]
     assert [entry["name"] for entry in incoming] == ["endpoint"]
+
+
+def test_lsp_document_symbol_workspace_symbol_and_unnecessary_tag(tmp_path: Path) -> None:
+    from asyncvet.lsp import AsyncVetLspServer, path_to_uri
+
+    svc = tmp_path / "service.py"
+    svc.write_text(
+        "import time\n\n"
+        "class Worker:\n"
+        "    async def run(self) -> None:\n"
+        "        fetch_sync()\n\n"
+        "def fetch_sync() -> None:\n"
+        "    time.sleep(0.1)\n\n"
+        "async def clean_entry() -> None:\n"
+        "    x = 1  # asyncvet: ignore[AV999] -- stale ignore\n",
+        encoding="utf-8",
+    )
+    uri = path_to_uri(svc)
+    text = svc.read_text(encoding="utf-8")
+    messages = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "rootUri": path_to_uri(tmp_path),
+                "initializationOptions": {"warnUnusedIgnores": True},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": text}
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentSymbol",
+            "params": {"textDocument": {"uri": uri}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "workspace/symbol",
+            "params": {"query": "Worker"},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "workspace/symbol",
+            "params": {"query": "fetch"},
+        },
+        {"jsonrpc": "2.0", "id": 5, "method": "shutdown"},
+        {"jsonrpc": "2.0", "method": "exit"},
+    ]
+    inbound = io.BytesIO()
+    for msg in messages:
+        inbound.write(_encode_lsp(msg))
+    inbound.seek(0)
+    outbound = io.BytesIO()
+    server = AsyncVetLspServer(in_stream=inbound, out_stream=outbound, err_stream=io.StringIO())
+    assert server.serve() == 0
+
+    outbound.seek(0)
+    responses: dict[int, dict[str, Any]] = {}
+    notifications: list[dict[str, Any]] = []
+    while True:
+        try:
+            msg = _read_lsp_from_pipe(outbound)
+        except Exception:
+            break
+        if msg.get("id") is not None:
+            responses[int(msg["id"])] = msg
+        else:
+            notifications.append(msg)
+
+    caps = responses[1]["result"]["capabilities"]
+    assert caps["documentSymbolProvider"] is True
+    assert caps["workspaceSymbolProvider"] is True
+    assert "codeActionProvider" not in caps
+
+    # Unnecessary tag [1] on unused-ignore diagnostic when warnUnusedIgnores=True
+    published = [n for n in notifications if n.get("method") == "textDocument/publishDiagnostics"]
+    assert published
+    diags = published[-1]["params"]["diagnostics"]
+    unused_diags = [d for d in diags if d.get("code") == "unused-ignore"]
+    assert len(unused_diags) == 1
+    assert unused_diags[0].get("tags") == [1]
+
+    # Hierarchical documentSymbol outline
+    doc_syms = responses[2]["result"]
+    assert [s["name"] for s in doc_syms] == ["Worker", "fetch_sync", "clean_entry"]
+    worker_sym = doc_syms[0]
+    assert worker_sym["kind"] == 5  # Class
+    assert len(worker_sym["children"]) == 1
+    run_sym = worker_sym["children"][0]
+    assert run_sym["name"] == "run"
+    assert run_sym["kind"] == 6  # Method
+    assert "[async" in run_sym["detail"]
+    assert "blocking" in run_sym["detail"]
+
+    fetch_sym = doc_syms[1]
+    assert fetch_sym["kind"] == 12  # Function
+    assert "[sync" in fetch_sym["detail"]
+
+    clean_sym = doc_syms[2]
+    assert clean_sym["detail"] == "[async]"
+
+    # workspace/symbol finds classes and functions across ProjectIndex
+    worker_hits = responses[3]["result"]
+    assert any(hit["name"] == "Worker" and hit["kind"] == 5 for hit in worker_hits)
+    fetch_hits = responses[4]["result"]
+    assert any(hit["name"] == "fetch_sync" and hit["kind"] == 12 for hit in fetch_hits)

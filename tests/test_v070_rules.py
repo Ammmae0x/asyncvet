@@ -63,7 +63,7 @@ def test_v070_rule_metadata_and_registry() -> None:
     assert get_rule("AV023") is not None
     assert get_rule("AV024") is not None
     assert get_rule("AV025") is not None
-    assert len(RULES) == 24
+    assert len(RULES) == 30
     assert "AV014" not in {spec.id for spec in RULES}
     assert get_rule("AV024").severity is Severity.ERROR
     assert get_rule("AV023").severity is Severity.WARNING
@@ -71,7 +71,7 @@ def test_v070_rule_metadata_and_registry() -> None:
 
 
 def test_cache_schema_bumped_for_v070() -> None:
-    assert CACHE_SCHEMA_VERSION == "2.8"
+    assert CACHE_SCHEMA_VERSION == "2.9"
 
 
 def test_lazy_hints_and_module_scan(tmp_path: Path) -> None:

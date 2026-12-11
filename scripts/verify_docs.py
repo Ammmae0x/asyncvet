@@ -9,6 +9,7 @@ from pathlib import Path
 
 from asyncvet import __version__
 from asyncvet.rules import RULES
+from asyncvet.stability import RULE_STABILITY
 
 REQUIRED_FILES: tuple[str, ...] = (
     "README.md",
@@ -24,7 +25,13 @@ REQUIRED_FILES: tuple[str, ...] = (
     "src/asyncvet/cfg.py",
     "src/asyncvet/concurrency_rules.py",
     "src/asyncvet/lock_and_fanout_rules.py",
+    "src/asyncvet/stability.py",
+    "src/asyncvet/taint_flow.py",
+    "src/asyncvet/v1_rules.py",
     "src/asyncvet/audit.py",
+    "src/asyncvet/baseline.py",
+    "src/asyncvet/exporters.py",
+    "src/asyncvet/html_report.py",
     "src/asyncvet/suppressions.py",
     "src/asyncvet/dataflow.py",
     "src/asyncvet/fix_recipes.py",
@@ -68,6 +75,14 @@ REQUIRED_FILES: tuple[str, ...] = (
     "docs/rules/AV023.md",
     "docs/rules/AV024.md",
     "docs/rules/AV025.md",
+    "docs/rules/AV026.md",
+    "docs/rules/AV027.md",
+    "docs/rules/AV028.md",
+    "docs/rules/AV029.md",
+    "docs/rules/AV030.md",
+    "docs/rules/AV031.md",
+    "docs/MIGRATION_V1.md",
+    "docs/STABILITY.md",
     "docs/REAL_WORLD_VALIDATION.md",
     "docs/RELEASING.md",
     "docs/GOOD_FIRST_ISSUES.md",
@@ -106,6 +121,7 @@ def main() -> int:
     # 3. Rule documentation parity across README.md and docs/API_REFERENCE.md
     readme = (root / "README.md").read_text(encoding="utf-8")
     api_ref = (root / "docs/API_REFERENCE.md").read_text(encoding="utf-8")
+    stability_doc = (root / "docs/STABILITY.md").read_text(encoding="utf-8")
     for subcmd in (
         "check",
         "compare",
@@ -129,6 +145,10 @@ def main() -> int:
             errors.append(f"Rule {rule.id} missing from README.md")
         if rule.id not in api_ref:
             errors.append(f"Rule {rule.id} missing from docs/API_REFERENCE.md")
+        if rule.id not in stability_doc:
+            errors.append(f"Rule {rule.id} missing from docs/STABILITY.md")
+        if rule.id not in RULE_STABILITY:
+            errors.append(f"Rule {rule.id} missing from RULE_STABILITY")
 
     # 4. Pre-commit hook definition parity with console entry points
     hooks_text = (root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8")

@@ -98,6 +98,7 @@ export class AsyncVetLspManager implements vscode.Disposable {
         codeLens: {
           enabled: settings.codeLensEnabled,
         },
+        warnUnusedIgnores: settings.warnUnusedIgnores,
       },
       errorHandler: this.createBoundedErrorHandler(),
     };

@@ -65,6 +65,14 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
         ),
         ("tornado (pkg)", corpus_root / "tornado" / "tornado", corpus_root / "tornado"),
         ("channels (pkg)", corpus_root / "channels" / "channels", corpus_root / "channels"),
+        (
+            "python-telegram-bot (pkg)",
+            corpus_root / "python-telegram-bot" / "src" / "telegram"
+            if (corpus_root / "python-telegram-bot" / "src" / "telegram").is_dir()
+            else corpus_root / "python-telegram-bot" / "telegram",
+            corpus_root / "python-telegram-bot",
+        ),
+        ("databases (pkg)", corpus_root / "databases" / "databases", corpus_root / "databases"),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
 
@@ -210,7 +218,7 @@ def main() -> int:
         "--corpus-dir",
         type=Path,
         default=None,
-        help="Directory holding shallow clones of the 18 validation repositories.",
+        help="Directory holding shallow clones of the 20 validation repositories.",
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--no-parallel", action="store_true")

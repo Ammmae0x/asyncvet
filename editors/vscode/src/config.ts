@@ -47,5 +47,6 @@ export function readAsyncVetSettings(folder?: vscode.WorkspaceFolder): AsyncVetS
     traceServer: parseTraceServer(cfg.get<unknown>("trace.server", "off")),
     debugLsp: readBoolean(cfg, "debugLsp", false),
     autoFixOnSave: readBoolean(cfg, "autoFixOnSave", false),
+    warnUnusedIgnores: readBoolean(cfg, "warnUnusedIgnores", false),
   };
 }
