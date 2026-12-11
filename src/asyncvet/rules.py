@@ -322,6 +322,35 @@ RULES: tuple[RuleSpec, ...] = (
         ),
     ),
     RuleSpec(
+        id="AV014",
+        name="unbounded-task-loop-fanout",
+        severity=Severity.WARNING,
+        category=Category.CONCURRENCY,
+        summary="Dynamic loop spawns unbounded concurrent tasks without a semaphore or limiter.",
+        explanation=(
+            "Calling `TaskGroup.create_task()`, `create_task()`, or `start_soon()` inside an "
+            "unbounded `for` or `async for` loop without a concurrency bound (`asyncio.Semaphore`, "
+            "`anyio.CapacityLimiter`, or fixed batch draining) launches all iterations "
+            "concurrently, risking memory exhaustion, FD depletion, and downstream overload."
+        ),
+        bad_example=(
+            "async def process_all(items: list[str]) -> None:\n"
+            "    async with asyncio.TaskGroup() as tg:\n"
+            "        for item in items:\n"
+            "            tg.create_task(handle(item))"
+        ),
+        good_example=(
+            "async def process_all(items: list[str]) -> None:\n"
+            "    sem = asyncio.Semaphore(16)\n"
+            "    async def bounded(item: str) -> None:\n"
+            "        async with sem:\n"
+            "            await handle(item)\n"
+            "    async with asyncio.TaskGroup() as tg:\n"
+            "        for item in items:\n"
+            "            tg.create_task(bounded(item))"
+        ),
+    ),
+    RuleSpec(
         id="AV015",
         name="unawaited-coroutine",
         severity=Severity.ERROR,

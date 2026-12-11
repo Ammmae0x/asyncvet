@@ -76,6 +76,7 @@ class AsyncVetConfig:
     enable_plugins: bool = False
     warn_unused_ignores: bool = False
     baseline: str | None = None
+    cancellation_boundaries: tuple[str, ...] = ()
 
     def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
         """Return True if *rule_id* is active for *rel_posix_path*."""
@@ -297,6 +298,8 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "warn-unused-ignores",
         "warn_unused_ignores",
         "baseline",
+        "cancellation-boundaries",
+        "cancellation_boundaries",
     }
 )
 
@@ -400,6 +403,14 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
     if baseline_raw is not None and (not isinstance(baseline_raw, str) or not baseline_raw.strip()):
         raise ConfigError("'baseline' must be a non-empty string path.")
     baseline = baseline_raw.strip() if isinstance(baseline_raw, str) else None
+    if "cancellation-boundaries" in raw and "cancellation_boundaries" in raw:
+        raise ConfigError(
+            "Specify only one of 'cancellation-boundaries' or 'cancellation_boundaries'."
+        )
+    cancellation_boundaries = _as_str_tuple(
+        raw.get("cancellation-boundaries", raw.get("cancellation_boundaries")),
+        "cancellation-boundaries",
+    )
 
     return AsyncVetConfig(
         include=_as_str_tuple(raw.get("include"), "include"),
@@ -420,6 +431,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> AsyncVetConfig:
         enable_plugins=enable_plugins,
         warn_unused_ignores=warn_unused_ignores,
         baseline=baseline,
+        cancellation_boundaries=cancellation_boundaries,
     )
 
 

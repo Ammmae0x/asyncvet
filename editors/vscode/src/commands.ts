@@ -44,6 +44,7 @@ const BUILTIN_RULES: readonly BuiltinRuleChoice[] = [
   { id: "AV011", name: "unawaited-coroutine-call" },
   { id: "AV012", name: "blocking-iterator-in-async" },
   { id: "AV013", name: "sync-lock-held-across-await" },
+  { id: "AV014", name: "unbounded-task-loop-fanout" },
   { id: "AV015", name: "unawaited-coroutine" },
   { id: "AV016", name: "async-loop-without-yield" },
   { id: "AV017", name: "unclosed-async-resource" },

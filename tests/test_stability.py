@@ -17,10 +17,10 @@ from asyncvet.stability import (
 )
 
 
-def test_all_30_rules_have_stability_metadata_and_av014_reserved() -> None:
-    assert len(RULES) == 30
-    assert len(RULE_STABILITY) == 30
-    assert "AV014" not in RULE_STABILITY
+def test_all_31_rules_have_stability_metadata() -> None:
+    assert len(RULES) == 31
+    assert len(RULE_STABILITY) == 31
+    assert "AV014" in RULE_STABILITY
     for rule in RULES:
         stab = get_rule_stability(rule.id)
         assert stab is not None
@@ -39,7 +39,7 @@ def test_rule_alias_resolution_in_get_rule_and_config() -> None:
 
     assert get_rule("direct-blocking-call") is get_rule("AV001")
     assert get_rule("busy-wait-loop") is get_rule("AV027")
-    assert get_rule("AV014") is None
+    assert get_rule("unbounded-task-loop-fanout") is get_rule("AV014")
 
     cfg_ignore = AsyncVetConfig(ignore=("direct-blocking-call",))
     assert not cfg_ignore.is_rule_enabled("AV001", "app.py")
@@ -54,8 +54,8 @@ def test_cli_rules_filters_json_and_markdown(capsys: pytest.CaptureFixture[str])
     capsys.readouterr()
     assert main(["rules", "--json"]) == 0
     all_payload = json.loads(capsys.readouterr().out)
-    assert all_payload["total"] == 30
-    assert len(all_payload["rules"]) == 30
+    assert all_payload["total"] == 31
+    assert len(all_payload["rules"]) == 31
     assert all(r["stability"] == "stable" for r in all_payload["rules"])
 
     capsys.readouterr()

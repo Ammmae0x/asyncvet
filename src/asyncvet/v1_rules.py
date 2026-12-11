@@ -751,25 +751,28 @@ def _collect_av029_raw(
     def _walk_stmts(
         stmts: Sequence[ast.stmt],
         trailing_slices: tuple[list[ast.stmt], ...],
+        entered_cm_vars: dict[str, tuple[str, bool]] | None = None,
     ) -> None:
+        local_entered_cms: dict[str, tuple[str, bool]] = dict(entered_cm_vars or {})
         for idx, node in enumerate(stmts):
             after = list(stmts[idx + 1 :])
             next_trailing = (after, *trailing_slices) if after else trailing_slices
+            _analyzer._update_entered_cm_vars(node, local_entered_cms)
             if isinstance(node, (ast.With, ast.AsyncWith)):
-                _walk_stmts(node.body, next_trailing)
+                _walk_stmts(node.body, next_trailing, local_entered_cms)
             elif isinstance(node, ast.If):
-                _walk_stmts(node.body, next_trailing)
-                _walk_stmts(node.orelse, next_trailing)
+                _walk_stmts(node.body, next_trailing, local_entered_cms)
+                _walk_stmts(node.orelse, next_trailing, local_entered_cms)
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                _walk_stmts(node.body, ())
-                _walk_stmts(node.orelse, next_trailing)
+                _walk_stmts(node.body, (), local_entered_cms)
+                _walk_stmts(node.orelse, next_trailing, local_entered_cms)
             elif isinstance(node, ast.Match):
                 for case in node.cases:
-                    _walk_stmts(case.body, next_trailing)
+                    _walk_stmts(case.body, next_trailing, local_entered_cms)
             elif isinstance(node, (ast.Try, ast.TryStar)):
                 for handler in node.handlers:
                     if is_aexit and _aexit_handler_returns_only_falsy(handler.body):
-                        _walk_stmts(handler.body, next_trailing)
+                        _walk_stmts(handler.body, next_trailing, local_entered_cms)
                         continue
                     unsafe = _analyzer._evaluate_cancellation_handler(
                         node,
@@ -779,6 +782,7 @@ def _collect_av029_raw(
                         fn,
                         finalbody=list(node.finalbody),
                         external_names=external_names,
+                        entered_cm_vars=local_entered_cms,
                     )
                     if unsafe is not None:
                         exc_label, req_groups = unsafe

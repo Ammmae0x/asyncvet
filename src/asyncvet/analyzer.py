@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 from asyncvet.callgraph import (
@@ -494,6 +495,24 @@ def analyze_index(
                 av004_lines_sink=av004_matched_lines,
                 on_suppressed=_record_suppression_hit,
             )
+            _check_returned_task_helpers(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                occ_tracker=occ_tracker,
+                on_suppressed=_record_suppression_hit,
+            )
+            _check_sync_lock_helpers_in_fn(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                occ_tracker=occ_tracker,
+                on_suppressed=_record_suppression_hit,
+            )
 
         selected_upper = {r.upper() for r in config.select}
         av020_explicitly_selected = "AV020" in selected_upper
@@ -518,8 +537,15 @@ def analyze_index(
         )
         av001_enabled = config.is_rule_enabled("AV001", mod.rel_posix)
         av004_enabled = config.is_rule_enabled("AV004", mod.rel_posix)
+        cancellation_boundaries = config.cancellation_boundaries
 
         for raw in mod.cached_intra_diagnostics:
+            if (
+                raw.rule_id in {"AV007", "AV029"}
+                and cancellation_boundaries
+                and _matches_cancellation_boundary(raw.enclosing_qualname, cancellation_boundaries)
+            ):
+                continue
             if (
                 raw.rule_id in {"AV007", "AV029"}
                 and raw.noreturn_call_groups
@@ -633,6 +659,23 @@ def analyze_index(
             target_mod = next((m for m in in_scope_mods if m.rel_posix == rel_p), None)
             if target_mod is not None:
                 _record_suppression_hit(target_mod, hline, hrule)
+
+    # Loop-based unbounded TaskGroup / create_task fan-out (AV014, lazy pre-gated).
+    av006_av023_fns = {d.enclosing_qualname for d in diagnostics if d.rule_id in {"AV006", "AV023"}}
+    for mod in in_scope_mods:
+        if not config.is_rule_enabled("AV014", mod.rel_posix):
+            continue
+        for fn in mod.functions:
+            _check_loop_task_fanout_av014(
+                diagnostics,
+                mod,
+                fn,
+                index,
+                config,
+                av006_av023_fns=av006_av023_fns,
+                occ_tracker=occ_tracker,
+                on_suppressed=_record_suppression_hit,
+            )
 
     # Inter-procedural rules AV002 & transitive AV004.
     extra_offloads = frozenset(config.serialized_offloads())
@@ -984,6 +1027,266 @@ def _resolves_to_coro_producer(
     return None
 
 
+def _check_sync_lock_helpers_in_fn(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+    *,
+    occ_tracker: dict[tuple[str, str, str, str, str], int],
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
+) -> None:
+    """Detect `AV013` when async code holds a `@contextmanager` sync-lock helper across `await`."""
+    has_helper = any(
+        (tfn := index.functions.get(c)) is not None and tfn.sync_lock_cm is not None
+        for cs in fn.calls
+        for c in cs.resolved_candidates
+    )
+    if not has_helper or not _ensure_module_ast_loaded(mod) or fn.node is None:
+        return
+
+    cm_calls_by_pos: dict[tuple[int, int], str] = {}
+    for cs in fn.calls:
+        for tfn in resolve_project_callees(cs, index):
+            if tfn.sync_lock_cm is not None:
+                cm_calls_by_pos[(cs.line, cs.col)] = tfn.sync_lock_cm
+                break
+    if not cm_calls_by_pos:
+        return
+
+    def _resolve_helper_lock(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Call):
+            return cm_calls_by_pos.get((expr.lineno, expr.col_offset + 1))
+        return None
+
+    _check_sync_lock_held_across_await(
+        diagnostics,
+        mod,
+        fn,
+        config,
+        is_sync_lock_expr=_resolve_helper_lock,
+        scope_nodes=list(_walk_own_scope(fn.node)),
+        occ_tracker=occ_tracker,
+        on_suppressed=on_suppressed,
+        allow_helper_calls=True,
+    )
+
+
+def _check_returned_task_helpers(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+    *,
+    occ_tracker: dict[tuple[str, str, str, str, str], int],
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
+) -> None:
+    """Detect `AV005` when a helper returns an `asyncio.Task` whose reference is lost."""
+    has_helper = any(
+        (tfn := index.functions.get(c)) is not None and tfn.returns_task
+        for cs in fn.calls
+        for c in cs.resolved_candidates
+    )
+    if not has_helper or not _ensure_module_ast_loaded(mod) or fn.node is None:
+        return
+
+    task_calls_by_pos: dict[tuple[int, int], FunctionInfo] = {}
+    for cs in fn.calls:
+        for tfn in resolve_project_callees(cs, index):
+            if tfn.returns_task:
+                task_calls_by_pos[(cs.line, cs.col)] = tfn
+                break
+    if not task_calls_by_pos:
+        return
+
+    events = _collect_scope_events_ordered(fn.node)
+    global_nonlocal: set[str] = set()
+    for node, _, _ in events:
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            global_nonlocal.update(node.names)
+
+    def _extract_producer(val: ast.AST | None) -> tuple[ast.Call, FunctionInfo] | None:
+        if isinstance(val, ast.Call):
+            tfn = task_calls_by_pos.get((val.lineno, val.col_offset + 1))
+            if tfn is not None and not tfn.is_async:
+                return val, tfn
+        elif isinstance(val, ast.Await) and isinstance(val.value, ast.Call):
+            tfn = task_calls_by_pos.get((val.value.lineno, val.value.col_offset + 1))
+            if tfn is not None and tfn.is_async:
+                return val.value, tfn
+        return None
+
+    for node, _, _ in events:
+        if isinstance(node, ast.Expr):
+            prod = _extract_producer(node.value)
+            if prod is not None:
+                call_node, tfn = prod
+                _emit(
+                    diagnostics,
+                    rule_id="AV005",
+                    mod=mod,
+                    line=call_node.lineno,
+                    col=call_node.col_offset + 1,
+                    end_line=getattr(call_node, "end_lineno", None),
+                    end_col=getattr(call_node, "end_col_offset", None),
+                    message=(
+                        f"Task returned by `{tfn.name}` in `{fn.name}` is discarded "
+                        "and may be garbage-collected"
+                    ),
+                    symbol=tfn.qualname,
+                    suggestion=("Store the returned `Task` in a set/container, or `await` it."),
+                    expression=extract_snippet(mod.lines, node.value, f"{tfn.name}(...)"),
+                    config=config,
+                    enclosing_qualname=fn.qualname,
+                    occ_tracker=occ_tracker,
+                    on_suppressed=on_suppressed,
+                )
+
+    var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]] = []
+    subscript_bindings: list[tuple[str, bool, ast.Call, int, _LoopNode | None, _BranchPath]] = []
+
+    def _bind(
+        target: ast.AST,
+        value: ast.AST | None,
+        idx: int,
+        loop: _LoopNode | None,
+        branch: _BranchPath,
+    ) -> None:
+        prod = _extract_producer(value)
+        if prod is None:
+            return
+        call_node, _ = prod
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            subscript_bindings.append(
+                (
+                    target.value.id,
+                    _is_static_subscript_slice(target.slice),
+                    call_node,
+                    idx,
+                    loop,
+                    branch,
+                )
+            )
+        else:
+            for name in _extract_assigned_names(target):
+                var_bindings.append((name, call_node, idx, loop, branch))
+
+    for idx, (node, loop, branch) in enumerate(events):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _bind(tgt, node.value, idx, loop, branch)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            _bind(node.target, node.value, idx, loop, branch)
+
+    loop_node_indices: dict[int, set[int]] = {}
+    for idx, (_node, loop, _branch) in enumerate(events):
+        if loop is not None:
+            loop_node_indices.setdefault(id(loop), set()).add(idx)
+
+    for var_name, call_node, bind_idx, enclosing_loop, origin_branch in var_bindings:
+        if var_name in global_nonlocal or var_name in mod.module_var_types:
+            continue
+        if enclosing_loop is not None:
+            allowed_indices = loop_node_indices.get(id(enclosing_loop), set())
+            end_idx: int | None = max(allowed_indices) + 1 if allowed_indices else bind_idx + 1
+            retained = _is_task_var_retained(
+                var_name,
+                events,
+                start_idx=bind_idx + 1,
+                end_idx=end_idx,
+                mod=mod,
+                global_nonlocal=global_nonlocal,
+                in_loop=True,
+                origin_branch=origin_branch,
+            )
+        else:
+            next_rebind = _find_next_rebind_idx(var_name, var_bindings, bind_idx, origin_branch)
+            retained = _is_task_var_retained(
+                var_name,
+                events,
+                start_idx=bind_idx + 1,
+                end_idx=next_rebind,
+                mod=mod,
+                global_nonlocal=global_nonlocal,
+                in_loop=False,
+                origin_branch=origin_branch,
+            )
+        if not retained:
+            _emit(
+                diagnostics,
+                rule_id="AV005",
+                mod=mod,
+                line=call_node.lineno,
+                col=call_node.col_offset + 1,
+                end_line=getattr(call_node, "end_lineno", None),
+                end_col=getattr(call_node, "end_col_offset", None),
+                message=(
+                    f"Task `{var_name}` returned by helper is never awaited or "
+                    f"retained in `{fn.name}`"
+                ),
+                symbol="asyncio.create_task",
+                suggestion="Keep a strong reference (`tasks.add(task)`) or await the task.",
+                expression=f"{var_name} = ...",
+                config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                on_suppressed=on_suppressed,
+            )
+
+    for (
+        dict_name,
+        is_static_key,
+        call_node,
+        bind_idx,
+        enclosing_loop,
+        origin_branch,
+    ) in subscript_bindings:
+        if enclosing_loop is not None and is_static_key:
+            allowed_indices = loop_node_indices.get(id(enclosing_loop), set())
+            end_idx = max(allowed_indices) + 1 if allowed_indices else bind_idx + 1
+            live = _is_local_container_live(
+                dict_name,
+                events,
+                start_idx=bind_idx + 1,
+                end_idx=end_idx,
+                mod=mod,
+                global_nonlocal=set(),
+                origin_branch=origin_branch,
+            )
+        else:
+            live = _is_local_container_live(
+                dict_name,
+                events,
+                start_idx=bind_idx + 1,
+                mod=mod,
+                global_nonlocal=global_nonlocal,
+                origin_branch=origin_branch,
+            )
+        if not live:
+            _emit(
+                diagnostics,
+                rule_id="AV005",
+                mod=mod,
+                line=call_node.lineno,
+                col=call_node.col_offset + 1,
+                end_line=getattr(call_node, "end_lineno", None),
+                end_col=getattr(call_node, "end_col_offset", None),
+                message=(
+                    f"Task inside dictionary `{dict_name}` is never awaited or "
+                    f"retained in `{fn.name}`"
+                ),
+                symbol="asyncio.create_task",
+                suggestion="Use unique keys and await (`await asyncio.wait(tasks.values())`).",
+                expression=f"{dict_name}[...] = ...",
+                config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                on_suppressed=on_suppressed,
+            )
+
+
 def _check_unawaited_coroutines_cfg(
     diagnostics: list[Diagnostic],
     mod: ModuleInfo,
@@ -1131,6 +1434,207 @@ def _check_unbounded_gather(
             occ_tracker=occ_tracker,
             raw_sink=raw_sink,
         )
+
+
+def _is_small_constant_loop_iter(it: ast.AST) -> bool:
+    """Return True for bounded `range(<= 20)` or small literal sequences (`<= 20` items)."""
+    if (
+        isinstance(it, ast.Call)
+        and isinstance(it.func, ast.Name)
+        and it.func.id == "range"
+        and len(it.args) == 1
+        and not it.keywords
+        and isinstance(it.args[0], ast.Constant)
+        and isinstance(it.args[0].value, int)
+        and not isinstance(it.args[0].value, bool)
+        and 0 <= it.args[0].value <= 20
+    ):
+        return True
+    if isinstance(it, (ast.Tuple, ast.List, ast.Set)) and len(it.elts) <= 20:
+        return not any(isinstance(elt, ast.Starred) for elt in it.elts)
+    return False
+
+
+def _scope_has_async_limiter_ast(fn_node: ast.AST) -> bool:
+    """Return True if *fn_node*'s own scope instantiates/references a Semaphore/CapacityLimiter."""
+    for sub in _walk_own_scope(fn_node):
+        if isinstance(sub, ast.Call):
+            dotted = expr_to_dotted(sub.func) or ""
+            tail = dotted.rsplit(".", maxsplit=1)[-1]
+            if (
+                tail in {"Semaphore", "BoundedSemaphore", "CapacityLimiter"}
+                and "threading" not in dotted
+            ):
+                return True
+        elif isinstance(sub, ast.Name) and sub.id.endswith(
+            ("Semaphore", "BoundedSemaphore", "CapacityLimiter")
+        ):
+            return True
+    return False
+
+
+def _loop_drains_tasks_in_body(loop_node: ast.For | ast.AsyncFor, mod: ModuleInfo) -> bool:
+    """Return True when the loop body visibly awaits or batch-drains queued tasks."""
+    for sub in _walk_own_scope(loop_node):
+        if isinstance(sub, ast.Call):
+            dotted = expr_to_dotted(sub.func)
+            if dotted:
+                resolved = _resolve_dotted_in_mod(dotted, mod)
+                if resolved in _ASYNC_TASK_CONSUMERS:
+                    return True
+            if isinstance(sub.func, ast.Name) and sub.func.id == "len" and len(sub.args) == 1:
+                return True
+        elif isinstance(sub, ast.Await) and isinstance(sub.value, ast.Name):
+            # Per-iteration `t = ...; await t` bounds concurrency to 1.
+            return True
+    return False
+
+
+def _check_loop_task_fanout_av014(
+    diagnostics: list[Diagnostic],
+    mod: ModuleInfo,
+    fn: FunctionInfo,
+    index: ProjectIndex,
+    config: AsyncVetConfig,
+    *,
+    av006_av023_fns: set[str],
+    occ_tracker: dict[tuple[str, str, str, str, str], int],
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
+) -> None:
+    """Detect `AV014` unbounded `TaskGroup.create_task` / `create_task` loop fan-out."""
+    if not fn.is_async or _has_async_limiter_for_fn(mod, fn):
+        return
+    has_spawn_call = any(
+        cs.callee_raw.endswith(("create_task", "ensure_future", "start_soon")) for cs in fn.calls
+    )
+    if not has_spawn_call or not _ensure_module_ast_loaded(mod) or fn.node is None:
+        return
+    if _scope_has_async_limiter_ast(fn.node):
+        return
+
+    tg_vars: set[str] = {name for name, typ in fn.local_types.items() if _is_task_group_type(typ)}
+    nursery_vars: set[str] = {
+        name
+        for name, typ in fn.local_types.items()
+        if any(tok in typ for tok in ("TaskGroup", "Nursery", "create_task_group", "open_nursery"))
+    }
+    for sub in _walk_own_scope(fn.node):
+        if isinstance(sub, ast.AsyncWith):
+            for item in sub.items:
+                if isinstance(item.context_expr, ast.Call) and isinstance(
+                    item.optional_vars, ast.Name
+                ):
+                    raw_ctx = expr_to_dotted(item.context_expr.func) or ""
+                    resolved_ctx = _resolve_dotted_in_mod(raw_ctx, mod)
+                    if raw_ctx.endswith("TaskGroup"):
+                        tg_vars.add(item.optional_vars.id)
+                    if any(
+                        tok in raw_ctx or tok in resolved_ctx
+                        for tok in ("TaskGroup", "create_task_group", "open_nursery")
+                    ):
+                        nursery_vars.add(item.optional_vars.id)
+
+    calls_by_pos: dict[tuple[int, int], CallSite] = {(cs.line, cs.col): cs for cs in fn.calls}
+    av014_explicitly_selected = "AV014" in {r.upper() for r in config.select}
+
+    def _target_has_limiter(call: ast.Call) -> bool:
+        if not call.args:
+            return False
+        arg0 = call.args[0]
+        if isinstance(arg0, ast.Call):
+            cs = calls_by_pos.get((arg0.lineno, arg0.col_offset + 1))
+            if cs is not None:
+                return any(t.has_async_limiter for t in resolve_project_callees(cs, index))
+        elif isinstance(arg0, (ast.Name, ast.Attribute)):
+            raw_arg = expr_to_dotted(arg0)
+            if raw_arg:
+                res_arg = _resolve_dotted_in_mod(raw_arg, mod)
+                for cand in (res_arg, raw_arg, f"{mod.module_name}.{raw_arg}"):
+                    tfn = index.functions.get(cand)
+                    if tfn is not None and tfn.has_async_limiter:
+                        return True
+        return False
+
+    def _walk_stmts(
+        stmts: Sequence[ast.stmt],
+        dynamic_loop: ast.For | ast.AsyncFor | None,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                is_drained = _is_small_constant_loop_iter(stmt.iter) or _loop_drains_tasks_in_body(
+                    stmt, mod
+                )
+                next_loop = None if is_drained else stmt
+                effective_loop = next_loop if next_loop is not None else dynamic_loop
+                _walk_stmts(stmt.body, effective_loop)
+                _walk_stmts(stmt.orelse, dynamic_loop)
+                continue
+            if dynamic_loop is not None:
+                for inner in [stmt, *_walk_own_scope(stmt)]:
+                    if not isinstance(inner, ast.Call):
+                        continue
+                    is_nursery_start = (
+                        isinstance(inner.func, ast.Attribute)
+                        and inner.func.attr == "start_soon"
+                        and isinstance(inner.func.value, ast.Name)
+                        and inner.func.value.id in nursery_vars
+                    )
+                    is_tg_create = (
+                        isinstance(inner.func, ast.Attribute)
+                        and inner.func.attr == "create_task"
+                        and isinstance(inner.func.value, ast.Name)
+                        and inner.func.value.id in tg_vars
+                    )
+                    is_create_task = is_tg_create or _is_create_task_call(inner, mod, fn, tg_vars)
+                    if not (is_create_task or is_nursery_start):
+                        continue
+                    if (
+                        not is_tg_create
+                        and not is_nursery_start
+                        and not av014_explicitly_selected
+                        and fn.qualname in av006_av023_fns
+                    ):
+                        continue
+                    if _target_has_limiter(inner):
+                        continue
+                    raw = expr_to_dotted(inner.func) or "create_task"
+                    expr = extract_snippet(mod.lines, inner, f"{raw}(...)")
+                    _emit(
+                        diagnostics,
+                        rule_id="AV014",
+                        mod=mod,
+                        line=inner.lineno,
+                        col=inner.col_offset + 1,
+                        end_line=getattr(inner, "end_lineno", None),
+                        end_col=getattr(inner, "end_col_offset", None),
+                        message=(
+                            f"Unbounded loop task fan-out via `{raw}` in `{fn.name}` without "
+                            "a `Semaphore` or `CapacityLimiter`"
+                        ),
+                        symbol=raw,
+                        suggestion=(
+                            "Guard loop-spawned tasks with `asyncio.Semaphore` / "
+                            "`anyio.CapacityLimiter`, or drain tasks in fixed batches."
+                        ),
+                        expression=expr,
+                        config=config,
+                        enclosing_qualname=fn.qualname,
+                        occ_tracker=occ_tracker,
+                        on_suppressed=on_suppressed,
+                    )
+            else:
+                for child_field in ("body", "orelse", "finalbody"):
+                    child_stmts = getattr(stmt, child_field, None)
+                    if isinstance(child_stmts, list):
+                        _walk_stmts(child_stmts, None)
+                for h in getattr(stmt, "handlers", ()):
+                    _walk_stmts(h.body, None)
+                for case in getattr(stmt, "cases", ()):
+                    _walk_stmts(case.body, None)
+
+    _walk_stmts(fn.node.body, None)
 
 
 _ASYNC_RESOURCE_SUFFIXES: frozenset[str] = frozenset(
@@ -1762,27 +2266,92 @@ def _rebinds_stack_name(node: ast.AST, name: str) -> bool:
 
 def _direct_exitstack_scopes(
     scope_nodes: Sequence[ast.AST], mod: ModuleInfo, fn: FunctionInfo
-) -> dict[str, set[ast.AST]]:
-    """Map uniquely bound imported ExitStack receivers to their lexical scopes."""
-    scopes: dict[str, set[ast.AST]] = {}
+) -> dict[str, tuple[str, set[ast.AST]]]:
+    """Map uniquely bound imported ExitStack variables and aliases to `(owner_id, scope_nodes)`."""
+    rebound_names: dict[str, bool] = {}
+
+    def _is_rebound(name: str) -> bool:
+        cached = rebound_names.get(name)
+        if cached is not None:
+            return cached
+        res = sum(1 for node in scope_nodes if _rebinds_stack_name(node, name)) > 1
+        rebound_names[name] = res
+        return res
+
+    # 1. Pre-constructed `stack = contextlib.ExitStack()` assignments.
+    ctor_vars: dict[str, ast.AST] = {}
+    for stmt in scope_nodes:
+        target: ast.AST | None = None
+        value: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if not isinstance(target, ast.Name) or not isinstance(value, ast.expr):
+            continue
+        constructor = _zero_arg_call(value)
+        if constructor is None:
+            continue
+        if _guard_refers_to_import(
+            constructor.func, frozenset({"contextlib.ExitStack"}), mod, fn
+        ) and not _is_rebound(target.id):
+            ctor_vars[target.id] = target
+
+    # 2. Direct `with ExitStack() as stack:` and `with preconstructed_stack [as s]:`.
+    scopes: dict[str, tuple[str, set[ast.AST]]] = {}
     for stmt in scope_nodes:
         if not isinstance(stmt, ast.With):
             continue
+        stmt_scope = set(_walk_own_scope(stmt))
         for item in stmt.items:
             target = item.optional_vars
             constructor = _zero_arg_call(item.context_expr)
-            if not isinstance(target, ast.Name) or constructor is None:
-                continue
-            name = target.id
-            if not _guard_refers_to_import(
-                constructor.func, frozenset({"contextlib.ExitStack"}), mod, fn
+            if isinstance(target, ast.Name) and constructor is not None:
+                name = target.id
+                if not _guard_refers_to_import(
+                    constructor.func, frozenset({"contextlib.ExitStack"}), mod, fn
+                ):
+                    continue
+                if any(
+                    other is not target and _rebinds_stack_name(other, name)
+                    for other in scope_nodes
+                ):
+                    continue
+                scopes[name] = (f"{stmt.lineno}:{name}", stmt_scope)
+            elif isinstance(item.context_expr, ast.Name) and item.context_expr.id in ctor_vars:
+                primary = item.context_expr.id
+                owner = f"{stmt.lineno}:{primary}"
+                scopes[primary] = (owner, stmt_scope)
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id != primary
+                    and not _is_rebound(target.id)
+                ):
+                    scopes[target.id] = (owner, stmt_scope)
+
+    if not scopes:
+        return scopes
+
+    # 3. Single-assignment aliases (`alias = stack`) resolved up to fixed point.
+    changed = True
+    while changed:
+        changed = False
+        for stmt in scope_nodes:
+            alias_target: ast.AST | None = None
+            alias_src: ast.AST | None = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                alias_target, alias_src = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                alias_target, alias_src = stmt.target, stmt.value
+            if (
+                isinstance(alias_target, ast.Name)
+                and isinstance(alias_src, ast.Name)
+                and alias_src.id in scopes
+                and alias_target.id not in scopes
+                and not _is_rebound(alias_target.id)
             ):
-                continue
-            if any(
-                other is not target and _rebinds_stack_name(other, name) for other in scope_nodes
-            ):
-                continue
-            scopes[name] = set(_walk_own_scope(stmt))
+                scopes[alias_target.id] = scopes[alias_src.id]
+                changed = True
     return scopes
 
 
@@ -1797,6 +2366,8 @@ def _check_sync_lock_held_across_await(
     get_cfg: Callable[[], ControlFlowGraph] | None = None,
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
+    on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
+    allow_helper_calls: bool = False,
 ) -> None:
     """Detect `await`, `async with`, or `async for` executed while holding a threading lock."""
     if fn.node is None:
@@ -1804,6 +2375,9 @@ def _check_sync_lock_held_across_await(
     resolve_lock = is_sync_lock_expr
     emitted: set[tuple[str, int, int]] = set()
     stack_scopes = _direct_exitstack_scopes(scope_nodes, mod, fn)
+    owner_scopes: dict[str, set[ast.AST]] = {
+        owner_id: scope_set for owner_id, scope_set in stack_scopes.values()
+    }
     direct_calls = (
         {
             stmt.value
@@ -1819,22 +2393,29 @@ def _check_sync_lock_held_across_await(
 
     def _owned_stack_locks(node: ast.AST, held: StackLocks) -> set[str]:
         # Exception edges may bypass the synthetic with_exit block.
-        return {lock for stack, lock in held if stack is None or node in stack_scopes[stack]}
+        return {
+            lock for owner_id, lock in held if owner_id is None or node in owner_scopes[owner_id]
+        }
 
-    def _clear_stack(held: StackLocks, stack: str) -> None:
-        held.difference_update({pair for pair in held if pair[0] == stack})
+    def _clear_stack(held: StackLocks, owner_id: str) -> None:
+        held.difference_update({pair for pair in held if pair[0] == owner_id})
 
     def _apply_stack_call(node: ast.Call, held: StackLocks) -> None:
         if not isinstance(node.func, ast.Attribute) or not isinstance(node.func.value, ast.Name):
             return
-        stack = node.func.value.id
-        if node not in stack_scopes.get(stack, ()):
+        entry = stack_scopes.get(node.func.value.id)
+        if entry is None:
+            return
+        owner_id, scope_set = entry
+        if node not in scope_set:
             return
         method = node.func.attr
         if method == "enter_context" and len(node.args) == 1 and not node.keywords:
             expr = node.args[0]
-            if isinstance(expr, ast.Call) and not _guard_refers_to_import(
-                expr.func, SYNC_LOCK_TYPES, mod, fn
+            if (
+                isinstance(expr, ast.Call)
+                and not allow_helper_calls
+                and not _guard_refers_to_import(expr.func, SYNC_LOCK_TYPES, mod, fn)
             ):
                 return
             lock = resolve_lock(expr)
@@ -1846,11 +2427,11 @@ def _check_sync_lock_held_across_await(
                 and any(_rebinds_stack_name(other, expr.id) for other in scope_nodes)
             ):
                 return
-            held.add((stack, lock))
+            held.add((owner_id, lock))
         elif method == "close" and node in direct_calls and not node.args and not node.keywords:
-            _clear_stack(held, stack)
+            _clear_stack(held, owner_id)
         elif method == "pop_all" and not node.args and not node.keywords:
-            held.update({(None, lock) for owner, lock in held if owner == stack})
+            held.update({(None, lock) for owner, lock in held if owner == owner_id})
 
     def _emit_suspension(node: ast.AST, lock_name: str, action: str) -> None:
         line = getattr(node, "lineno", fn.line)
@@ -1881,6 +2462,7 @@ def _check_sync_lock_held_across_await(
             enclosing_qualname=fn.qualname,
             occ_tracker=occ_tracker,
             raw_sink=raw_sink,
+            on_suppressed=on_suppressed,
         )
 
     def _match_lock_method(expr: ast.AST, method: str) -> str | None:
@@ -1985,9 +2567,17 @@ def _check_sync_lock_held_across_await(
                 if isinstance(ev_node, ast.With):
                     for item in ev_node.items:
                         acquired = _scan_expr(item.context_expr, with_locks, acquired, stack_locks)
-                        if isinstance(item.optional_vars, ast.Name):
+                        if (
+                            isinstance(item.optional_vars, ast.Name)
+                            and (opt_entry := stack_scopes.get(item.optional_vars.id)) is not None
+                        ):
                             # A loop can reenter this lexical scope with a new stack.
-                            _clear_stack(stack_locks, item.optional_vars.id)
+                            _clear_stack(stack_locks, opt_entry[0])
+                        if (
+                            isinstance(item.context_expr, ast.Name)
+                            and (ctx_entry := stack_scopes.get(item.context_expr.id)) is not None
+                        ):
+                            _clear_stack(stack_locks, ctx_entry[0])
                         lname = resolve_lock(item.context_expr)
                         if isinstance(lname, str):
                             with_locks.add(lname)
@@ -2003,8 +2593,16 @@ def _check_sync_lock_held_across_await(
                     lname = resolve_lock(item.context_expr)
                     if isinstance(lname, str):
                         with_locks.discard(lname)
-                    if isinstance(item.optional_vars, ast.Name):
-                        _clear_stack(stack_locks, item.optional_vars.id)
+                    if (
+                        isinstance(item.optional_vars, ast.Name)
+                        and (opt_entry := stack_scopes.get(item.optional_vars.id)) is not None
+                    ):
+                        _clear_stack(stack_locks, opt_entry[0])
+                    if (
+                        isinstance(item.context_expr, ast.Name)
+                        and (ctx_entry := stack_scopes.get(item.context_expr.id)) is not None
+                    ):
+                        _clear_stack(stack_locks, ctx_entry[0])
             elif ev_kind in {"if_test", "match_subject", "match_guard"}:
                 if _match_lock_method(ev_node, "acquire") is None:
                     acquired = _scan_expr(ev_node, with_locks, acquired, stack_locks)
@@ -2454,6 +3052,18 @@ def _extract_assigned_names(target: ast.AST) -> list[str]:
     return []
 
 
+def _is_static_subscript_slice(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Tuple):
+        return all(_is_static_subscript_slice(elt) for elt in node.elts)
+    return bool(
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+    )
+
+
 def _collect_task_bindings(
     events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]],
     mod: ModuleInfo,
@@ -2462,10 +3072,12 @@ def _collect_task_bindings(
 ) -> tuple[
     list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]],
     list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]],
+    list[tuple[str, bool, ast.Call, int, _LoopNode | None, _BranchPath]],
 ]:
-    """Return `(var_task_bindings, container_literal_bindings)` in source order."""
+    """Return `(var_bindings, container_literal_bindings, subscript_bindings)` in source order."""
     var_bindings: list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]] = []
     container_bindings: list[tuple[str, ast.Call, int, _LoopNode | None, _BranchPath]] = []
+    subscript_bindings: list[tuple[str, bool, ast.Call, int, _LoopNode | None, _BranchPath]] = []
 
     def _inspect_rhs(
         target: ast.AST,
@@ -2477,8 +3089,20 @@ def _collect_task_bindings(
         if value is None:
             return
         if isinstance(value, ast.Call) and _is_create_task_call(value, mod, fn, tg_vars):
-            for name in _extract_assigned_names(target):
-                var_bindings.append((name, value, idx, loop, branch))
+            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                subscript_bindings.append(
+                    (
+                        target.value.id,
+                        _is_static_subscript_slice(target.slice),
+                        value,
+                        idx,
+                        loop,
+                        branch,
+                    )
+                )
+            else:
+                for name in _extract_assigned_names(target):
+                    var_bindings.append((name, value, idx, loop, branch))
             return
         if isinstance(target, ast.Name) and isinstance(
             value, (ast.List, ast.Set, ast.Tuple, ast.Dict)
@@ -2503,7 +3127,7 @@ def _collect_task_bindings(
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
             _inspect_rhs(node.target, node.value, idx, loop, branch)
 
-    return var_bindings, container_bindings
+    return var_bindings, container_bindings, subscript_bindings
 
 
 def _check_dangling_tasks(
@@ -2565,7 +3189,9 @@ def _check_dangling_tasks(
                 raw_sink=raw_sink,
             )
 
-    var_bindings, container_bindings = _collect_task_bindings(events, mod, fn, tg_vars)
+    var_bindings, container_bindings, subscript_bindings = _collect_task_bindings(
+        events, mod, fn, tg_vars
+    )
 
     # Map every loop AST node id -> index range of nodes inside that loop.
     loop_node_indices: dict[int, set[int]] = {}
@@ -2661,6 +3287,63 @@ def _check_dangling_tasks(
                 raw_sink=raw_sink,
             )
 
+    # 4. Dict subscript storage (`tasks[k] = asyncio.create_task(...)`).
+    for (
+        dict_name,
+        is_static_key,
+        call_node,
+        bind_idx,
+        enclosing_loop,
+        origin_branch,
+    ) in subscript_bindings:
+        if enclosing_loop is not None and is_static_key:
+            allowed_indices = loop_node_indices.get(id(enclosing_loop), set())
+            end_idx = max(allowed_indices) + 1 if allowed_indices else bind_idx + 1
+            live = _is_local_container_live(
+                dict_name,
+                events,
+                start_idx=bind_idx + 1,
+                end_idx=end_idx,
+                mod=mod,
+                global_nonlocal=set(),
+                origin_branch=origin_branch,
+            )
+            detail = f"Task stored at static key `{dict_name}[...]` overwritten in loop"
+        else:
+            live = _is_local_container_live(
+                dict_name,
+                events,
+                start_idx=bind_idx + 1,
+                mod=mod,
+                global_nonlocal=global_nonlocal,
+                origin_branch=origin_branch,
+            )
+            detail = (
+                f"Task inside local dictionary `{dict_name}` is never awaited or "
+                f"retained beyond `{fn.name}`"
+            )
+        if not live:
+            _emit(
+                diagnostics,
+                rule_id="AV005",
+                mod=mod,
+                line=call_node.lineno,
+                col=call_node.col_offset + 1,
+                end_line=getattr(call_node, "end_lineno", None),
+                end_col=getattr(call_node, "end_col_offset", None),
+                message=f"{detail} in `{fn.name}`",
+                symbol="asyncio.create_task",
+                suggestion=(
+                    "Use unique keys per iteration and await "
+                    "(`await asyncio.wait(tasks.values())`)."
+                ),
+                expression=f"{dict_name}[...] = create_task(...)",
+                config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                raw_sink=raw_sink,
+            )
+
 
 def _find_next_rebind_idx(
     var_name: str,
@@ -2691,8 +3374,9 @@ def _has_discard_done_callback(
     events: list[tuple[ast.AST, _LoopNode | None, _BranchPath]],
     start_idx: int,
     origin_branch: _BranchPath,
+    end_idx: int | None = None,
 ) -> bool:
-    for node, _, node_branch in events[start_idx:]:
+    for node, _, node_branch in events[start_idx:end_idx]:
         if _paths_mutually_exclusive(origin_branch, node_branch):
             continue
         if (
@@ -2720,13 +3404,16 @@ def _is_local_container_live(
     mod: ModuleInfo,
     global_nonlocal: set[str],
     origin_branch: _BranchPath = (),
+    end_idx: int | None = None,
 ) -> bool:
     if container_name in global_nonlocal or container_name in mod.module_var_types:
         return True
-    if _has_discard_done_callback(container_name, events, start_idx, origin_branch):
+    if _has_discard_done_callback(
+        container_name, events, start_idx, origin_branch, end_idx=end_idx
+    ):
         return True
 
-    for node, _, node_branch in events[start_idx:]:
+    for node, _, node_branch in events[start_idx:end_idx]:
         if _paths_mutually_exclusive(origin_branch, node_branch):
             continue
         if isinstance(node, (ast.Await, ast.Return, ast.Yield, ast.YieldFrom)):
@@ -3214,6 +3901,7 @@ def _evaluate_cancellation_handler(
     *,
     finalbody: list[ast.stmt],
     external_names: frozenset[str],
+    entered_cm_vars: Mapping[str, tuple[str, bool]] | None = None,
 ) -> tuple[str, tuple[tuple[str, ...], ...]] | None:
     """Return `(exc_label, noreturn_groups)` if *handler* unsafely swallows cancellation."""
     if not _handler_catches_cancellation(handler, mod):
@@ -3222,7 +3910,7 @@ def _evaluate_cancellation_handler(
         return None
     if isinstance(node, ast.Try) and (
         _is_task_cancelling_cleanup(handler, mod, fn)
-        or _is_contextmanager_exit_bridge(node, handler)
+        or _is_contextmanager_exit_bridge(node, handler, entered_cm_vars=entered_cm_vars)
     ):
         return None
     def_ok, def_groups = _deferred_reraise_termination(
@@ -3256,11 +3944,14 @@ def _check_cancellation_block(
     external_names: frozenset[str] = frozenset(),
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
+    entered_cm_vars: dict[str, tuple[str, bool]] | None = None,
 ) -> None:
     try_types = (ast.Try, ast.TryStar)
+    local_entered_cms: dict[str, tuple[str, bool]] = dict(entered_cm_vars or {})
     for idx, node in enumerate(stmts):
         after = stmts[idx + 1 :]
         next_trailing = (after, *trailing_slices) if after else trailing_slices
+        _update_entered_cm_vars(node, local_entered_cms)
 
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
@@ -3296,6 +3987,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             continue
 
@@ -3310,6 +4002,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             _check_cancellation_block(
                 diagnostics,
@@ -3321,6 +4014,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             continue
 
@@ -3335,6 +4029,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             _check_cancellation_block(
                 diagnostics,
@@ -3346,6 +4041,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             continue
 
@@ -3422,6 +4118,7 @@ def _check_cancellation_block(
                     fn,
                     finalbody=list(node.finalbody),
                     external_names=external_names,
+                    entered_cm_vars=local_entered_cms,
                 )
                 if unsafe is not None:
                     exc_label, req_groups = unsafe
@@ -3528,6 +4225,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             _check_cancellation_block(
                 diagnostics,
@@ -3539,6 +4237,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
             _check_cancellation_block(
                 diagnostics,
@@ -3550,6 +4249,7 @@ def _check_cancellation_block(
                 external_names=external_names,
                 occ_tracker=occ_tracker,
                 raw_sink=raw_sink,
+                entered_cm_vars=local_entered_cms,
             )
 
 
@@ -3668,7 +4368,144 @@ def _is_task_cancelling_cleanup(
     )
 
 
-def _is_contextmanager_exit_bridge(node: ast.Try, handler: ast.ExceptHandler) -> bool:
+def _matches_cancellation_boundary(qualname: str, boundaries: tuple[str, ...]) -> bool:
+    """Return True when *qualname* matches a configured cancellation boundary pattern."""
+    for raw_pattern in boundaries:
+        pattern = raw_pattern.strip()
+        if not pattern:
+            continue
+        if (
+            pattern == qualname
+            or qualname.endswith(f".{pattern}")
+            or fnmatch.fnmatch(qualname, pattern)
+        ):
+            return True
+    return False
+
+
+def _match_exc_triple_args(args: Sequence[ast.expr], handler_name: str) -> bool:
+    match list(args):
+        case [
+            ast.Call(func=ast.Name(id="type"), args=[ast.Name(id=type_arg)], keywords=[]),
+            ast.Name(id=value_arg),
+            ast.Attribute(value=ast.Name(id=traceback_arg), attr="__traceback__"),
+        ]:
+            return type_arg == value_arg == traceback_arg == handler_name
+        case _:
+            return False
+
+
+def _extract_cm_enter_call(expr: ast.expr) -> tuple[str, bool] | None:
+    """Return `(cm_var, is_async)` if *expr* enters a context manager."""
+    if isinstance(expr, ast.Await):
+        enter = _zero_arg_call(expr.value)
+        if (
+            enter is not None
+            and isinstance(enter.func, ast.Attribute)
+            and enter.func.attr == "__aenter__"
+            and isinstance(enter.func.value, ast.Name)
+        ):
+            return enter.func.value.id, True
+        if isinstance(expr.value, ast.Call) and not expr.value.keywords:
+            args = expr.value.args
+            if (
+                (
+                    len(args) == 1
+                    or (
+                        len(args) == 2
+                        and isinstance(args[0], ast.Constant)
+                        and args[0].value is None
+                    )
+                )
+                and isinstance(args[-1], ast.Attribute)
+                and args[-1].attr == "__enter__"
+                and isinstance(args[-1].value, ast.Name)
+            ):
+                return args[-1].value.id, False
+        return None
+    enter = _zero_arg_call(expr)
+    if (
+        enter is not None
+        and isinstance(enter.func, ast.Attribute)
+        and enter.func.attr == "__enter__"
+        and isinstance(enter.func.value, ast.Name)
+    ):
+        return enter.func.value.id, False
+    return None
+
+
+def _extract_cm_exit_call(expr: ast.expr, handler_name: str, *, expected_async: bool) -> str | None:
+    """Return the context manager variable name if *expr* delegates `(type, exc, tb)`."""
+    if expected_async:
+        if not isinstance(expr, ast.Await):
+            return None
+        inner = expr.value
+        if (
+            isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr == "__aexit__"
+            and isinstance(inner.func.value, ast.Name)
+            and not inner.keywords
+            and _match_exc_triple_args(inner.args, handler_name)
+        ):
+            return inner.func.value.id
+        return None
+
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "__exit__"
+        and isinstance(expr.func.value, ast.Name)
+        and not expr.keywords
+        and _match_exc_triple_args(expr.args, handler_name)
+    ):
+        return expr.func.value.id
+
+    if isinstance(expr, ast.Await) and isinstance(expr.value, ast.Call) and not expr.value.keywords:
+        args = expr.value.args
+        exit_attr_idx = -1
+        if len(args) == 4:
+            exit_attr_idx = 0
+        elif len(args) == 5 and isinstance(args[0], ast.Constant) and args[0].value is None:
+            exit_attr_idx = 1
+        if exit_attr_idx >= 0:
+            fn_arg = args[exit_attr_idx]
+            if (
+                isinstance(fn_arg, ast.Attribute)
+                and fn_arg.attr == "__exit__"
+                and isinstance(fn_arg.value, ast.Name)
+                and _match_exc_triple_args(args[exit_attr_idx + 1 :], handler_name)
+            ):
+                return fn_arg.value.id
+    return None
+
+
+def _update_entered_cm_vars(stmt: ast.stmt, env: dict[str, tuple[str, bool]]) -> None:
+    """Track simple `res = cm.__enter__()` bindings prior to a try/yield bridge."""
+    target: ast.expr | None = None
+    value: ast.expr | None = None
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target = stmt.targets[0]
+        value = stmt.value
+    elif isinstance(stmt, ast.AnnAssign):
+        target = stmt.target
+        value = stmt.value
+    if not isinstance(target, ast.Name):
+        return
+    if value is not None:
+        entered = _extract_cm_enter_call(value)
+        if entered is not None:
+            env[target.id] = entered
+            return
+    env.pop(target.id, None)
+
+
+def _is_contextmanager_exit_bridge(
+    node: ast.Try,
+    handler: ast.ExceptHandler,
+    *,
+    entered_cm_vars: Mapping[str, tuple[str, bool]] | None = None,
+) -> bool:
     """Recognize direct delegation of exception suppression to the entered manager."""
     if handler.name is None:
         return False
@@ -3691,36 +4528,14 @@ def _is_contextmanager_exit_bridge(node: ast.Try, handler: ast.ExceptHandler) ->
         case _:
             return False
 
-    if isinstance(enter_expr, ast.Await) and isinstance(exit_expr, ast.Await):
-        enter_expr, exit_expr = enter_expr.value, exit_expr.value
-        enter_name, exit_name = "__aenter__", "__aexit__"
-    else:
-        enter_name, exit_name = "__enter__", "__exit__"
-
-    enter = _zero_arg_call(enter_expr)
-    if not (
-        enter is not None
-        and isinstance(enter.func, ast.Attribute)
-        and enter.func.attr == enter_name
-        and isinstance(enter.func.value, ast.Name)
-        and isinstance(exit_expr, ast.Call)
-        and isinstance(exit_expr.func, ast.Attribute)
-        and exit_expr.func.attr == exit_name
-        and isinstance(exit_expr.func.value, ast.Name)
-        and enter.func.value.id == exit_expr.func.value.id != handler.name
-        and not exit_expr.keywords
-    ):
+    enter_info = _extract_cm_enter_call(enter_expr)
+    if enter_info is None and entered_cm_vars is not None and isinstance(enter_expr, ast.Name):
+        enter_info = entered_cm_vars.get(enter_expr.id)
+    if enter_info is None:
         return False
-
-    match exit_expr.args:
-        case [
-            ast.Call(func=ast.Name(id="type"), args=[ast.Name(id=type_arg)], keywords=[]),
-            ast.Name(id=value_arg),
-            ast.Attribute(value=ast.Name(id=traceback_arg), attr="__traceback__"),
-        ]:
-            return type_arg == value_arg == traceback_arg == handler.name
-        case _:
-            return False
+    enter_cm, is_async = enter_info
+    exit_cm = _extract_cm_exit_call(exit_expr, handler.name, expected_async=is_async)
+    return exit_cm is not None and exit_cm == enter_cm and exit_cm != handler.name
 
 
 def _handler_catches_cancellation(handler: ast.ExceptHandler, mod: ModuleInfo) -> bool:

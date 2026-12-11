@@ -626,6 +626,7 @@ def fix_paths(
         cache_dir=active_config.cache_dir,
         use_cache=False,
         jobs=active_config.jobs,
+        cancellation_boundaries=active_config.cancellation_boundaries,
     )
     report: AnalysisReport = analyze_paths(resolved_targets, config=fix_cfg, root=project_root)
     target_files = discover_python_files(resolved_targets, project_root, fix_cfg)

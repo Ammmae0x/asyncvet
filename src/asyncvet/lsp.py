@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
+import re
 import sys
+import tokenize
 import urllib.parse
 import urllib.request
 from collections import deque
@@ -21,7 +24,7 @@ from asyncvet.callgraph import (
     resolve_blocking_signature,
     resolve_project_callees,
 )
-from asyncvet.config import AsyncVetConfig, ConfigError, load_config
+from asyncvet.config import _ASYNCVET_IGNORE_RE, AsyncVetConfig, ConfigError, load_config
 from asyncvet.graph import CallGraphData, build_blocking_graph, render_graph_mermaid
 from asyncvet.indexer import (
     CallSite,
@@ -40,6 +43,7 @@ MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB hard cap per JSON-RPC frame
 MAX_HEADER_LINES = 64
 MAX_HEADER_LINE_BYTES = 8192
 _MAX_CANCELLED_IDS = 256
+_QUICKFIX_RULE_RE = re.compile(r"^[A-Z]{2,10}\d{3,4}$", re.IGNORECASE)
 
 
 def _utf8_byte_offset_to_utf16(line_text: str, utf8_byte_offset: int) -> int:
@@ -1065,6 +1069,138 @@ class AsyncVetLspServer:
         hits.sort(key=lambda item: item[0])
         return [item[1] for item in hits[:250]]
 
+    def _handle_code_action(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        doc = params.get("textDocument")
+        if not isinstance(doc, dict) or not isinstance(doc.get("uri"), str):
+            return []
+        uri = doc["uri"]
+        path = uri_to_path(uri)
+        if path is None or path.suffix != ".py":
+            return []
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return []
+        if not self._is_within_root(resolved):
+            return []
+        source = self._source_for_uri(uri)
+        if source is None:
+            return []
+
+        req_range = params.get("range")
+        if not isinstance(req_range, dict):
+            return []
+        start_pos = req_range.get("start")
+        end_pos = req_range.get("end")
+        if not isinstance(start_pos, dict) or not isinstance(end_pos, dict):
+            return []
+        req_start_line = start_pos.get("line")
+        req_end_line = end_pos.get("line")
+        if not isinstance(req_start_line, int) or not isinstance(req_end_line, int):
+            return []
+        if req_start_line < 0 or req_end_line < req_start_line:
+            return []
+
+        lines = source.splitlines()
+        if not lines:
+            return []
+
+        comment_by_line: dict[int, tuple[int, str]] = {}
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+                if tok.type == tokenize.COMMENT:
+                    comment_by_line[tok.start[0] - 1] = (tok.start[1], tok.string)
+        except (tokenize.TokenError, IndentationError):
+            pass
+
+        candidates: list[tuple[int, str, dict[str, Any]]] = []
+        ctx = params.get("context")
+        ctx_diags = ctx.get("diagnostics") if isinstance(ctx, dict) else None
+        if isinstance(ctx_diags, list) and ctx_diags:
+            for raw_diag in ctx_diags:
+                if not isinstance(raw_diag, dict):
+                    continue
+                code = raw_diag.get("code")
+                drange = raw_diag.get("range")
+                dstart = drange.get("start") if isinstance(drange, dict) else None
+                dline = dstart.get("line") if isinstance(dstart, dict) else None
+                if (
+                    isinstance(code, str)
+                    and _QUICKFIX_RULE_RE.fullmatch(code.strip())
+                    and isinstance(dline, int)
+                ):
+                    candidates.append((dline, code.strip().upper(), raw_diag))
+        else:
+            raw_list = self._raw_diags_by_uri.get(uri, [])
+            lines_tuple = tuple(lines)
+            for raw_diag in raw_list:
+                dline = raw_diag.location.line - 1
+                if req_start_line <= dline <= req_end_line and _QUICKFIX_RULE_RE.fullmatch(
+                    raw_diag.rule_id
+                ):
+                    candidates.append(
+                        (
+                            dline,
+                            raw_diag.rule_id.upper(),
+                            diagnostic_to_lsp(
+                                raw_diag,
+                                lines_by_path={resolved: lines_tuple},
+                            ),
+                        )
+                    )
+
+        actions: list[dict[str, Any]] = []
+        seen: set[tuple[int, str]] = set()
+        for line_idx, rule_upper, diag_payload in candidates:
+            if (line_idx, rule_upper) in seen or not (0 <= line_idx < len(lines)):
+                continue
+            seen.add((line_idx, rule_upper))
+            line_text = lines[line_idx]
+
+            comment_entry = comment_by_line.get(line_idx)
+            insert_pos: dict[str, int]
+            new_text: str
+            merged = False
+            if comment_entry is not None:
+                c_col, c_str = comment_entry
+                av_match = _ASYNCVET_IGNORE_RE.search(c_str)
+                if av_match is not None:
+                    bracket = av_match.group(1)
+                    if bracket is None:
+                        continue
+                    existing = {m.upper() for m in re.findall(r"\b[A-Z]{2,10}\d{3,4}\b", bracket)}
+                    if rule_upper in existing:
+                        continue
+                    char_idx = c_col + av_match.end(1)
+                    utf16_col = len(line_text[:char_idx].encode("utf-16-le")) // 2
+                    insert_pos = {"line": line_idx, "character": utf16_col}
+                    new_text = f", {rule_upper}" if bracket.strip() else rule_upper
+                    merged = True
+
+            if not merged:
+                eol_utf16 = len(line_text.encode("utf-16-le")) // 2
+                insert_pos = {"line": line_idx, "character": eol_utf16}
+                new_text = f"  # asyncvet: ignore[{rule_upper}]"
+
+            actions.append(
+                {
+                    "title": f"Suppress {rule_upper} with # asyncvet: ignore[{rule_upper}]",
+                    "kind": "quickfix",
+                    "diagnostics": [diag_payload],
+                    "edit": {
+                        "changes": {
+                            uri: [
+                                {
+                                    "range": {"start": insert_pos, "end": insert_pos},
+                                    "newText": new_text,
+                                }
+                            ]
+                        }
+                    },
+                }
+            )
+        return actions
+
     def _handle_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
         req_id = msg.get("id")
@@ -1134,6 +1270,7 @@ class AsyncVetLspServer:
                         "documentSymbolProvider": True,
                         "workspaceSymbolProvider": True,
                         "callHierarchyProvider": True,
+                        "codeActionProvider": {"codeActionKinds": ["quickfix"]},
                         "codeLensProvider": {"resolveProvider": False},
                         "executeCommandProvider": {
                             "commands": ["asyncvet.blockingGraph"],
@@ -1182,6 +1319,11 @@ class AsyncVetLspServer:
         if method == "workspace/symbol":
             if has_id:
                 self._send_response(req_id, self._handle_workspace_symbol(params))
+            return
+
+        if method == "textDocument/codeAction":
+            if has_id:
+                self._send_response(req_id, self._handle_code_action(params))
             return
 
         if method == "workspace/executeCommand":

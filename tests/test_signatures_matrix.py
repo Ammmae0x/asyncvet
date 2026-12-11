@@ -439,3 +439,72 @@ async def offloaded(connection: object) -> None:
         ("AV002", "pandas.read_excel"),
         ("AV002", "pandas.read_sql"),
     ]
+
+
+def test_cloud_search_and_storage_blocking_signatures_vs_async_counterparts(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+from elasticsearch import Elasticsearch, AsyncElasticsearch
+from opensearchpy import OpenSearch, AsyncOpenSearch
+from google.cloud import storage
+from azure.storage.blob import BlobServiceClient, BlobClient
+from azure.storage.blob.aio import (
+    BlobServiceClient as AsyncBlobServiceClient,
+    BlobClient as AsyncBlobClient,
+)
+
+def es_query(es: Elasticsearch) -> None:
+    es.search(index="events", body={})
+
+async def bad_sync_clients(
+    es: Elasticsearch,
+    os_client: OpenSearch,
+    gcs_client: storage.Client,
+    az_service: BlobServiceClient,
+    az_blob: BlobClient,
+) -> None:
+    es_query(es)
+    es.bulk(operations=[])
+    os_client.index(index="logs", body={})
+    bucket = gcs_client.bucket("b")
+    blob = bucket.blob("k")
+    blob.upload_from_string(b"hi")
+    blob.download_as_bytes()
+    az_blob2 = az_service.get_blob_client("c", "b")
+    az_blob2.upload_blob(b"data")
+    az_blob.download_blob()
+    az_blob.delete_blob()
+
+async def good_async_clients(
+    aes: AsyncElasticsearch,
+    aos: AsyncOpenSearch,
+    az_async_service: AsyncBlobServiceClient,
+    az_async_blob: AsyncBlobClient,
+    es: Elasticsearch,
+    blob: storage.Blob,
+) -> None:
+    await aes.search(index="events")
+    await aes.bulk(operations=[])
+    await aos.index(index="logs", body={})
+    ab = az_async_service.get_blob_client("c", "b")
+    await ab.upload_blob(b"data")
+    await az_async_blob.download_blob()
+    await asyncio.to_thread(es.get, index="events", id="1")
+    await asyncio.to_thread(blob.download_to_filename, "/tmp/out")
+"""
+    )
+    bad = [d for d in report.diagnostics if d.enclosing_qualname.endswith("bad_sync_clients")]
+    good = [d for d in report.diagnostics if d.enclosing_qualname.endswith("good_async_clients")]
+    assert good == []
+    bad_syms = {d.symbol for d in bad}
+    assert "elasticsearch.Elasticsearch.search" in bad_syms
+    assert "elasticsearch.Elasticsearch.bulk" in bad_syms
+    assert "opensearchpy.OpenSearch.index" in bad_syms
+    assert "google.cloud.storage.Blob.upload_from_string" in bad_syms
+    assert "google.cloud.storage.Blob.download_as_bytes" in bad_syms
+    assert "azure.storage.blob.BlobClient.upload_blob" in bad_syms
+    assert "azure.storage.blob.BlobClient.download_blob" in bad_syms
+    assert "azure.storage.blob.BlobClient.delete_blob" in bad_syms

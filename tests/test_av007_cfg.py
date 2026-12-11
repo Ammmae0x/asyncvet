@@ -546,3 +546,54 @@ async def swallow(log_only):
 """
     )
     assert [d.rule_id for d in report.diagnostics if d.rule_id == "AV007"] == ["AV007"] * 5
+
+
+def test_av007_exit_bridges_and_configurable_cancellation_boundaries(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    src = """
+import contextlib
+
+async def contextmanager_in_threadpool(cm: contextlib.AbstractContextManager):
+    res = cm.__enter__()
+    try:
+        yield res
+    except BaseException as exc:
+        if not cm.__exit__(type(exc), exc, exc.__traceback__):
+            raise
+
+async def asgi_run_boundary(app) -> None:
+    try:
+        await app()
+    except BaseException:
+        pass
+
+async def bad_swallow_even_with_if() -> None:
+    log_only = True
+    try:
+        yield_val = 1
+        _ = yield_val
+    except BaseException:
+        if log_only:
+            pass
+"""
+    default_report = analyze_source(src)
+    default_funcs = {
+        d.enclosing_qualname.split(".")[-1]
+        for d in default_report.diagnostics
+        if d.rule_id == "AV007"
+    }
+    assert "contextmanager_in_threadpool" not in default_funcs
+    assert "asgi_run_boundary" in default_funcs
+    assert "bad_swallow_even_with_if" in default_funcs
+
+    configured_report = analyze_source(
+        src, config=AsyncVetConfig(cancellation_boundaries=("asgi_run_boundary",))
+    )
+    cfg_funcs = {
+        d.enclosing_qualname.split(".")[-1]
+        for d in configured_report.diagnostics
+        if d.rule_id == "AV007"
+    }
+    assert "asgi_run_boundary" not in cfg_funcs
+    assert "bad_swallow_even_with_if" in cfg_funcs

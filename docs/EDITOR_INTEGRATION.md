@@ -8,12 +8,13 @@ asyncvet lsp
 python -m asyncvet lsp
 ```
 
-Once configured, your editor maintains a persistent in-memory `ProjectIndex` across edits and displays inline squiggles for all 30 built-in rules (`AV001`–`AV013` and `AV015`–`AV031`) with sub-second incremental latency as you type (`didOpen` / `didChange` re-parses only the edited buffer, `~1.5 ms` median on a 180-file workspace), along with reverse-call-graph transitive caller updates and `relatedInformation` links pointing to synchronous helpers on save (`didSave`).
+Once configured, your editor maintains a persistent in-memory `ProjectIndex` across edits and displays inline squiggles for all 31 built-in rules (`AV001`–`AV031`) with sub-second incremental latency as you type (`didOpen` / `didChange` re-parses only the edited buffer, `~1.5 ms` median on a 180-file workspace), along with reverse-call-graph transitive caller updates and `relatedInformation` links pointing to synchronous helpers on save (`didSave`).
 
 In addition to push diagnostics, `asyncvet lsp` exposes interactive IDE capabilities:
 
 - **`textDocument/documentSymbol` (`documentSymbolProvider`)**: Returns a hierarchical outline distinguishing `[async]` / `[async · blocking risk]` entrypoints from `[sync]` / `[sync · blocking]` helpers inside classes and modules.
 - **`workspace/symbol` (`workspaceSymbolProvider`)**: Fast workspace-wide search across all classes and functions indexed in `ProjectIndex`.
+- **`textDocument/codeAction` (`codeActionProvider`)**: Returns Quick Fix edits to suppress a diagnostic with `# asyncvet: ignore[AVxxx]`, automatically merging into existing bracketed ignore lists while preserving trailing `-- reason` explanations.
 - **`DiagnosticTag.Unnecessary`**: When `initializationOptions.warnUnusedIgnores` is `true` (or `asyncvet.warnUnusedIgnores` in VS Code), stale `# asyncvet: ignore[...]` comments carry `tags: [1]` so editors dim dead suppressions automatically.
 - **`textDocument/hover` (`hoverProvider`)**: Displays call signatures, `async`/`sync` callee classification, multi-hop blocking chains, or rule summaries + documentation links at the cursor position.
 - **`textDocument/inlayHint` (`inlayHintProvider`)**: Shows inline blocking-hop hints (`/* ⚠ blocks via ... */`) on `AV002`/`AV004` calls and `/* ✓ offloaded */` hints on thread-offloaded calls (`asyncio.to_thread`, `run_in_executor`, `run_in_threadpool`, `sync_to_async`, or `offload-functions`). Disable offloaded hints via `initializationOptions: { "inlayHints": { "offloaded": false } }`.
@@ -144,4 +145,4 @@ The `asyncvet lsp` server advertises `callHierarchyProvider`. Use **Call Hierarc
 
 Every diagnostic carries `codeDescription.href` pointing at `https://github.com/Ammmae0x/asyncvet/blob/main/docs/rules/<RULE_ID>.md`, so rule codes are clickable.
 
-Set `asyncvet.codeLens.enabled` to `true` (default `false`) to show a CodeLens above `async def` functions with `AV001`/`AV002`/`AV022`/`AV024` findings. The lens runs `asyncvet.showBlockingGraph`. The server forwards the setting through `initializationOptions.codeLens.enabled`; there is no `textDocument/codeAction` provider (reserved for issue `#29`).
+Set `asyncvet.codeLens.enabled` to `true` (default `false`) to show a CodeLens above `async def` functions with `AV001`/`AV002`/`AV022`/`AV024` findings. The lens runs `asyncvet.showBlockingGraph`. The server forwards the setting through `initializationOptions.codeLens.enabled`, and `textDocument/codeAction` provides one-click `# asyncvet: ignore[...]` Quick Fixes.

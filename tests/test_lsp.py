@@ -665,7 +665,7 @@ async def endpoint() -> None:
         assert caps["hoverProvider"] is True
         assert caps["inlayHintProvider"] is True
         assert caps["executeCommandProvider"]["commands"] == ["asyncvet.blockingGraph"]
-        assert "codeActionProvider" not in caps
+        assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}
 
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
         send(
@@ -898,7 +898,7 @@ def test_lsp_call_hierarchy_code_description_and_code_lens(tmp_path: Path) -> No
 
     caps = responses[1]["result"]["capabilities"]
     assert caps["callHierarchyProvider"] is True
-    assert "codeActionProvider" not in caps
+    assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}
 
     published = [n for n in notifications if n.get("method") == "textDocument/publishDiagnostics"]
     assert published
@@ -1024,7 +1024,7 @@ def test_lsp_document_symbol_workspace_symbol_and_unnecessary_tag(tmp_path: Path
     caps = responses[1]["result"]["capabilities"]
     assert caps["documentSymbolProvider"] is True
     assert caps["workspaceSymbolProvider"] is True
-    assert "codeActionProvider" not in caps
+    assert caps["codeActionProvider"] == {"codeActionKinds": ["quickfix"]}
 
     # Unnecessary tag [1] on unused-ignore diagnostic when warnUnusedIgnores=True
     published = [n for n in notifications if n.get("method") == "textDocument/publishDiagnostics"]
@@ -1058,3 +1058,147 @@ def test_lsp_document_symbol_workspace_symbol_and_unnecessary_tag(tmp_path: Path
     assert any(hit["name"] == "Worker" and hit["kind"] == 5 for hit in worker_hits)
     fetch_hits = responses[4]["result"]
     assert any(hit["name"] == "fetch_sync" and hit["kind"] == 12 for hit in fetch_hits)
+
+
+def test_lsp_code_action_quickfixes_insert_merge_and_bounds(tmp_path: Path) -> None:
+    from asyncvet.config import parse_inline_suppressions
+    from asyncvet.lsp import AsyncVetLspServer, path_to_uri
+
+    app = tmp_path / "handlers.py"
+    source = (
+        "import asyncio\n"
+        "import time\n\n"
+        "async def bad() -> None:\n"
+        "    time.sleep(0.1)\n"
+        "    asyncio.create_task(bad())  # asyncvet: ignore[AV001] -- keep reason\n"
+    )
+    app.write_text(source, encoding="utf-8")
+    outside = tmp_path.parent / "outside.py"
+    uri = path_to_uri(app)
+    outside_uri = path_to_uri(outside)
+
+    messages = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"rootUri": path_to_uri(tmp_path)},
+        },
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": source}
+            },
+        },
+        # Fresh suppression quickfix (via server-tracked diagnostics when context.diagnostics=[])
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 4, "character": 0},
+                    "end": {"line": 4, "character": 20},
+                },
+                "context": {"diagnostics": []},
+            },
+        },
+        # Merging AV005 into existing bracketed ignore directive preserving reason
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 5, "character": 0},
+                    "end": {"line": 5, "character": 60},
+                },
+                "context": {
+                    "diagnostics": [
+                        {
+                            "code": "AV005",
+                            "range": {
+                                "start": {"line": 5, "character": 4},
+                                "end": {"line": 5, "character": 30},
+                            },
+                            "message": "dangling",
+                        }
+                    ]
+                },
+            },
+        },
+        # Outside workspace returns []
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": outside_uri},
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 0},
+                },
+                "context": {
+                    "diagnostics": [
+                        {
+                            "code": "AV001",
+                            "range": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 1},
+                            },
+                        }
+                    ]
+                },
+            },
+        },
+        {"jsonrpc": "2.0", "id": 5, "method": "shutdown"},
+        {"jsonrpc": "2.0", "method": "exit"},
+    ]
+
+    inbound = io.BytesIO()
+    for msg in messages:
+        inbound.write(_encode_lsp(msg))
+    inbound.seek(0)
+    outbound = io.BytesIO()
+    server = AsyncVetLspServer(in_stream=inbound, out_stream=outbound, err_stream=io.StringIO())
+    assert server.serve() == 0
+
+    outbound.seek(0)
+    responses: dict[int, dict[str, Any]] = {}
+    while True:
+        try:
+            msg = _read_lsp_from_pipe(outbound)
+        except Exception:
+            break
+        if msg.get("id") is not None:
+            responses[int(msg["id"])] = msg
+
+    # 1. Insert new suppression on line 4 (`time.sleep(0.1)`)
+    fresh_actions = responses[2]["result"]
+    assert len(fresh_actions) == 1
+    assert fresh_actions[0]["kind"] == "quickfix"
+    assert "AV001" in fresh_actions[0]["title"]
+    edit1 = fresh_actions[0]["edit"]["changes"][uri][0]
+    line4 = source.splitlines()[4]
+    c1 = edit1["range"]["start"]["character"]
+    updated_line4 = line4[:c1] + edit1["newText"] + line4[c1:]
+    assert updated_line4 == "    time.sleep(0.1)  # asyncvet: ignore[AV001]"
+
+    # 2. Merge AV005 into existing bracketed ignore directive while preserving reason
+    merge_actions = responses[3]["result"]
+    assert len(merge_actions) == 1
+    edit2 = merge_actions[0]["edit"]["changes"][uri][0]
+    line5 = source.splitlines()[5]
+    c2 = edit2["range"]["start"]["character"]
+    updated_line5 = line5[:c2] + edit2["newText"] + line5[c2:]
+    assert "# asyncvet: ignore[AV001, AV005] -- keep reason" in updated_line5
+    sup = parse_inline_suppressions(updated_line5)
+    assert sup.is_suppressed(1, "AV001")
+    assert sup.is_suppressed(1, "AV005")
+
+    # 3. Outside workspace returns empty list
+    assert responses[4]["result"] == []

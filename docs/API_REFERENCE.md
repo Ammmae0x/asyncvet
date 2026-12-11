@@ -66,7 +66,7 @@ Manages line-number-resilient SHA-256 baselines (`schema_version: "1.0"`, `tool_
 
 ### `asyncvet rules [--category CATEGORY] [--severity {error,warning,info}] [--json] [--markdown]`
 
-Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV031`) with severity, stability tier, category, `since_version`, and one-line summary. See [docs/STABILITY.md](STABILITY.md) for stability guarantees and config alias resolution.
+Lists all built-in rules (`AV001`–`AV031`) with severity, stability tier, category, `since_version`, and one-line summary. See [docs/STABILITY.md](STABILITY.md) for stability guarantees and config alias resolution.
 
 - `--category`: Filter by `blocking`, `concurrency`, `cancellation`, `resource`, `correctness` (or rule spec categories `blocking-io`, `task-lifecycle`, `event-loop`).
 - `--severity {error,warning,info}`: Filter by default severity.
@@ -75,7 +75,7 @@ Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV031`) with severity, s
 
 ### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation, bad/good code examples, stability metadata, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID or alias (`AV001`–`AV013`, `AV015`–`AV031`). Exits `2` listing all valid rule IDs on unknown input.
+Displays full explanation, bad/good code examples, stability metadata, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID or alias (`AV001`–`AV031`). Exits `2` listing all valid rule IDs on unknown input.
 
 ### `asyncvet graph [PATHS...] [OPTIONS]`
 
@@ -131,7 +131,7 @@ Computes the async readiness score (`0`–`100`) and grade (`A`–`F`), exact ca
 
 Audits every `# asyncvet: ignore[...]` directive with `used` and `has_reason` flags. The three CI gates exit non-zero on stale suppressions, missing rationales, or a total above the ratchet.
 
-## Rule Reference (`AV001`–`AV013`, `AV015`–`AV031`)
+## Rule Reference (`AV001`–`AV031`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -146,6 +146,7 @@ Audits every `# asyncvet: ignore[...]` directive with `used` and `has_reason` fl
 - **`AV011` (`unawaited-coroutine-call`, error)**: Project-indexed `async def` coroutine called as a bare statement without `await` or task scheduling.
 - **`AV012` (`blocking-iterator-in-async`, warning)**: Synchronous `for` traversal over `os.walk`, `os.scandir`, `glob`, `Path.glob`/`rglob`/`iterdir`, or open file handles inside `async def`.
 - **`AV013` (`sync-lock-held-across-await`, error)**: Synchronous threading lock (`Lock`, `RLock`, `Semaphore`, `BoundedSemaphore`, `Condition`) held via `with lock:` or `lock.acquire()` across `await`, `async with`, or `async for` inside `async def` ([docs/rules/AV013.md](rules/AV013.md)).
+- **`AV014` (`unbounded-task-loop-fanout`, warning)**: Dynamic `for` / `async for` loop spawning concurrent tasks (`TaskGroup.create_task`, `create_task`, `start_soon`) without a `Semaphore`, `CapacityLimiter`, small constant bound, or in-loop drain ([docs/rules/AV014.md](rules/AV014.md)).
 - **`AV015` (`unawaited-coroutine`, error)**: Coroutine object bound to a variable, stored on `self` or in a local container, or discarded without being awaited, passed to `create_task`/`ensure_future`/`gather`/`wait`/`TaskGroup`, or returned ([docs/rules/AV015.md](rules/AV015.md)).
 - **`AV016` (`async-loop-without-yield`, warning)**: Unbounded `while` loop in an `async def` whose body contains no `await`, `async for`, `async with`, or `yield` across any path, starving the event loop ([docs/rules/AV016.md](rules/AV016.md)).
 - **`AV017` (`unclosed-async-resource`, warning)**: Known async client/session/connection constructor (`aiohttp.ClientSession`, `httpx.AsyncClient`, `aiosqlite.connect`, `websockets.connect`, `asyncpg.connect`/`create_pool`) created inside `async def` without `async with`, guaranteed `.close()`/`.aclose()` cleanup, or ownership transfer ([docs/rules/AV017.md](rules/AV017.md)).

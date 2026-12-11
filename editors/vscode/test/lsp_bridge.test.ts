@@ -353,10 +353,10 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
     assert.equal(initResult.capabilities.documentSymbolProvider, true);
     assert.equal(initResult.capabilities.workspaceSymbolProvider, true);
     assert.equal(initResult.capabilities.callHierarchyProvider, true);
-    assert.equal(
+    assert.deepEqual(
       initResult.capabilities.codeActionProvider,
-      undefined,
-      "codeActionProvider must stay reserved for issue #29"
+      { codeActionKinds: ["quickfix"] },
+      "codeActionProvider must advertise quickfix support"
     );
     assert.ok(
       initResult.capabilities.executeCommandProvider?.commands?.includes(
@@ -506,6 +506,28 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
     );
     assert.ok(wsSymbols.some((s) => s.name === "sync_helper"));
 
+    // 6c. textDocument/codeAction quickfix on AV002 line (0-based line 3: `sync_helper()`)
+    const codeActions = await rpc.sendRequest<
+      Array<{
+        title: string;
+        kind?: string;
+        edit?: { changes?: Record<string, Array<{ newText: string }>> };
+      }>
+    >("textDocument/codeAction", {
+      textDocument: { uri: appUri },
+      range: { start: { line: 3, character: 0 }, end: { line: 3, character: 20 } },
+      context: { diagnostics: [] },
+    });
+    assert.ok(
+      codeActions.some(
+        (a) =>
+          a.kind === "quickfix" &&
+          a.title.includes("AV002") &&
+          a.edit?.changes?.[appUri]?.[0]?.newText.includes("# asyncvet: ignore[AV002]")
+      ),
+      "textDocument/codeAction must return AV002 suppression quickfix"
+    );
+
     // 7. shutdown + exit
     const shutdownResult = await rpc.sendRequest<null>("shutdown");
     assert.equal(shutdownResult, null);
@@ -516,8 +538,21 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
   } finally {
     if (child.exitCode === null && !child.killed) {
       child.kill();
+      await Promise.race([
+        rpc.waitForExit().catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
     }
-    fs.rmSync(tmpWorkspace, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpWorkspace, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    } catch {
+      // Ignore transient Windows handle lock during failure teardown.
+    }
   }
 });
 
@@ -577,7 +612,20 @@ test("LSP emits DiagnosticTag.Unnecessary when warnUnusedIgnores is true", async
   } finally {
     if (child.exitCode === null && !child.killed) {
       child.kill();
+      await Promise.race([
+        rpc.waitForExit().catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
     }
-    fs.rmSync(tmpWorkspace, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpWorkspace, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    } catch {
+      // Ignore transient Windows handle lock during failure teardown.
+    }
   }
 });

@@ -56,6 +56,7 @@ class GuardViolation:
 _GUARD_LOCK = threading.RLock()
 _PATCH_REFCOUNT = 0
 _SAVED_ORIGINALS: dict[str, Any] = {}
+_LOOP_PATCHES: dict[int, tuple[asyncio.AbstractEventLoop, Any, Any, int]] = {}
 _FALLBACK_ORIGINALS: dict[str, Any] = {
     "time.sleep": time.sleep,
     "builtins.open": builtins.open,
@@ -383,7 +384,51 @@ class AsyncLoopGuard:
         self._active = True
         with _GUARD_LOCK:
             _install_patches()
+        self._install_loop_create_task_fallback()
         _CURRENT_GUARDS.set((*_CURRENT_GUARDS.get(), self))
+
+    def _install_loop_create_task_fallback(self) -> None:
+        loop = self._loop
+        if loop is None or isinstance(loop, asyncio.BaseEventLoop):
+            return
+        with _GUARD_LOCK:
+            key = id(loop)
+            existing = _LOOP_PATCHES.get(key)
+            if existing is not None:
+                saved_loop, orig, wrapper, count = existing
+                _LOOP_PATCHES[key] = (saved_loop, orig, wrapper, count + 1)
+                return
+            orig_create_task = loop.create_task
+
+            def _loop_guarded_create_task(
+                coro: Any, *args: Any, **kwargs: Any
+            ) -> asyncio.Task[Any]:
+                task: asyncio.Task[Any] = orig_create_task(coro, *args, **kwargs)
+                if not getattr(_IN_HOOK, "active", False):
+                    for guard in _CURRENT_GUARDS.get():
+                        if guard._active and guard._loop is loop:
+                            guard._register_spawned_task(task)
+                return task
+
+            loop.create_task = _loop_guarded_create_task  # type: ignore[method-assign]
+            _LOOP_PATCHES[key] = (loop, orig_create_task, _loop_guarded_create_task, 1)
+
+    def _uninstall_loop_create_task_fallback(self) -> None:
+        loop = self._loop
+        if loop is None or isinstance(loop, asyncio.BaseEventLoop):
+            return
+        with _GUARD_LOCK:
+            key = id(loop)
+            existing = _LOOP_PATCHES.get(key)
+            if existing is None:
+                return
+            saved_loop, orig, wrapper, count = existing
+            if count > 1:
+                _LOOP_PATCHES[key] = (saved_loop, orig, wrapper, count - 1)
+                return
+            if getattr(saved_loop, "create_task", None) is wrapper:
+                saved_loop.create_task = orig  # type: ignore[method-assign]
+            _LOOP_PATCHES.pop(key, None)
 
     def _deactivate_sync(self) -> None:
         if not self._active:
@@ -392,6 +437,7 @@ class AsyncLoopGuard:
         self._spawned_tasks.clear()
         remaining = tuple(g for g in _CURRENT_GUARDS.get() if g is not self and g._active)
         _CURRENT_GUARDS.set(remaining)
+        self._uninstall_loop_create_task_fallback()
         with _GUARD_LOCK:
             _uninstall_patches()
 

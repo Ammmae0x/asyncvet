@@ -28,9 +28,7 @@ Every built-in rule maps to one of five stability categories queryable via `asyn
 - CLI `--select`, `--ignore`, and `asyncvet explain <RULE>`
 - Programmatic `get_rule()` and `get_rule_stability()`
 
-Note: `AV014` remains intentionally reserved for contributor issue `#32`.
-
-## Built-in Rule Catalog (`30` Active Rules)
+## Built-in Rule Catalog (`31` Active Rules)
 
 | Rule ID | Name | Severity | Category | Stability | Since |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -47,6 +45,7 @@ Note: `AV014` remains intentionally reserved for contributor issue `#32`.
 | `AV011` | `unawaited-coroutine-call` | `error` | `correctness` | `stable` | `0.1.0` |
 | `AV012` | `blocking-iterator-in-async` | `warning` | `blocking` | `stable` | `0.1.0` |
 | `AV013` | `sync-lock-held-across-await` | `error` | `concurrency` | `stable` | `0.3.0` |
+| `AV014` | `unbounded-task-loop-fanout` | `warning` | `concurrency` | `stable` | `1.0.0` |
 | `AV015` | `unawaited-coroutine` | `error` | `correctness` | `stable` | `0.4.0` |
 | `AV016` | `async-loop-without-yield` | `warning` | `concurrency` | `stable` | `0.4.0` |
 | `AV017` | `unclosed-async-resource` | `warning` | `resource` | `stable` | `0.4.0` |

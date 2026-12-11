@@ -64,6 +64,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "docs/ASGI_MIDDLEWARE.md",
     "docs/PLUGINS.md",
     "docs/rules/AV013.md",
+    "docs/rules/AV014.md",
     "docs/rules/AV015.md",
     "docs/rules/AV016.md",
     "docs/rules/AV017.md",

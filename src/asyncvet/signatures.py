@@ -635,6 +635,46 @@ def _build_blocking_signatures() -> dict[str, BlockingSignature]:
                 )
             )
 
+    for search_cls, async_cls in (
+        ("elasticsearch.Elasticsearch", "elasticsearch.AsyncElasticsearch"),
+        ("opensearchpy.OpenSearch", "opensearchpy.AsyncOpenSearch"),
+    ):
+        for search_op in ("search", "index", "get", "delete", "bulk"):
+            sigs.append(
+                BlockingSignature(
+                    f"{search_cls}.{search_op}",
+                    f"executes synchronous search I/O `{search_cls}.{search_op}` on the event loop",
+                    f"Use `{async_cls}` and `await client.{search_op}(...)` "
+                    "or `asyncio.to_thread`.",
+                    "network",
+                )
+            )
+
+    for gcs_op in (
+        "upload_from_filename",
+        "upload_from_string",
+        "download_to_filename",
+        "download_as_bytes",
+    ):
+        sigs.append(
+            BlockingSignature(
+                f"google.cloud.storage.Blob.{gcs_op}",
+                f"performs blocking GCS transfer `Blob.{gcs_op}` on the event loop",
+                "Use `gcloud-aio-storage` or offload via `await asyncio.to_thread(...)`.",
+                "network",
+            )
+        )
+
+    for az_op in ("upload_blob", "download_blob", "delete_blob"):
+        sigs.append(
+            BlockingSignature(
+                f"azure.storage.blob.BlobClient.{az_op}",
+                f"performs blocking Azure Blob I/O `BlobClient.{az_op}` on the event loop",
+                f"Use `azure.storage.blob.aio.BlobClient` and `await blob.{az_op}(...)`.",
+                "network",
+            )
+        )
+
     return {sig.qualified_name: sig for sig in sigs}
 
 

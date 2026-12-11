@@ -25,7 +25,12 @@ from asyncvet.config import (
     parse_offload_spec,
 )
 from asyncvet.models import RawIntraDiagnostic
-from asyncvet.signatures import ASYNC_CM_DECORATORS, OFFLOAD_CALLABLES, OFFLOAD_METHOD_NAMES
+from asyncvet.signatures import (
+    ASYNC_CM_DECORATORS,
+    OFFLOAD_CALLABLES,
+    OFFLOAD_METHOD_NAMES,
+    SYNC_LOCK_TYPES,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +95,8 @@ class FunctionInfo:
     has_async_limiter: bool = False
     is_noreturn: bool = False
     returns_coroutine: bool = False
+    returns_task: bool = False
+    sync_lock_cm: str | None = None
     has_opaque_decorator: bool = False
     coro_var_drops: tuple[CoroVarDrop, ...] = ()
     local_element_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -751,6 +758,15 @@ _KNOWN_FACTORY_RETURN_TYPES: dict[str, str] = {
     "paramiko.SSHClient.open_sftp": "paramiko.SFTPClient",
     "paramiko.SFTPClient.from_transport": "paramiko.SFTPClient",
     "dns.resolver.get_default_resolver": "dns.resolver.Resolver",
+    "google.cloud.storage.Client.bucket": "google.cloud.storage.Bucket",
+    "google.cloud.storage.Client.get_bucket": "google.cloud.storage.Bucket",
+    "google.cloud.storage.Bucket.blob": "google.cloud.storage.Blob",
+    "azure.storage.blob.BlobServiceClient.get_blob_client": "azure.storage.blob.BlobClient",
+    "azure.storage.blob.ContainerClient.get_blob_client": "azure.storage.blob.BlobClient",
+    "azure.storage.blob.aio.BlobServiceClient.get_blob_client": (
+        "azure.storage.blob.aio.BlobClient"
+    ),
+    "azure.storage.blob.aio.ContainerClient.get_blob_client": ("azure.storage.blob.aio.BlobClient"),
 }
 
 
@@ -885,6 +901,16 @@ class _FunctionBodyCollector(ast.NodeVisitor):
                 self._returned_calls,
                 self.index,
             )
+        if not self.fn_info.is_async and not self.fn_info.has_overload_stub and self.fn_info.node:
+            dec_names = _decorator_dotted_names(
+                self.fn_info.node, self.module.imports, self.module.module_name
+            )
+            if "contextlib.contextmanager" in dec_names:
+                self.fn_info.sync_lock_cm = _detect_sync_cm_held_lock(
+                    self.fn_info.node,
+                    self.module,
+                    self._infer_expr_types,
+                )
 
     def _seed_param_types(self) -> None:
         if self.fn_info.node is None:
@@ -2671,6 +2697,178 @@ _NORETURN_ANNOTATIONS: frozenset[str] = frozenset(
 )
 
 
+_TASK_RETURN_ANNOTATIONS: frozenset[str] = frozenset({"asyncio.Task", "asyncio.tasks.Task"})
+_DIRECT_TASK_FACTORIES: frozenset[str] = frozenset(
+    {
+        "asyncio.create_task",
+        "asyncio.tasks.create_task",
+        "asyncio.Task",
+        "asyncio.tasks.Task",
+        "asyncio.ensure_future",
+        "asyncio.tasks.ensure_future",
+    }
+)
+
+
+def _is_direct_task_factory_call(
+    expr: ast.AST,
+    imports: dict[str, str],
+    module_name: str,
+) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    raw = expr_to_dotted(expr.func)
+    if not raw:
+        return False
+    resolved = _resolve_dotted(raw, imports, module_name)
+    if raw in _DIRECT_TASK_FACTORIES or resolved in _DIRECT_TASK_FACTORIES:
+        return True
+    return raw.endswith(".get_running_loop().create_task")
+
+
+def _fn_returns_task(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    imports: dict[str, str],
+    module_name: str,
+    *,
+    is_async_gen: bool,
+    is_async_cm: bool,
+    has_opaque: bool,
+) -> bool:
+    if is_async_gen or is_async_cm or has_opaque:
+        return False
+    if node.returns is not None:
+        for raw_ret in _unwrap_type_ast(node.returns):
+            res_ret = _resolve_dotted(raw_ret, imports, module_name)
+            if raw_ret in _TASK_RETURN_ANNOTATIONS or res_ret in _TASK_RETURN_ANNOTATIONS:
+                return True
+    task_vars: set[str] = set()
+    stack: list[ast.AST] = list(reversed(node.body))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if (
+            isinstance(cur, ast.Assign)
+            and len(cur.targets) == 1
+            and isinstance(cur.targets[0], ast.Name)
+        ):
+            if _is_direct_task_factory_call(cur.value, imports, module_name):
+                task_vars.add(cur.targets[0].id)
+            else:
+                task_vars.discard(cur.targets[0].id)
+        elif (
+            isinstance(cur, ast.AnnAssign)
+            and isinstance(cur.target, ast.Name)
+            and cur.value is not None
+        ):
+            if _is_direct_task_factory_call(cur.value, imports, module_name):
+                task_vars.add(cur.target.id)
+            else:
+                task_vars.discard(cur.target.id)
+        elif isinstance(cur, ast.Return) and cur.value is not None:
+            if _is_direct_task_factory_call(cur.value, imports, module_name):
+                return True
+            if isinstance(cur.value, ast.Name) and cur.value.id in task_vars:
+                return True
+        for field_name in cur._fields:
+            val = getattr(cur, field_name)
+            if isinstance(val, ast.AST) and not isinstance(val, _LEAF_AST_TYPES):
+                stack.append(val)
+            elif isinstance(val, list):
+                for item in reversed(val):
+                    if isinstance(item, ast.AST) and not isinstance(item, _LEAF_AST_TYPES):
+                        stack.append(item)
+    return False
+
+
+def _body_contains_yield(stmts: Sequence[ast.stmt]) -> bool:
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, (ast.Yield, ast.YieldFrom)):
+            return True
+        for child in ast.iter_child_nodes(cur):
+            if not isinstance(child, _LEAF_AST_TYPES):
+                stack.append(child)
+    return False
+
+
+def _detect_sync_cm_held_lock(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    mod: ModuleInfo,
+    infer_types: Any,
+) -> str | None:
+    """Return lock symbol if `@contextmanager` *fn_node* holds a sync lock across `yield`."""
+
+    def _lock_symbol(expr: ast.AST) -> str | None:
+        inferred = infer_types(expr)
+        if any(t in SYNC_LOCK_TYPES for t in inferred):
+            return expr_to_dotted(expr) or inferred[0]
+        if isinstance(expr, ast.Call):
+            raw = expr_to_dotted(expr.func)
+            if raw:
+                res = _resolve_dotted(raw, mod.imports, mod.module_name)
+                if res in SYNC_LOCK_TYPES:
+                    return res
+        return None
+
+    def _walk(stmts: Sequence[ast.stmt], *, under_lock: str | None = None) -> str | None:
+        acquired: str | None = None
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.With):
+                ctx_lock: str | None = None
+                for item in stmt.items:
+                    ctx_lock = _lock_symbol(item.context_expr)
+                    if ctx_lock is not None:
+                        break
+                held = ctx_lock or under_lock
+                if held is not None and _body_contains_yield(stmt.body):
+                    return held
+                hit = _walk(stmt.body, under_lock=held)
+                if hit is not None:
+                    return hit
+                continue
+            if isinstance(stmt, ast.Try):
+                for sub in (stmt.body, stmt.orelse, stmt.finalbody):
+                    hit = _walk(sub, under_lock=under_lock or acquired)
+                    if hit is not None:
+                        return hit
+                for h in stmt.handlers:
+                    hit = _walk(h.body, under_lock=under_lock or acquired)
+                    if hit is not None:
+                        return hit
+                continue
+            if isinstance(stmt, ast.If):
+                for sub in (stmt.body, stmt.orelse):
+                    hit = _walk(sub, under_lock=under_lock or acquired)
+                    if hit is not None:
+                        return hit
+                continue
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+            ):
+                if stmt.value.func.attr == "acquire":
+                    acquired = _lock_symbol(stmt.value.func.value) or acquired
+                elif stmt.value.func.attr == "release":
+                    rel = _lock_symbol(stmt.value.func.value)
+                    if rel is not None and rel == acquired:
+                        acquired = None
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
+                active = under_lock or acquired
+                if active is not None:
+                    return active
+        return None
+
+    return _walk(fn_node.body)
+
+
 def _resolve_function_return_types(index: ProjectIndex) -> None:
     """Populate `FunctionInfo.return_types` and `is_noreturn` from annotations and returns."""
     # Pass 1: explicit return annotations.
@@ -3015,6 +3213,14 @@ def _register_function(
         is_async_context_manager=is_async and is_cm,
         class_qualname=class_qual,
         node=node,
+        returns_task=_fn_returns_task(
+            node,
+            mod.imports,
+            mod.module_name,
+            is_async_gen=is_async and has_yield,
+            is_async_cm=is_async and is_cm,
+            has_opaque=has_opaque,
+        ),
         has_opaque_decorator=has_opaque,
         has_overload_stub=is_overload,
     )
@@ -3264,6 +3470,8 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
             "has_async_limiter": fn.has_async_limiter,
             "is_noreturn": fn.is_noreturn,
             **({"returns_coroutine": True} if fn.returns_coroutine else {}),
+            **({"returns_task": True} if fn.returns_task else {}),
+            **({"sync_lock_cm": fn.sync_lock_cm} if fn.sync_lock_cm is not None else {}),
             **({"has_opaque_decorator": True} if fn.has_opaque_decorator else {}),
             **(
                 {
@@ -3506,6 +3714,10 @@ def _deserialize_cached_module(
                 has_async_limiter=bool(fdata["has_async_limiter"]),
                 is_noreturn=bool(fdata.get("is_noreturn", False)),
                 returns_coroutine=bool(fdata.get("returns_coroutine", False)),
+                returns_task=bool(fdata.get("returns_task", False)),
+                sync_lock_cm=(
+                    str(fdata["sync_lock_cm"]) if fdata.get("sync_lock_cm") is not None else None
+                ),
                 has_opaque_decorator=bool(fdata.get("has_opaque_decorator", False)),
                 coro_var_drops=tuple(
                     CoroVarDrop(

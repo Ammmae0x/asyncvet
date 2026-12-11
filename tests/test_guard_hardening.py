@@ -514,3 +514,48 @@ async def test_guard_task_factory_taskgroup_context_kwarg_and_restore() -> None:
 
     assert asyncio.BaseEventLoop.create_task is orig_create_task
     assert guard_mod._PATCH_REFCOUNT == 0
+
+
+async def test_guard_intercepts_non_base_event_loop_create_task_without_double_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+
+    from asyncvet.guard import AsyncLoopGuard, LoopGuardConfig
+
+    class _CustomAbstractLoop(asyncio.AbstractEventLoop):
+        def __init__(self, delegate: asyncio.AbstractEventLoop) -> None:
+            self._delegate = delegate
+            self.tasks: list[asyncio.Task[Any]] = []
+
+        def create_task(self, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:  # type: ignore[override]
+            task: asyncio.Task[Any] = self._delegate.create_task(coro, **kwargs)
+            self.tasks.append(task)
+            return task
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._delegate, name)
+
+    real_loop = asyncio.get_running_loop()
+    custom_loop = _CustomAbstractLoop(real_loop)
+    orig_bound = custom_loop.create_task
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: custom_loop)
+
+    async def forever() -> None:
+        await asyncio.sleep(10)
+
+    leaked: list[asyncio.Task[Any]] = []
+    with pytest.raises(TaskLeakError):
+        async with AsyncLoopGuard(LoopGuardConfig(check_task_leaks=True)) as g1:
+            wrapped_once = custom_loop.create_task
+            assert wrapped_once != orig_bound
+            async with AsyncLoopGuard(LoopGuardConfig(check_task_leaks=True)) as g2:
+                assert custom_loop.create_task is wrapped_once
+                t = custom_loop.create_task(forever())
+                leaked.append(t)
+                assert t in g1._spawned_tasks and t in g2._spawned_tasks
+                assert guard_mod._LOOP_PATCHES[id(custom_loop)][3] == 2
+
+    assert leaked[0].cancelled() or leaked[0].done()
+    assert custom_loop.create_task == orig_bound
+    assert guard_mod._LOOP_PATCHES == {}

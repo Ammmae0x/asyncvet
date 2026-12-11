@@ -426,3 +426,59 @@ async def maybe_close(should_close: bool) -> None:
         assert [
             (d.location.line, d.symbol) for d in report.diagnostics if d.rule_id == "AV013"
         ] == [(12, "LOCK")]
+
+
+def test_av013_helper_contextmanager_and_aliased_exitstack(
+    analyze_source: Callable[..., AnalysisReport],
+) -> None:
+    report = analyze_source(
+        """
+import asyncio
+import contextlib
+import threading
+
+_lock = threading.Lock()
+_alock = asyncio.Lock()
+
+@contextlib.contextmanager
+def hold_sync_lock():
+    with _lock:
+        yield
+
+@contextlib.asynccontextmanager
+async def hold_async_lock():
+    async with _alock:
+        yield
+
+async def bad_helper_cm() -> None:
+    with hold_sync_lock():
+        await asyncio.sleep(0)
+
+async def bad_aliased_exitstack() -> None:
+    stack = contextlib.ExitStack()
+    with stack:
+        alias = stack
+        alias.enter_context(_lock)
+        await asyncio.sleep(0)
+
+async def good_helper_before_await() -> None:
+    with hold_sync_lock():
+        x = 1
+    await asyncio.sleep(0)
+    async with hold_async_lock():
+        await asyncio.sleep(0)
+"""
+    )
+    bad = [
+        d
+        for d in report.diagnostics
+        if d.rule_id == "AV013"
+        and d.enclosing_qualname.endswith(("bad_helper_cm", "bad_aliased_exitstack"))
+    ]
+    good = [
+        d
+        for d in report.diagnostics
+        if d.rule_id == "AV013" and d.enclosing_qualname.endswith("good_helper_before_await")
+    ]
+    assert len(bad) == 2, [d.message for d in bad]
+    assert good == []

@@ -818,6 +818,7 @@ def _merge_cli_overrides(
         enable_plugins=enable_plugins,
         warn_unused_ignores=warn_unused_ignores,
         baseline=config.baseline,
+        cancellation_boundaries=config.cancellation_boundaries,
     )
 
 

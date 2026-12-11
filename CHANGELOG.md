@@ -4,6 +4,17 @@ All notable changes to `asyncvet` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Rule `AV014` (`unbounded-task-loop-fanout`) ([#32](https://github.com/Ammmae0x/asyncvet/issues/32))**: Contiguous `AV001`–`AV031` **`31`-rule catalog** (`CACHE_SCHEMA_VERSION = "2.10"`, [docs/rules/AV014.md](docs/rules/AV014.md)). Detects `TaskGroup.create_task()`, `asyncio.create_task()`, and `anyio`/`trio` `start_soon()` inside unbounded `for` / `async for` loops without a `Semaphore`, `CapacityLimiter`, small constant `range(<= 20)` / literal bound, or in-loop drain.
+- **LSP Quick Fixes `textDocument/codeAction` ([#29](https://github.com/Ammmae0x/asyncvet/issues/29))**: Advertises `codeActionProvider` (`quickfix`) in `src/asyncvet/lsp.py`, generating inline suppression edits that either append `# asyncvet: ignore[AVxxx]` or merge new rule IDs into existing brackets while preserving trailing `-- reason` comments, verified in Python & VS Code E2E tests.
+- **Returned Task & `dict` Subscript Tracking (`AV005`) ([#18](https://github.com/Ammmae0x/asyncvet/issues/18), [#19](https://github.com/Ammmae0x/asyncvet/issues/19))**: Tracks `returns_task` across helper function boundaries (flagging discarded/unretained tasks while allowing `await sync_launcher()` and live containers) and detects static-key dict overwrites inside loops and unwaited task dictionaries (`asyncio.wait(tasks.values())` safe).
+- **Search & Cloud Blob Blocking Signatures ([#22](https://github.com/Ammmae0x/asyncvet/issues/22))**: Registers synchronous `elasticsearch.Elasticsearch`, `opensearchpy.OpenSearch`, `google.cloud.storage.Blob`, and `azure.storage.blob.BlobClient` blocking operations while exempting `AsyncElasticsearch`, `AsyncOpenSearch`, `aio`, and `offloaded` calls.
+- **`AV007` Bridge Expansion & Configurable `cancellation-boundaries` ([#26](https://github.com/Ammmae0x/asyncvet/issues/26))**: Recognizes assigned `res = cm.__enter__()` / `anyio.to_thread.run_sync(cm.__exit__, ...)` exit bridges and adds `cancellation-boundaries` / `cancellation_boundaries` config exemptions for ASGI server run loops.
+- **`AV013` Helper Context Managers & Aliased/Pre-Constructed `ExitStack` ([#27](https://github.com/Ammmae0x/asyncvet/issues/27))**: Tracks `@contextlib.contextmanager` sync-lock helpers (`sync_lock_cm`) and pre-constructed / aliased `ExitStack` bindings across `await`.
+- **Non-`BaseEventLoop` Guard Support ([#31](https://github.com/Ammmae0x/asyncvet/issues/31))**: Adds refcounted loop-instance `create_task` fallback interception in `src/asyncvet/guard.py` for non-`BaseEventLoop` / `uvloop`-style `AbstractEventLoop` implementations.
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

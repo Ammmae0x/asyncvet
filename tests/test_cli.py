@@ -75,8 +75,8 @@ def test_cli_doctor_text_json_and_invalid_config(
     payload = json.loads(capsys.readouterr().out)
     assert payload["asyncvet_version"] == __version__
     assert payload["config_valid"] is True
-    assert payload["rules"]["total"] == 30
-    assert payload["rules"]["enabled"] == 29
+    assert payload["rules"]["total"] == 31
+    assert payload["rules"]["enabled"] == 30
     assert isinstance(payload["pytest11_plugin"], dict)
     assert "hints" in payload
 
@@ -347,11 +347,11 @@ def test_cli_jobs_flag_config_and_unsafe_fixes_end_to_end(
     import asyncvet
     from asyncvet.indexer import index_paths
 
-    # Verify top-level middleware exports & AV014 reservation
+    # Verify top-level middleware exports & AV014 registration
     assert hasattr(asyncvet, "AsyncVetASGIMiddleware")
     assert hasattr(asyncvet, "RequestStallReport")
     assert hasattr(asyncvet, "ASGIStats")
-    assert asyncvet.get_rule("AV014") is None
+    assert asyncvet.get_rule("AV014") is not None
     assert asyncvet.get_rule("AV018") is not None
     assert asyncvet.get_rule("AV019") is not None
 

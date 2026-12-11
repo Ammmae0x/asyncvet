@@ -126,6 +126,13 @@ RULE_STABILITY: dict[str, RuleStability] = {
         category="concurrency",
         aliases=("sync-lock-held-across-await",),
     ),
+    "AV014": RuleStability(
+        rule_id="AV014",
+        stability="stable",
+        since_version="1.0.0",
+        category="concurrency",
+        aliases=("unbounded-task-loop-fanout", "unbounded-taskgroup-fanout"),
+    ),
     "AV015": RuleStability(
         rule_id="AV015",
         stability="stable",
