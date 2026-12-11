@@ -1589,13 +1589,19 @@ def _check_sync_locks_and_iterators_and_tasks(
                     raw_sink=raw_sink,
                 )
 
-    if has_lock_candidates and has_async_suspension and (has_with or has_acquire_call):
+    has_exitstack = has_with and any(
+        name in {"contextlib", "contextlib.ExitStack"} for name in mod.imports.values()
+    )
+    if has_async_suspension and (
+        (has_lock_candidates and (has_with or has_acquire_call)) or has_exitstack
+    ):
         _check_sync_lock_held_across_await(
             diagnostics,
             mod,
             fn,
             config,
             is_sync_lock_expr=_is_sync_lock_expr,
+            scope_nodes=scope_nodes if has_exitstack else (),
             get_cfg=get_cfg,
             occ_tracker=occ_tracker,
             raw_sink=raw_sink,
@@ -1611,6 +1617,43 @@ def _check_sync_locks_and_iterators_and_tasks(
         )
 
 
+def _rebinds_stack_name(node: ast.AST, name: str) -> bool:
+    if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        dotted = expr_to_dotted(node)
+        if dotted is not None and dotted.startswith(name + "."):
+            return True
+    return _binds_guard_name(node, name) or (
+        isinstance(node, (ast.Import, ast.ImportFrom))
+        and any((a.asname or a.name.partition(".")[0]) == name for a in node.names)
+    )
+
+
+def _direct_exitstack_scopes(
+    scope_nodes: Sequence[ast.AST], mod: ModuleInfo, fn: FunctionInfo
+) -> dict[str, set[ast.AST]]:
+    """Map uniquely bound imported ExitStack receivers to their lexical scopes."""
+    scopes: dict[str, set[ast.AST]] = {}
+    for stmt in scope_nodes:
+        if not isinstance(stmt, ast.With):
+            continue
+        for item in stmt.items:
+            target = item.optional_vars
+            constructor = _zero_arg_call(item.context_expr)
+            if not isinstance(target, ast.Name) or constructor is None:
+                continue
+            name = target.id
+            if not _guard_refers_to_import(
+                constructor.func, frozenset({"contextlib.ExitStack"}), mod, fn
+            ):
+                continue
+            if any(
+                other is not target and _rebinds_stack_name(other, name) for other in scope_nodes
+            ):
+                continue
+            scopes[name] = set(_walk_own_scope(stmt))
+    return scopes
+
+
 def _check_sync_lock_held_across_await(
     diagnostics: list[Diagnostic],
     mod: ModuleInfo,
@@ -1618,6 +1661,7 @@ def _check_sync_lock_held_across_await(
     config: AsyncVetConfig,
     *,
     is_sync_lock_expr: Callable[[ast.AST], str | None],
+    scope_nodes: Sequence[ast.AST],
     get_cfg: Callable[[], ControlFlowGraph] | None = None,
     occ_tracker: dict[tuple[str, str, str, str, str], int] | None = None,
     raw_sink: list[RawIntraDiagnostic] | None = None,
@@ -1627,6 +1671,54 @@ def _check_sync_lock_held_across_await(
         return
     resolve_lock = is_sync_lock_expr
     emitted: set[tuple[str, int, int]] = set()
+    stack_scopes = _direct_exitstack_scopes(scope_nodes, mod, fn)
+    direct_calls = (
+        {
+            stmt.value
+            for stmt in scope_nodes
+            if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign))
+            and isinstance(stmt.value, ast.Call)
+        }
+        if stack_scopes
+        else set()
+    )
+    # None means pop_all() transferred the callbacks to an untracked stack.
+    StackLocks = set[tuple[str | None, str]]
+
+    def _owned_stack_locks(node: ast.AST, held: StackLocks) -> set[str]:
+        # Exception edges may bypass the synthetic with_exit block.
+        return {lock for stack, lock in held if stack is None or node in stack_scopes[stack]}
+
+    def _clear_stack(held: StackLocks, stack: str) -> None:
+        held.difference_update({pair for pair in held if pair[0] == stack})
+
+    def _apply_stack_call(node: ast.Call, held: StackLocks) -> None:
+        if not isinstance(node.func, ast.Attribute) or not isinstance(node.func.value, ast.Name):
+            return
+        stack = node.func.value.id
+        if node not in stack_scopes.get(stack, ()):
+            return
+        method = node.func.attr
+        if method == "enter_context" and len(node.args) == 1 and not node.keywords:
+            expr = node.args[0]
+            if isinstance(expr, ast.Call) and not _guard_refers_to_import(
+                expr.func, SYNC_LOCK_TYPES, mod, fn
+            ):
+                return
+            lock = resolve_lock(expr)
+            if lock is None:
+                return
+            if (
+                isinstance(expr, ast.Name)
+                and expr.id not in fn.local_types
+                and any(_rebinds_stack_name(other, expr.id) for other in scope_nodes)
+            ):
+                return
+            held.add((stack, lock))
+        elif method == "close" and node in direct_calls and not node.args and not node.keywords:
+            _clear_stack(held, stack)
+        elif method == "pop_all" and not node.args and not node.keywords:
+            held.update({(None, lock) for owner, lock in held if owner == stack})
 
     def _emit_suspension(node: ast.AST, lock_name: str, action: str) -> None:
         line = getattr(node, "lineno", fn.line)
@@ -1673,6 +1765,7 @@ def _check_sync_lock_held_across_await(
         node: ast.AST,
         with_locks: set[str],
         acquired: set[str],
+        stack_locks: StackLocks,
     ) -> set[str]:
         """Inspect *node* for suspension points & explicit acquire/release, returning new state."""
         cur_acquired = set(acquired)
@@ -1680,27 +1773,33 @@ def _check_sync_lock_held_across_await(
             return cur_acquired
 
         if isinstance(node, ast.Await):
-            cur_acquired = _scan_expr(node.value, with_locks, cur_acquired)
-            for lock_name in sorted(with_locks | cur_acquired):
+            cur_acquired = _scan_expr(node.value, with_locks, cur_acquired, stack_locks)
+            for lock_name in sorted(
+                with_locks | cur_acquired | _owned_stack_locks(node, stack_locks)
+            ):
                 _emit_suspension(node, lock_name, "await")
             return cur_acquired
 
         if isinstance(node, ast.comprehension):
-            cur_acquired = _scan_expr(node.iter, with_locks, cur_acquired)
+            cur_acquired = _scan_expr(node.iter, with_locks, cur_acquired, stack_locks)
             if node.is_async:
-                for lock_name in sorted(with_locks | cur_acquired):
+                for lock_name in sorted(
+                    with_locks | cur_acquired | _owned_stack_locks(node, stack_locks)
+                ):
                     _emit_suspension(node.target, lock_name, "async for")
             for elt in (node.target, *node.ifs):
-                cur_acquired = _scan_expr(elt, with_locks, cur_acquired)
+                cur_acquired = _scan_expr(elt, with_locks, cur_acquired, stack_locks)
             return cur_acquired
 
         if isinstance(node, ast.Call):
             for child in node.args:
-                cur_acquired = _scan_expr(child, with_locks, cur_acquired)
+                cur_acquired = _scan_expr(child, with_locks, cur_acquired, stack_locks)
             for kw in node.keywords:
-                cur_acquired = _scan_expr(kw.value, with_locks, cur_acquired)
+                cur_acquired = _scan_expr(kw.value, with_locks, cur_acquired, stack_locks)
             if isinstance(node.func, ast.Attribute) and not isinstance(node.func.value, ast.Name):
-                cur_acquired = _scan_expr(node.func.value, with_locks, cur_acquired)
+                cur_acquired = _scan_expr(node.func.value, with_locks, cur_acquired, stack_locks)
+            if stack_scopes:
+                _apply_stack_call(node, stack_locks)
             acq = _match_lock_method(node, "acquire")
             if acq is not None:
                 cur_acquired.add(acq)
@@ -1710,22 +1809,24 @@ def _check_sync_lock_held_across_await(
             return cur_acquired
 
         for sub_node in ast.iter_child_nodes(node):
-            cur_acquired = _scan_expr(sub_node, with_locks, cur_acquired)
+            cur_acquired = _scan_expr(sub_node, with_locks, cur_acquired, stack_locks)
         return cur_acquired
 
     cfg = get_cfg() if get_cfg is not None else build_cfg(fn.node)
-    State = tuple[frozenset[str], frozenset[str]]
-    empty_state: State = (frozenset(), frozenset())
+    State = tuple[frozenset[str], frozenset[str], frozenset[tuple[str | None, str]]]
+    empty_state: State = (frozenset(), frozenset(), frozenset())
 
     def _meet(states: list[State]) -> State:
         if not states:
             return empty_state
         wl: set[str] = set()
         acq: set[str] = set()
-        for w_s, a_s in states:
+        held: StackLocks = set()
+        for w_s, a_s, stack_s in states:
             wl.update(w_s)
             acq.update(a_s)
-        return frozenset(wl), frozenset(acq)
+            held.update(stack_s)
+        return frozenset(wl), frozenset(acq), frozenset(held)
 
     # Pre-index `if lock.acquire():` entry blocks.
     acquire_guard_by_then: dict[int, str] = {}
@@ -1742,6 +1843,7 @@ def _check_sync_lock_held_across_await(
     def _transfer(bid: int, in_state: State) -> State:
         with_locks = set(in_state[0])
         acquired = set(in_state[1])
+        stack_locks = set(in_state[2])
         if bid in acquire_guard_by_then:
             acquired.add(acquire_guard_by_then[bid])
 
@@ -1750,39 +1852,48 @@ def _check_sync_lock_held_across_await(
             if ev_kind == "with_enter":
                 if isinstance(ev_node, ast.With):
                     for item in ev_node.items:
-                        acquired = _scan_expr(item.context_expr, with_locks, acquired)
+                        acquired = _scan_expr(item.context_expr, with_locks, acquired, stack_locks)
+                        if isinstance(item.optional_vars, ast.Name):
+                            # A loop can reenter this lexical scope with a new stack.
+                            _clear_stack(stack_locks, item.optional_vars.id)
                         lname = resolve_lock(item.context_expr)
                         if isinstance(lname, str):
                             with_locks.add(lname)
                 elif isinstance(ev_node, ast.AsyncWith):
-                    for lname in sorted(with_locks | acquired):
+                    for lname in sorted(
+                        with_locks | acquired | _owned_stack_locks(ev_node, stack_locks)
+                    ):
                         _emit_suspension(ev_node, lname, "async with")
                     for item in ev_node.items:
-                        acquired = _scan_expr(item.context_expr, with_locks, acquired)
+                        acquired = _scan_expr(item.context_expr, with_locks, acquired, stack_locks)
             elif ev_kind == "with_exit" and isinstance(ev_node, ast.With):
                 for item in ev_node.items:
                     lname = resolve_lock(item.context_expr)
                     if isinstance(lname, str):
                         with_locks.discard(lname)
+                    if isinstance(item.optional_vars, ast.Name):
+                        _clear_stack(stack_locks, item.optional_vars.id)
             elif ev_kind in {"if_test", "match_subject", "match_guard"}:
                 if _match_lock_method(ev_node, "acquire") is None:
-                    acquired = _scan_expr(ev_node, with_locks, acquired)
+                    acquired = _scan_expr(ev_node, with_locks, acquired, stack_locks)
             elif ev_kind == "loop_head":
                 if isinstance(ev_node, ast.AsyncFor):
-                    acquired = _scan_expr(ev_node.iter, with_locks, acquired)
-                    for lname in sorted(with_locks | acquired):
+                    acquired = _scan_expr(ev_node.iter, with_locks, acquired, stack_locks)
+                    for lname in sorted(
+                        with_locks | acquired | _owned_stack_locks(ev_node, stack_locks)
+                    ):
                         _emit_suspension(ev_node, lname, "async for")
                 elif isinstance(ev_node, ast.For):
-                    acquired = _scan_expr(ev_node.iter, with_locks, acquired)
+                    acquired = _scan_expr(ev_node.iter, with_locks, acquired, stack_locks)
                 elif isinstance(ev_node, ast.While):
-                    acquired = _scan_expr(ev_node.test, with_locks, acquired)
+                    acquired = _scan_expr(ev_node.test, with_locks, acquired, stack_locks)
             elif ev_kind == "stmt" and isinstance(ev_node, ast.stmt):
                 if isinstance(ev_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     continue
                 for child in ast.iter_child_nodes(ev_node):
-                    acquired = _scan_expr(child, with_locks, acquired)
+                    acquired = _scan_expr(child, with_locks, acquired, stack_locks)
 
-        return frozenset(with_locks), frozenset(acquired)
+        return frozenset(with_locks), frozenset(acquired), frozenset(stack_locks)
 
     solve_forward_dataflow(
         cfg,

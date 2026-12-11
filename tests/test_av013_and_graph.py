@@ -279,3 +279,150 @@ async def sleepy_endpoint() -> None:
         assert not line.strip().endswith(" end")
 
     assert main(["graph", str(tmp_path / "missing_dir")]) == 2
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+from contextlib import ExitStack as Stack
+from threading import Lock as ThreadLock
+
+async def example() -> None:
+    with Stack() as stack:
+        stack.enter_context(ThreadLock())
+        await pause()  # flagged: threading.Lock
+        stack.close()
+        await pause()
+        stack.enter_context(ThreadLock())
+        await pause()  # flagged: threading.Lock
+    await pause()
+""",
+        """
+import contextlib as ctx
+import threading
+
+OUTER = threading.Lock()
+INNER = threading.RLock()
+
+async def example() -> None:
+    with ctx.ExitStack() as stack:
+        stack.enter_context(OUTER)
+        with ctx.ExitStack() as other:
+            other.enter_context(INNER)
+            other.close()
+            await pause()  # flagged: OUTER
+        await pause()  # flagged: OUTER
+    await pause()
+""",
+        """
+from contextlib import ExitStack
+import threading
+
+LOCK = threading.Lock()
+
+async def example() -> None:
+    with ExitStack() as stack:
+        stack.enter_context(LOCK)
+        transferred = stack.pop_all()
+        stack.close()
+        await pause()  # flagged: LOCK
+    await pause()  # flagged: LOCK
+""",
+        """
+import asyncio
+import contextlib
+import threading
+from contextlib import ExitStack
+
+LOCK = threading.Lock()
+
+async def fake_constructor(ExitStack) -> None:
+    with ExitStack() as stack:
+        stack.enter_context(LOCK)
+        await pause()
+
+async def shadowed_lock(LOCK) -> None:
+    with ExitStack() as stack:
+        stack.enter_context(LOCK)
+        await pause()
+
+async def rebound_stack(other) -> None:
+    with ExitStack() as stack:
+        stack = other
+        stack.enter_context(LOCK)
+        await pause()
+
+async def safe_lock() -> None:
+    with ExitStack() as stack:
+        stack.enter_context(asyncio.Lock())
+        await pause()
+
+async def async_stack() -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        stack.enter_context(LOCK)
+        await pause()
+
+async def exception_exit() -> None:
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(LOCK)
+            raise ValueError()
+    except ValueError:
+        await pause()
+
+async def loop_reenters_stack() -> None:
+    for _ in range(2):
+        try:
+            with ExitStack() as stack:
+                await pause()
+                stack.enter_context(LOCK)
+                raise ValueError()
+        except ValueError:
+            await pause()
+""",
+    ],
+)
+def test_av013_direct_exitstack_scopes(
+    analyze_source: Callable[..., AnalysisReport],
+    source: str,
+) -> None:
+    expected = [
+        (line_no, line.split("# flagged: ", 1)[1])
+        for line_no, line in enumerate(source.splitlines(), start=1)
+        if "# flagged: " in line
+    ]
+    report = analyze_source(source)
+    assert [(d.location.line, d.symbol) for d in report.diagnostics if d.rule_id == "AV013"] == (
+        expected
+    )
+
+
+def test_av013_exitstack_cache_parity_and_branching_close(tmp_path: Path) -> None:
+    source = tmp_path / "branching.py"
+    source.write_text(
+        """
+from contextlib import ExitStack
+import threading
+
+LOCK = threading.Lock()
+
+async def maybe_close(should_close: bool) -> None:
+    with ExitStack() as stack:
+        stack.enter_context(LOCK)
+        if should_close:
+            stack.close()
+        await pause()
+    await pause()
+""",
+        encoding="utf-8",
+    )
+    options = [
+        AsyncVetConfig(use_cache=False),
+        AsyncVetConfig(use_cache=True, cache_dir=str(tmp_path / ".cache")),
+    ]
+    for config in [options[0], options[1], options[1]]:
+        report = analyze_paths([source], config=config, root=tmp_path)
+        assert [
+            (d.location.line, d.symbol) for d in report.diagnostics if d.rule_id == "AV013"
+        ] == [(12, "LOCK")]
