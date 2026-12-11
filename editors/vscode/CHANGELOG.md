@@ -4,6 +4,13 @@ All notable changes to the `asyncvet` VS Code extension are documented in this f
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this extension adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-11
+
+### Added
+
+- **LSP Quick Fixes (`textDocument/codeAction`)**: Supports server-provided `quickfix` actions to suppress diagnostics with `# asyncvet: ignore[AVxxx]` or merge into existing bracketed ignores while preserving trailing `-- reason` comments.
+- **`AV014` (`unbounded-task-loop-fanout`) Rule Catalog Support**: Added `AV014` to the built-in quick-ignore/explain rule picker for full `31`-rule `AV001`–`AV031` coverage.
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 from asyncvet.analyzer import analyze_paths
 from asyncvet.audit import AuditReport, RefactorRecommendation, build_audit_report

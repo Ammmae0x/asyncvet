@@ -4,7 +4,7 @@ All notable changes to `asyncvet` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.1] - 2026-12-11
 
 ### Added
 - **Rule `AV014` (`unbounded-task-loop-fanout`) ([#32](https://github.com/Ammmae0x/asyncvet/issues/32))**: Contiguous `AV001`–`AV031` **`31`-rule catalog** (`CACHE_SCHEMA_VERSION = "2.10"`, [docs/rules/AV014.md](docs/rules/AV014.md)). Detects `TaskGroup.create_task()`, `asyncio.create_task()`, and `anyio`/`trio` `start_soon()` inside unbounded `for` / `async for` loops without a `Semaphore`, `CapacityLimiter`, small constant `range(<= 20)` / literal bound, or in-loop drain.

@@ -2,7 +2,7 @@
   "name": "asyncvet",
   "displayName": "AsyncVet \u2014 Async Python Static Analyzer & Call Graph",
   "description": "Zero-dependency inter-procedural async Python static analysis, blocking call-graph visualization, inlay hints, rule explanations, and safe auto-fixes powered by asyncvet.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "ammmae0x",
   "license": "MIT",
   "icon": "media/icon.png",

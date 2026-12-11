@@ -316,7 +316,7 @@ describe("Live AsyncVet CLI integration", () => {
         configuration: { properties: Record<string, unknown> };
       };
     };
-    assert.equal(pkg.version, "1.0.0");
+    assert.equal(pkg.version, "1.0.1");
     const cmds = new Set(pkg.contributes.commands.map((c) => c.command));
     for (const expected of [
       "asyncvet.runAudit",
