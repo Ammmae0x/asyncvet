@@ -4,6 +4,14 @@ All notable changes to the `asyncvet` VS Code extension are documented in this f
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this extension adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-11
+
+### Added
+
+- **LSP Call Hierarchy**: `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, and `callHierarchy/outgoingCalls` let you trace every upstream `async def` that reaches a blocking sink.
+- **Clickable Rule Codes**: Diagnostics now carry `codeDescription.href` links to `docs/rules/AVxxx.md`.
+- **Opt-In CodeLens**: `asyncvet.codeLens.enabled` (default `false`) shows lenses above `async def` functions with blocking or deadlock findings and opens the blocking call graph.
+
 ## [0.5.1] - 2026-12-10
 
 ### Changed

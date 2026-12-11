@@ -327,6 +327,7 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
 
   const rpc = new StdioJsonRpcClient(child);
   const appUri = pathToFileURL(appPath).href;
+  const helpersUri = pathToFileURL(helpersPath).href;
 
   try {
     // 1. initialize
@@ -335,6 +336,8 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
         hoverProvider?: boolean;
         inlayHintProvider?: boolean;
         executeCommandProvider?: { commands?: string[] };
+        callHierarchyProvider?: boolean;
+        codeActionProvider?: unknown;
       };
     }>("initialize", {
       processId: process.pid,
@@ -345,6 +348,12 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
 
     assert.equal(initResult.capabilities.hoverProvider, true);
     assert.equal(initResult.capabilities.inlayHintProvider, true);
+    assert.equal(initResult.capabilities.callHierarchyProvider, true);
+    assert.equal(
+      initResult.capabilities.codeActionProvider,
+      undefined,
+      "codeActionProvider must stay reserved for issue #29"
+    );
     assert.ok(
       initResult.capabilities.executeCommandProvider?.commands?.includes(
         "asyncvet.blockingGraph"
@@ -359,6 +368,7 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
       uri: string;
       diagnostics: Array<{
         code?: string;
+        codeDescription?: { href?: string };
         message: string;
         relatedInformation?: Array<{
           location: { uri: string };
@@ -389,6 +399,10 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
       Array.isArray(av002.relatedInformation) &&
         av002.relatedInformation.length > 0,
       "Expected non-empty relatedInformation call chain on AV002 diagnostic"
+    );
+    assert.equal(
+      av002.codeDescription?.href,
+      "https://github.com/Ammmae0x/asyncvet/blob/main/docs/rules/AV002.md"
     );
 
     // 3. textDocument/hover on sync_helper() line (0-based line 3)
@@ -427,7 +441,37 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
       `Expected offloaded inlay hint in ${JSON.stringify(inlayHints)}`
     );
 
-    // 5. workspace/executeCommand for asyncvet.blockingGraph
+    // 5. Call hierarchy: prepare at sync_helper definition -> incoming endpoint.
+    const prepared = await rpc.sendRequest<
+      Array<{ name: string; detail?: string; data: { symbol: string } }>
+    >("textDocument/prepareCallHierarchy", {
+      textDocument: { uri: helpersUri },
+      position: { line: 1, character: 0 },
+    });
+    assert.ok(prepared.length > 0, "Expected a CallHierarchyItem");
+    assert.equal(prepared[0].name, "sync_helper");
+
+    const incoming = await rpc.sendRequest<
+      Array<{ name: string; fromRanges: Array<{ start: { line: number } }> }>
+    >("callHierarchy/incomingCalls", { item: prepared[0] });
+    assert.ok(
+      incoming.some((entry) => entry.name === "endpoint"),
+      `Expected endpoint in incoming calls: ${JSON.stringify(incoming)}`
+    );
+    const endpointEntry = incoming.find((entry) => entry.name === "endpoint");
+    assert.ok(endpointEntry && endpointEntry.fromRanges.length > 0);
+    assert.equal(endpointEntry.fromRanges[0].start.line, 3);
+
+    const outgoing = await rpc.sendRequest<Array<{ name: string }>>(
+      "callHierarchy/outgoingCalls",
+      { item: { data: { symbol: "app.endpoint" } } }
+    );
+    assert.ok(
+      outgoing.some((entry) => entry.name === "sync_helper"),
+      `Expected sync_helper in outgoing calls: ${JSON.stringify(outgoing)}`
+    );
+
+    // 6. workspace/executeCommand for asyncvet.blockingGraph
     const graphMermaid = await rpc.sendRequest<string>(
       "workspace/executeCommand",
       {
@@ -444,7 +488,7 @@ test("end-to-end stdio JSON-RPC bridge with real asyncvet lsp server", async () 
     assert.ok(graphMermaid.includes("time.sleep"));
     assert.ok(graphMermaid.includes("endpoint"));
 
-    // 6. shutdown + exit
+    // 7. shutdown + exit
     const shutdownResult = await rpc.sendRequest<null>("shutdown");
     assert.equal(shutdownResult, null);
 

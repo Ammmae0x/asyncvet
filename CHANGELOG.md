@@ -4,6 +4,23 @@ All notable changes to `asyncvet` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-11
+
+### Added
+- **Compiler-Grade Concurrency & Deadlock Rules `AV023`–`AV025` (`src/asyncvet/lock_and_fanout_rules.py`, [docs/rules/AV023.md](docs/rules/AV023.md), [docs/rules/AV024.md](docs/rules/AV024.md), [docs/rules/AV025.md](docs/rules/AV025.md))**: Brings the active rule set to **`24`** (`AV014` stays reserved for `#32`, `CACHE_SCHEMA_VERSION = "2.8"`). Every rule is lazy-gated by a source byte scan and an own-scope AST pass, so functions without fan-out, locks, or `cancel()` pay near-zero cost.
+  - **`AV023` (`unbounded-concurrency-gather`)**: Dynamic comprehension and accumulated-task `asyncio.gather` fan-out without a `Semaphore`, `BoundedSemaphore`, `CapacityLimiter`, or fixed-size chunk. AV006 keeps the classic comprehension case; AV023 reports the additional task-list patterns without duplicate diagnostics.
+  - **`AV024` (`async-lock-order-inversion`)**: Per-class/module AB-BA lock-order graph with nested `async with`, `await lock.acquire()`, and transitive `await self.helper()` edges up to 4 hops. Reciprocal pairs and longer cycles emit exactly one deterministic diagnostic.
+  - **`AV025` (`cancelled-task-not-awaited`)**: Tracks `Task` locals from `create_task`/`ensure_future`/`TaskGroup`/annotations and reports `cancel()` without a later `await`, gather, or return.
+- **Async Architecture Audit (`src/asyncvet/audit.py`, `asyncvet audit`)**: Readiness score `0`–`100` with `A`–`F` grade, exact `CallGraph`-based `RefactorRecommendation` ROI, `ModuleRisk` ranking, `text`/`json`/`markdown`/`html` output, and a `--min-score` CI gate.
+- **Suppression Debt Governance (`src/asyncvet/suppressions.py`, `asyncvet suppressions`)**: Used/unused and explained/unexplained suppression tracking with `--fail-on-unused`, `--fail-on-unexplained`, and `--max-suppressions N` ratchet gates.
+- **LSP Call Hierarchy, Clickable Rules & Opt-In CodeLens (`src/asyncvet/lsp.py`, `editors/vscode/` `0.6.0`)**: `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`, `codeDescription.href` on every built-in diagnostic, and `asyncvet.codeLens.enabled` (default `false`). `codeActionProvider` remains absent (reserved for `#29`).
+- **Stdlib Watch Mode (`asyncvet check --watch`, `cli.py`)**: Pure-stdlib polling watch mode with `--watch-interval`, incremental cache reuse, and clean Ctrl+C exit (contributed by @friedman-max in #40, closing #24).
+- **Opt-In Runtime Guard Summary (`pytest --asyncvet-summary`, `pytest_plugin.py`)**: Per-session terminal summary reporting guarded test counts, peak measured loop lag, and violation counts by kind (contributed by @friedman-max in #41, refs #31).
+- **Direct `ExitStack` Lock Tracking (`AV013`, `analyzer.py`, `docs/rules/AV013.md`)**: Tracks synchronous threading locks entered via `contextlib.ExitStack.enter_context()` across `await` boundaries, handling `close()`, `pop_all()`, and scope exit (contributed by @friedman-max in #42, refs #27).
+- **Spreadsheet & DataFrame Blocking Signatures (`signatures.py`)**: Registers synchronous `openpyxl.load_workbook`, `pandas.read_csv`, `pandas.read_excel`, and `pandas.read_sql` calls (contributed by @friedman-max in #39, refs #22).
+- **Deterministic Stdlib AST Fuzz & Crash-Resilience Suite (`tests/test_ast_fuzz_resilience.py`)**: Fixed-seed pure-stdlib AST fuzzing across Python 3.11–3.14 syntax forms (`match`/`case`, `try`/`except*`, walrus comprehensions, PEP 695 generics, cyclic star imports) (contributed by @techkayacodes in #38, closing #25).
+- **18-Repository Validation**: Added `tornadoweb/tornado` and `django/channels` to `scripts/benchmark_corpus.py` and [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md).
+
 ## [0.6.0] - 2026-12-10
 
 ### Added

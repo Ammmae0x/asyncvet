@@ -11,7 +11,7 @@
 `asyncvet` catches the async production bugs that intra-procedural linters (`ruff`, `flake8-async`) and type checkers (`mypy`, `pyright`) miss:
 
 - **Transitive blocking I/O (`AV002`)** across multi-file synchronous helper call chains, `Protocol` / `ABC` interfaces, and FastAPI/Litestar dependency injections (`async def endpoint()` → `service.process()` → `gateway.charge()` → `requests.post(...)`), with exact hop-by-hop call paths.
-- **Sync locks in async code (`AV003`, `AV013`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file & CFG-tracked unawaited coroutines (`AV011`, `AV015`)**, **blocking filesystem iterators (`AV012`)**, **unbounded `while` loops without `await`/`yield` (`AV016`)**, **unclosed async HTTP/DB/WebSocket resources (`AV017`)**, **shared mutable state races across `await` (`AV018`)**, and **unclosed manually stepped async generators (`AV019`)**.
+- **Async architecture audit (`asyncvet audit`)**, **suppression governance (`asyncvet suppressions`)**, **AB-BA lock-order deadlocks (`AV024`)**, **unbounded fan-out (`AV023`)**, **cancelled tasks that are never awaited (`AV025`)**, and **sync locks in async code (`AV003`, `AV013`)**, **nested event-loop runs (`AV004`)**, **dangling/loop-overwritten `create_task()` (`AV005`)**, **unbounded `asyncio.gather(*...)` (`AV006`)**, **`CancelledError` swallowing (`AV007`)**, **recursive async retries (`AV008`)**, **`return`/`break`/`continue` in async `finally` (`AV009`)**, **`yield` in async-generator cleanup (`AV010`)**, **cross-file & CFG-tracked unawaited coroutines (`AV011`, `AV015`)**, **blocking filesystem iterators (`AV012`)**, **unbounded `while` loops without `await`/`yield` (`AV016`)**, **unclosed async HTTP/DB/WebSocket resources (`AV017`)**, **shared mutable state races across `await` (`AV018`)**, and **unclosed manually stepped async generators (`AV019`)**.
 - **Multi-Core CFG + Type-Flow Engine, CI Diff & Surgical Auto-Fixer (`parallel.py`, `cfg.py`, `dataflow.py`, `fixer.py`, `fix_recipes.py`, `report_diff.py`)**: Windows `spawn`-safe multi-core cold indexing (`--jobs auto`, `100%` diagnostic parity), intra-procedural Basic-Block CFG dataflow (`AV013`, `AV015`–`AV019`), line-shift-resilient CI report diffing (`asyncvet compare`), and format-preserving auto-fixes (`SAFE`-only by default via `asyncvet fix`, plus opt-in `--unsafe-fixes` for `AV001` `asyncio.to_thread` and `AV017` `async with`).
 - **Zero-dependency Language Server (`asyncvet lsp`), visual call graphs (`asyncvet graph`), PR/HTML reports, live stall flight recorder (`asyncvet trace`), & Production ASGI 3.0 Middleware (`AsyncVetASGIMiddleware`)**: Inline editor diagnostics, hover, inlay hints, Mermaid graph commands, PR-ready `--format markdown`, XSS-hardened standalone `--format html` reports, Chrome/Perfetto JSON stall profiling, and zero-dependency `Server-Timing` event-loop lag middleware built strictly on Python 3.11+ stdlib.
 - **Runtime `pytest` event-loop guard (`pytest --asyncvet`)** that fails tests immediately when `time.sleep`, synchronous `open()`, blocking `socket.connect()`, `subprocess.run`, `sqlite3.connect()`, leaked background `Task`s, or excessive event-loop lag occur on the event-loop thread—while allowing `asyncio.to_thread()` and non-blocking `asyncio` I/O.
@@ -204,7 +204,7 @@ app = AsyncVetASGIMiddleware(
 
 ---
 
-## Built-in Rules (21 Active Rules: `AV001`–`AV013`, `AV015`–`AV022`)
+## Built-in Rules (24 Active Rules: `AV001`–`AV013`, `AV015`–`AV025`)
 
 | Rule ID | Name | Severity | Summary |
 | :--- | :--- | :--- | :--- |
@@ -229,6 +229,9 @@ app = AsyncVetASGIMiddleware(
 | `AV020` | `fire-and-forget-task` | `warning` | Fire-and-forget `create_task()` call without a strong reference across all CFG paths. |
 | `AV021` | `sync-context-manager-in-async` | `warning` | Blocking synchronous `with` context manager (`open`, `requests.Session`, `httpx.Client`, `sqlite3.connect`, `socket.socket`) in `async def`. |
 | `AV022` | `async-lock-reentrant-deadlock` | `error` | Non-reentrant `asyncio.Lock`/`anyio.Lock`/`trio.Lock` re-acquired intra-procedurally or across `self.<method>()` calls. |
+| `AV023` | `unbounded-concurrency-gather` | `warning` | Dynamic `asyncio.gather` fan-out over task lists or comprehensions with no `Semaphore`/`CapacityLimiter` bound. |
+| `AV024` | `async-lock-order-inversion` | `error` | Inter-procedural AB-BA async lock-order cycle across methods (including `await self.helper()` hops). |
+| `AV025` | `cancelled-task-not-awaited` | `warning` | `Task.cancel()` called without awaiting, gathering, or returning the task before the function exits. |
 
 ---
 
@@ -284,7 +287,7 @@ repos:
 
 ## Real-World Validation
 
-Validated across **16 production Python async repositories** (`1,853` files, `24,748` indexed functions, `0` parse errors, `0` `AV013`/`AV015`/`AV018`/`AV019`/`AV020`/`AV021`/`AV022` false positives, `0` `AV017` false positives in production library modules, and `100%` diagnostic parity across `--jobs 1`, `--jobs auto`, and warm cache on `Python 3.12.8`; full breakdown and forensic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
+Validated across **18 production Python async repositories** (`1,956` files, `28,697` indexed functions, `0` parse errors, `0` `AV023`/`AV024`/`AV025` false positives after a root-cause resolver fix, `0` `AV013`/`AV015`/`AV018`/`AV019`/`AV020`/`AV021`/`AV022` false positives, `0` `AV017` false positives in production library modules, and `100%` diagnostic parity across `--jobs 1`, `--jobs auto`, and warm cache on `Python 3.12.3`; full breakdown and forensic audit in [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)):
 
 - **`encode/starlette` (`starlette/`, 36 files)** & **`encode/httpx` (`httpx/`, 23 files)**: `0` diagnostics each (`187.0 ms` / `142.1 ms` cold).
 - **`omnilib/aiosqlite` (`aiosqlite/`, 10 files)**: `0` library diagnostics; `1` `AV001` + `4` intentional unclosed test fixtures (`AV017`) in `tests/smoke.py`.
@@ -297,6 +300,7 @@ Validated across **16 production Python async repositories** (`1,853` files, `24
 - **`strawberry-graphql/strawberry` (`strawberry/`, 258 files)**: `0` `AV001`/`AV002`/`AV015`/`AV017`–`AV022`.
 - **`MagicStack/asyncpg` (`asyncpg/`, 22 files)**: `1` textbook `AV018` (`connection.py:164`), `4` true sync `AV020` (`connection.py:1724,1735,1748,1969`), `1` `AV008`, `7` `AV002`, `2` `AV004`, `5` `AV006`, `4` `AV007`.
 - **`python-websockets/websockets` (`src/websockets/`, 52 files)**: `0` findings across `AV001`–`AV006` and `AV008`–`AV022`; `6` intentional protocol/nursery `AV007` handlers.
+- **`tornadoweb/tornado` (`tornado/`, 77 files, 3,669 functions)** & **`django/channels` (`channels/`, 25 files, 149 functions)**: `1` `AV001`, `1` `AV002`, and `4` `AV007` in `tornado`; `1` `AV007` in `channels`; `0` `AV023`-`AV025`.
 - **`redis/redis-py` (`redis/asyncio/`, 24 files, 897 functions)**: `20` `AV006` (`*gather` fan-outs), `4` `AV007`, `0` `AV001`–`AV005` and `0` `AV008`–`AV022`.
 - **`sqlalchemy/sqlalchemy` (`lib/sqlalchemy/ext/asyncio/`, 7 files, 282 functions)**: `2` intentional `AV007` greenlet/`__aexit__` guards (`base.py:60,235`), `0` findings across all other 20 rules.
 

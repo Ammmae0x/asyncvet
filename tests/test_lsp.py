@@ -792,3 +792,153 @@ async def endpoint() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def _lsp_session(
+    root: Path,
+    *,
+    init_options: dict[str, Any] | None = None,
+    prime_cache: bool = False,
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    """Run a full JSON-RPC session in-process and return responses by id plus notifications."""
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.config import AsyncVetConfig
+    from asyncvet.lsp import AsyncVetLspServer, path_to_uri
+
+    app = root / "app.py"
+    app.write_text(
+        "import requests\n\n"
+        "def fetch_sync(url: str) -> str:\n"
+        "    return requests.get(url, timeout=5).text\n\n"
+        "async def endpoint(url: str) -> str:\n"
+        "    return fetch_sync(url)\n",
+        encoding="utf-8",
+    )
+    if prime_cache:
+        analyze_paths([app], config=AsyncVetConfig(use_cache=True), root=root)
+    uri = path_to_uri(app)
+    messages: list[dict[str, Any]] = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "rootUri": path_to_uri(root),
+                "initializationOptions": init_options or {},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "python",
+                    "version": 1,
+                    "text": app.read_text(),
+                }
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/prepareCallHierarchy",
+            "params": {
+                "textDocument": {"uri": uri},
+                "position": {"line": 2, "character": 0},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "callHierarchy/incomingCalls",
+            "params": {"item": {"data": {"symbol": "app.fetch_sync"}}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "callHierarchy/outgoingCalls",
+            "params": {"item": {"data": {"symbol": "app.endpoint"}}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/codeLens",
+            "params": {"textDocument": {"uri": uri}},
+        },
+        {"jsonrpc": "2.0", "id": 6, "method": "shutdown"},
+        {"jsonrpc": "2.0", "method": "exit"},
+    ]
+    inbound = io.BytesIO()
+    for msg in messages:
+        inbound.write(_encode_lsp(msg))
+    inbound.seek(0)
+    outbound = io.BytesIO()
+    server = AsyncVetLspServer(in_stream=inbound, out_stream=outbound, err_stream=io.StringIO())
+    assert server.serve() == 0
+
+    outbound.seek(0)
+    responses: dict[int, dict[str, Any]] = {}
+    notifications: list[dict[str, Any]] = []
+    while True:
+        try:
+            msg = _read_lsp_from_pipe(outbound)
+        except Exception:
+            break
+        if msg.get("id") is not None:
+            responses[int(msg["id"])] = msg
+        else:
+            notifications.append(msg)
+    return responses, notifications
+
+
+def test_lsp_call_hierarchy_code_description_and_code_lens(tmp_path: Path) -> None:
+    responses, notifications = _lsp_session(tmp_path)
+
+    caps = responses[1]["result"]["capabilities"]
+    assert caps["callHierarchyProvider"] is True
+    assert "codeActionProvider" not in caps
+
+    published = [n for n in notifications if n.get("method") == "textDocument/publishDiagnostics"]
+    assert published
+    diags = published[-1]["params"]["diagnostics"]
+    av_codes = {d["code"] for d in diags}
+    assert "AV002" in av_codes
+    for diag in diags:
+        assert diag["codeDescription"]["href"].endswith(f"/docs/rules/{diag['code']}.md")
+        assert diag["codeDescription"]["href"].startswith("https://github.com/Ammmae0x/asyncvet")
+
+    prepared = responses[2]["result"]
+    assert prepared
+    item = prepared[0]
+    assert item["name"] == "fetch_sync"
+    assert item["data"]["symbol"] == "app.fetch_sync"
+
+    incoming = responses[3]["result"]
+    assert [entry["name"] for entry in incoming] == ["endpoint"]
+    assert incoming[0]["fromRanges"]
+    assert incoming[0]["fromRanges"][0]["start"]["line"] == 6
+
+    outgoing = responses[4]["result"]
+    assert [entry["name"] for entry in outgoing] == ["fetch_sync"]
+
+    assert responses[5]["result"] == []
+
+
+def test_lsp_code_lens_opt_in_via_initialization_options(tmp_path: Path) -> None:
+    responses, _ = _lsp_session(tmp_path, init_options={"codeLens": {"enabled": True}})
+    lenses = responses[5]["result"]
+    assert lenses
+    assert lenses[0]["command"]["command"] == "asyncvet.showBlockingGraph"
+    assert "blocking" in lenses[0]["command"]["title"]
+    assert lenses[0]["range"]["start"]["line"] == 5
+
+
+def test_lsp_call_hierarchy_works_with_warm_disk_cache(tmp_path: Path) -> None:
+    responses, _ = _lsp_session(tmp_path, prime_cache=True)
+    prepared = responses[2]["result"]
+    assert prepared
+    assert prepared[0]["name"] == "fetch_sync"
+    incoming = responses[3]["result"]
+    assert [entry["name"] for entry in incoming] == ["endpoint"]

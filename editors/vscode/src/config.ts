@@ -43,6 +43,7 @@ export function readAsyncVetSettings(folder?: vscode.WorkspaceFolder): AsyncVetS
     useUvxFallback: readBoolean(cfg, "useUvxFallback", true),
     extraArgs: parseExtraArgs(cfg.get<unknown>("extraArgs", [])),
     inlayHintsOffloaded: readBoolean(cfg, "inlayHints.offloaded", true),
+    codeLensEnabled: readBoolean(cfg, "codeLens.enabled", false),
     traceServer: parseTraceServer(cfg.get<unknown>("trace.server", "off")),
     debugLsp: readBoolean(cfg, "debugLsp", false),
     autoFixOnSave: readBoolean(cfg, "autoFixOnSave", false),

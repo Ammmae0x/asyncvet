@@ -134,3 +134,11 @@ Add a problem-matching task in `.vscode/tasks.json` to populate the **Problems**
 ```
 
 Or connect any generic VS Code stdio LSP extension (for example, pointing a generic language-client configuration to command `asyncvet` with args `["lsp"]` on language ID `python`).
+
+## Call Hierarchy, Rule Links & Opt-In CodeLens
+
+The `asyncvet lsp` server advertises `callHierarchyProvider`. Use **Call Hierarchy** on any `async def` or `sync def` symbol to walk `callHierarchy/incomingCalls` from a blocking sink back to every affected async endpoint, and `callHierarchy/outgoingCalls` to inspect downstream hops. Incoming and outgoing entries include exact `fromRanges`.
+
+Every diagnostic carries `codeDescription.href` pointing at `https://github.com/Ammmae0x/asyncvet/blob/main/docs/rules/<RULE_ID>.md`, so rule codes are clickable.
+
+Set `asyncvet.codeLens.enabled` to `true` (default `false`) to show a CodeLens above `async def` functions with `AV001`/`AV002`/`AV022`/`AV024` findings. The lens runs `asyncvet.showBlockingGraph`. The server forwards the setting through `initializationOptions.codeLens.enabled`; there is no `textDocument/codeAction` provider (reserved for issue `#29`).

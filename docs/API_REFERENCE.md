@@ -62,11 +62,11 @@ Generates a deterministic, sorted JSON baseline of current findings.
 
 ### `asyncvet rules`
 
-Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV022`) with severity and one-line summary.
+Lists all built-in rules (`AV001`–`AV013`, `AV015`–`AV025`) with severity and one-line summary.
 
 ### `asyncvet explain <RULE_ID> [--json]`
 
-Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV022`). Exits `2` listing all valid rule IDs on unknown input.
+Displays full explanation, bad/good code examples, and `# asyncvet: ignore[AVxxx]` suppression syntax for any built-in rule ID (`AV001`–`AV013`, `AV015`–`AV025`). Exits `2` listing all valid rule IDs on unknown input.
 
 ### `asyncvet graph [PATHS...] [OPTIONS]`
 
@@ -114,7 +114,15 @@ Computes codebase async health metrics: file count, total/async/sync function co
 
 ---
 
-## Rule Reference (`AV001`–`AV013`, `AV015`–`AV022`)
+### `asyncvet audit [PATHS...] [--format text|json|markdown|html] [--output PATH] [--min-score N] [--top N] [--no-cache] [-j JOBS]`
+
+Computes the async readiness score (`0`–`100`) and grade (`A`–`F`), exact call-graph refactor ROI recommendations (`RefactorRecommendation`), and a module risk ranking (`ModuleRisk`). `--min-score N` exits `1` when the score is below `N`. `--format html` writes a single-file offline scorecard with `html.escape(..., quote=True)` hardening.
+
+### `asyncvet suppressions [PATHS...] [--json] [--markdown] [--fail-on-unused] [--fail-on-unexplained] [--max-suppressions N]`
+
+Audits every `# asyncvet: ignore[...]` directive with `used` and `has_reason` flags. The three CI gates exit non-zero on stale suppressions, missing rationales, or a total above the ratchet.
+
+## Rule Reference (`AV001`–`AV013`, `AV015`–`AV025`)
 
 - **`AV001` (`direct-blocking-call`, error)**: Blocking I/O, DNS, subprocess, sleep, or CPU call invoked directly in `async def`.
 - **`AV002` (`transitive-blocking-call`, error)**: `async def` calls synchronous helper(s) reaching a blocking call across 1..`max_depth` hops.
@@ -137,6 +145,9 @@ Computes codebase async health metrics: file count, total/async/sync function co
 - **`AV020` (`fire-and-forget-task`, warning)**: `create_task()` call whose `Task` reference has no strong reference saved across all control-flow paths ([docs/rules/AV020.md](rules/AV020.md)).
 - **`AV021` (`sync-context-manager-in-async`, warning)**: Blocking synchronous `with` context manager (`open`, `requests.Session`, `httpx.Client`, `sqlite3.connect`, `urllib.request.urlopen`, `subprocess.Popen`, `socket.socket`) entered inside `async def` ([docs/rules/AV021.md](rules/AV021.md)).
 - **`AV022` (`async-lock-reentrant-deadlock`, error)**: Non-reentrant `asyncio.Lock`/`anyio.Lock`/`trio.Lock` re-acquired while already held on the same CFG path or across `await self.<method>()` calls ([docs/rules/AV022.md](rules/AV022.md)).
+- **`AV023` (`unbounded-concurrency-gather`, warning)**: Dynamic `asyncio.gather` fan-out over task lists or comprehensions without a semaphore, capacity limiter, or fixed-size chunking ([docs/rules/AV023.md](rules/AV023.md)).
+- **`AV024` (`async-lock-order-inversion`, error)**: Inter-procedural AB-BA lock-order cycle per class or module, including transitive `await self.helper()` acquisitions ([docs/rules/AV024.md](rules/AV024.md)).
+- **`AV025` (`cancelled-task-not-awaited`, warning)**: `Task.cancel()` on a local task without a later `await`, gather, or return on the exit path ([docs/rules/AV025.md](rules/AV025.md)).
 
 ---
 

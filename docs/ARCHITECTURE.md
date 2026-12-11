@@ -14,8 +14,8 @@ flowchart LR
     Targets["Python Files / Dirs"] --> Discover["discover_python_files (symlink & size guarded)"]
     Discover --> Indexer["AST & Tokenizer Indexer (sequential or --jobs parallel)"]
     Indexer --> CallGraph["BFS Call-Graph Engine (max_depth, cycle-safe)"]
-    Indexer --> DirectRules["Intra-Procedural & CFG Rules (AV001, AV003, AV005-AV021, intra AV022)"]
-    CallGraph --> TransitiveRules["Inter-Procedural Rules (AV002, AV004, AV022)"]
+    Indexer --> DirectRules["Intra-Procedural & CFG Rules (AV001, AV003, AV005-AV021, AV023, AV025, intra AV022)"]
+    CallGraph --> TransitiveRules["Inter-Procedural Rules (AV002, AV004, AV022, AV024)"]
     DirectRules --> Filter["Config & Baseline Filter"]
     TransitiveRules --> Filter
     Filter --> Formatters["Text | JSON | SARIF 2.1.0 | GitHub | GitLab | Markdown | HTML | LSP"]
@@ -35,6 +35,9 @@ flowchart LR
 | `config.py` | TOML config discovery (`asyncvet.toml`, `.asyncvet.toml`, `pyproject.toml`), `jobs` worker configuration, and `tokenize`-based inline suppression parser (`# asyncvet: ignore[...]`, `# noqa: AVxxx`). |
 | `cfg.py` | Lightweight intra-procedural Basic-Block CFG (`BasicBlock`, `ControlFlowGraph`, `build_cfg`) with iterative `elif` flattening, reachability, back-edge detection, `all_paths_terminate`, forward/backward dataflow solvers, exception-edge handling, and `with` / `try ... finally` unwind routing used by `indexer.py`, `analyzer.py`, and `dataflow.py`. |
 | `dataflow.py` | CFG-backed concurrency dataflow rules `AV018` (`shared-state-race-across-await`) and `AV019` (`unclosed-async-generator`) with fast single-pass AST pre-gating (`has_v050_rule_hints`), lock/double-checked-lock recognition, lazy-init protection, and `aclosing()`/`aclose()`/escape tracking. |
+| `lock_and_fanout_rules.py` | Lazy-gated `AV023` unbounded fan-out, `AV024` inter-procedural AB-BA async lock-order inversion (per-class lock-order graph with transitive `await self.helper()` edges up to 4 hops), and `AV025` cancelled-task-not-awaited tracking. |
+| `audit.py` | Async architecture scorecard (`AuditReport`), exact call-graph refactor ROI (`RefactorRecommendation`), module risk ranking (`ModuleRisk`), and `text`/`json`/`markdown`/`html` formatters. |
+| `suppressions.py` | Suppression debt governance (`SuppressionAuditReport`): used/unused and explained/unexplained tracking plus CI ratchet gates. |
 | `concurrency_rules.py` | Lazy-gated CFG and inter-procedural concurrency rules `AV020` (`fire-and-forget-task`), `AV021` (`sync-context-manager-in-async`), and `AV022` (`async-lock-reentrant-deadlock`) with cycle-safe `self.<method>()` deadlock chains. |
 | `indexer.py` | Read-only `ast.parse` indexer (`index_project`, `index_paths`) supporting `src/` and flat layouts, `__init__.py` re-exports, relative imports, memoized class/Protocol/ABC hierarchy indexes, pre-gated higher-order callbacks (`arg_callables`/`invoked_param_names`), generic container element-type inference (`list`/`dict`/`set`/`tuple`/`Sequence`/`Mapping`), decorator transparency (`wraps`, `@classmethod`, `@staticmethod`, `@dataclass`, `@overload`), FastAPI `Depends` / Litestar `Provide` narrowing, cross-file return types, `@property` resolution, `functools.partial`, offload boundaries, adaptive `--jobs` parallel delegation, and single-module incremental re-indexing (`update_module_in_index`) for LSP edits. |
 | `parallel.py` | Windows `spawn`-safe, pure-stdlib `ProcessPoolExecutor` two-stage parallel indexing engine (`index_project_parallel`, `resolve_job_count`, `PARALLEL_MIN_FILES = 48`) transmitting zero AST objects across processes, falling back gracefully on sandbox `OSError`/`PermissionError`, and preserving 100% diagnostic parity with sequential indexing. |
@@ -102,6 +105,6 @@ flowchart LR
 
 ## Versioning, Backward Compatibility & Extensibility
 
-- **Semantic Versioning**: Follows SemVer (`MAJOR.MINOR.PATCH`). Permanent rule IDs (`AV001`–`AV013`, `AV015`–`AV022`, with `AV014` reserved) will never be silently reassigned; behavior tightening or deprecations happen across `MINOR` releases with migration notes in `CHANGELOG.md`.
+- **Semantic Versioning**: Follows SemVer (`MAJOR.MINOR.PATCH`). Permanent rule IDs (`AV001`–`AV013`, `AV015`–`AV025`, with `AV014` reserved) will never be silently reassigned; behavior tightening or deprecations happen across `MINOR` releases with migration notes in `CHANGELOG.md`.
 - **Schema Stability**: JSON (`schema_version = "1.0"`), deterministic `.asyncvet-baseline.json` fingerprints, and SARIF 2.1.0 outputs remain backward compatible across `0.1.x` and `1.x`.
 - **Extensibility**: Users can extend blocking signatures (`extra-blocking-calls`), allowlist vetted functions (`safe-calls`), and register custom thread-offload helpers (`offload-functions`) directly in `pyproject.toml` without modifying source code.

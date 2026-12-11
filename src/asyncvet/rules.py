@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from asyncvet.concurrency_rules import V060_RULE_SPECS
 from asyncvet.dataflow import V050_RULE_SPECS
+from asyncvet.lock_and_fanout_rules import V070_RULE_SPECS
 from asyncvet.models import Category, RuleSpec, Severity
 
 RULES: tuple[RuleSpec, ...] = (
@@ -400,6 +401,7 @@ RULES: tuple[RuleSpec, ...] = (
     ),
     *V050_RULE_SPECS,
     *V060_RULE_SPECS,
+    *V070_RULE_SPECS,
 )
 
 RULE_MAP: dict[str, RuleSpec] = {rule.id: rule for rule in RULES}

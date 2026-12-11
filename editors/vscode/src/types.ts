@@ -21,6 +21,7 @@ export interface AsyncVetSettings {
   useUvxFallback: boolean;
   extraArgs: string[];
   inlayHintsOffloaded: boolean;
+  codeLensEnabled: boolean;
   traceServer: "off" | "messages" | "verbose";
   debugLsp: boolean;
   autoFixOnSave: boolean;

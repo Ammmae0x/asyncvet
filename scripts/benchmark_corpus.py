@@ -63,6 +63,8 @@ def _discover_default_corpus(corpus_dir: Path | None = None) -> list[tuple[str, 
             corpus_root / "sqlalchemy" / "lib" / "sqlalchemy" / "ext" / "asyncio",
             corpus_root / "sqlalchemy",
         ),
+        ("tornado (pkg)", corpus_root / "tornado" / "tornado", corpus_root / "tornado"),
+        ("channels (pkg)", corpus_root / "channels" / "channels", corpus_root / "channels"),
     ]
     return [(label, t, r) for label, t, r in candidates if t.exists()]
 
@@ -208,7 +210,7 @@ def main() -> int:
         "--corpus-dir",
         type=Path,
         default=None,
-        help="Directory holding shallow clones of the 16 validation repositories.",
+        help="Directory holding shallow clones of the 18 validation repositories.",
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--no-parallel", action="store_true")

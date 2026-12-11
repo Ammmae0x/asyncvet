@@ -12,7 +12,7 @@ All measurements below were recorded on Python `3.12.8` (Windows 11, x86_64) acr
 
 ---
 
-## 16-Repository Corpus Results
+## 16-Repository Corpus Results (`v0.6.0`)
 
 | Repository Target | Commit | Files | Functions | Parse Errors | Cold `--jobs 1` (ms) | Cold `--jobs auto` (ms) | Parallel Speedup | Warm Cache (ms) | Cache Speedup | Peak Memory (MiB) | Diagnostics | Notes |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -40,6 +40,33 @@ All measurements below were recorded on Python `3.12.8` (Windows 11, x86_64) acr
 *(Supplemental targeted checks: `mcp-python-sdk/tests/server/test_runner.py` (1 file, 196 functions) runs in `68.36 ms` cold / `8.76 ms` warm (`7.81x`) with `0` diagnostics; `aiosqlite` full repo (11 files, 130 functions) runs in `54.87 ms` cold / `25.90 ms` warm with the same 5 `tests/smoke.py` diagnostics.)*
 
 ---
+
+## 18-Repository Corpus Results (`v0.7.0`)
+
+The `v0.7.0` sprint expanded the corpus from 16 to 18 major async Python projects. It added `tornadoweb/tornado` (`tornado/`) and `django/channels` (`channels/`).
+
+Read-only shallow/sparse clones were analyzed with `asyncvet check --no-cache` on Python 3.12.3:
+
+| Metric | Result |
+| --- | --- |
+| Repositories | 18 |
+| Files scanned | 1,956 |
+| Functions indexed | 28,697 |
+| Parse errors | 0 |
+| Total diagnostics | 183 |
+
+Benchmark parity was verified for every target with `scripts/benchmark_corpus.py --repeats 1`: `parallel_parity=true` (`--jobs 1` vs `--jobs auto`) and `cache_parity=true` (cold vs warm JSON cache) on all 18 repositories, including `pydantic-ai` (534 files, 7,153 ms cold, 4,911 ms warm, 374.1 MiB peak) and `litestar` (308 files, 1,371 ms cold, 417 ms warm, 59.0 MiB peak).
+
+### `AV023`-`AV025` Forensic TP/FP Audit Across 18 Repos
+
+| Repo | `AV023` | `AV024` | `AV025` |
+| --- | --- | --- | --- |
+| starlette, httpx, aiosqlite, mcp-python-sdk, fastapi, uvicorn, aiohttp, anyio, litestar, textual, strawberry, asyncpg, websockets, redis-py, sqlalchemy, tornado, channels | 0 | 0 | 0 |
+| pydantic-ai | 8 (all false positives, fixed) | 0 | 0 |
+
+**Root cause found and fixed**: the first run reported 8 `AV023` hits on `pydantic-ai`. Each one called `gather(...)` imported from `pydantic_ai._utils`, a project wrapper that uses an `anyio` task group and is not `asyncio.gather`. The engine treated any bare `gather` name as `asyncio.gather`. `AV023` now resolves the callee through the module import table (`from asyncio import gather` aliases still match; local or third-party `gather` helpers never match). A TDD regression test covers both cases. The re-run reports `0` `AV023`, `0` `AV024`, and `0` `AV025` findings across all 18 repositories.
+
+`tornado` (77 files, 3,669 functions) reported only `1` `AV001`, `1` `AV002`, and `4` `AV007`. `channels` (25 files, 149 functions) reported only `1` `AV007`. Both new targets report zero `AV023`-`AV025` findings.
 
 ## Detailed Diagnostic Audit & Root-Cause Engine Fixes
 

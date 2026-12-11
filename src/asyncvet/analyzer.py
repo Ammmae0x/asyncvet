@@ -41,6 +41,7 @@ from asyncvet.indexer import (
     index_project,
     save_uncached_modules_to_cache,
 )
+from asyncvet.lock_and_fanout_rules import evaluate_v070
 from asyncvet.models import (
     AnalysisReport,
     CallHop,
@@ -554,6 +555,35 @@ def analyze_index(
         )
         diagnostics.extend(av022_inter)
         for rel_p, hline, hrule in av022_sup_hits:
+            target_mod = next((m for m in in_scope_mods if m.rel_posix == rel_p), None)
+            if target_mod is not None:
+                _record_suppression_hit(target_mod, hline, hrule)
+
+    # Compiler-grade concurrency & deadlock rules AV023-AV025 (lazy, pre-gated).
+    if any(
+        config.is_rule_enabled(rule_id, m.rel_posix)
+        for rule_id in ("AV023", "AV024", "AV025")
+        for m in in_scope_mods
+    ):
+        v070_sup_hits: list[tuple[str, int, str]] = []
+        av006_sites = {
+            (d.location.file, d.location.line) for d in diagnostics if d.rule_id == "AV006"
+        }
+        diagnostics.extend(
+            diag
+            for diag in evaluate_v070(
+                index,
+                config,
+                target_rel_paths=target_rel_paths,
+                suppression_hits=v070_sup_hits,
+            )
+            # AV006 already reports the classic gather fan-out; AV023 adds the fan-out
+            # patterns AV006 cannot see (task accumulation, limiter-aware resolution).
+            if not (
+                diag.rule_id == "AV023" and (diag.location.file, diag.location.line) in av006_sites
+            )
+        )
+        for rel_p, hline, hrule in v070_sup_hits:
             target_mod = next((m for m in in_scope_mods if m.rel_posix == rel_p), None)
             if target_mod is not None:
                 _record_suppression_hit(target_mod, hline, hrule)

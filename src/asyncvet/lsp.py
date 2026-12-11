@@ -242,6 +242,10 @@ def diagnostic_to_lsp(
         "source": "asyncvet",
         "message": message,
     }
+    if diag.rule_id in RULE_MAP:
+        payload["codeDescription"] = {
+            "href": (f"https://github.com/Ammmae0x/asyncvet/blob/main/docs/rules/{diag.rule_id}.md")
+        }
     if diag.call_chain:
         related: list[dict[str, Any]] = []
         for hop in diag.call_chain:
@@ -306,6 +310,7 @@ class AsyncVetLspServer:
         self._raw_diags_by_uri: dict[str, list[Diagnostic]] = {}
         self._cancelled_ids: deque[Any] = deque(maxlen=_MAX_CANCELLED_IDS)
         self._inlay_offloaded = True
+        self._code_lens_enabled = False
         self._shutdown_requested = False
         self._should_exit = False
         self._exit_code = 0
@@ -673,6 +678,178 @@ class AsyncVetLspServer:
                         )
         return True, render_graph_mermaid(graph)
 
+    def _function_item(self, fn: FunctionInfo) -> dict[str, Any]:
+        node = fn.node
+        end_line = getattr(node, "end_lineno", None) or fn.line
+        start_char = max(fn.col - 1, 0)
+        item: dict[str, Any] = {
+            "name": fn.name,
+            "kind": 12,  # SymbolKind.Function
+            "detail": self._format_fn_kind(fn),
+            "uri": path_to_uri(fn.file),
+            "range": {
+                "start": {"line": max(fn.line - 1, 0), "character": start_char},
+                "end": {"line": max(end_line - 1, 0), "character": 0},
+            },
+            "selectionRange": {
+                "start": {"line": max(fn.line - 1, 0), "character": start_char},
+                "end": {"line": max(fn.line - 1, 0), "character": start_char + len(fn.name)},
+            },
+            "data": {"symbol": fn.qualname},
+        }
+        if fn.class_qualname:
+            item["kind"] = 6  # SymbolKind.Method
+            item["detail"] = f"{fn.class_qualname}.{self._format_fn_kind(fn)}"
+        return item
+
+    @staticmethod
+    def _call_range(call: CallSite) -> dict[str, Any]:
+        end_line = call.end_line or call.line
+        end_col = call.end_col if call.end_col is not None else call.col
+        return {
+            "start": {"line": max(call.line - 1, 0), "character": max(call.col - 1, 0)},
+            "end": {"line": max(end_line - 1, 0), "character": max(end_col, 0)},
+        }
+
+    def _resolve_symbol_at(
+        self, index: ProjectIndex, resolved: Path, line0: int
+    ) -> FunctionInfo | None:
+        mod = self._find_module_for_resolved(index, resolved)
+        if mod is None:
+            return None
+        best: FunctionInfo | None = None
+        for fn in mod.functions:
+            end_line = getattr(fn.node, "end_lineno", None) or fn.line
+            if fn.line - 1 <= line0 <= end_line - 1 and (best is None or fn.line > best.line):
+                best = fn
+        if best is not None:
+            return best
+        for fn in mod.functions:
+            for call in fn.calls:
+                end_line = call.end_line or call.line
+                if call.line - 1 <= line0 <= end_line - 1:
+                    callees = resolve_project_callees(call, index)
+                    if callees:
+                        return callees[0]
+        return None
+
+    def _handle_prepare_call_hierarchy(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        doc = params.get("textDocument")
+        pos = params.get("position")
+        if (
+            not isinstance(doc, dict)
+            or not isinstance(doc.get("uri"), str)
+            or not isinstance(pos, dict)
+        ):
+            return []
+        path = uri_to_path(doc["uri"])
+        if path is None or path.suffix != ".py":
+            return []
+        resolved = path.resolve()
+        if not self._is_within_root(resolved):
+            return []
+        line_raw = pos.get("line")
+        if not isinstance(line_raw, int):
+            return []
+        index = self._ensure_index()
+        fn = self._resolve_symbol_at(index, resolved, line_raw)
+        if fn is None:
+            return []
+        return [self._function_item(fn)]
+
+    def _handle_incoming_calls(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        item = params.get("item")
+        data = item.get("data") if isinstance(item, dict) else None
+        symbol = data.get("symbol") if isinstance(data, dict) else None
+        if not isinstance(symbol, str):
+            return []
+        index = self._ensure_index()
+        calls_by_fn: dict[str, list[dict[str, Any]]] = {}
+        for fn in index.functions.values():
+            for call in fn.calls:
+                if any(c.qualname == symbol for c in resolve_project_callees(call, index)):
+                    calls_by_fn.setdefault(fn.qualname, []).append(self._call_range(call))
+        result: list[dict[str, Any]] = []
+        for qualname in sorted(calls_by_fn):
+            caller = index.functions.get(qualname)
+            if caller is None:
+                continue
+            entry = self._function_item(caller)
+            entry["fromRanges"] = calls_by_fn[qualname]
+            result.append(entry)
+        return result
+
+    def _handle_outgoing_calls(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        item = params.get("item")
+        data = item.get("data") if isinstance(item, dict) else None
+        symbol = data.get("symbol") if isinstance(data, dict) else None
+        if not isinstance(symbol, str):
+            return []
+        index = self._ensure_index()
+        target = index.functions.get(symbol)
+        if target is None:
+            return []
+        ranges_by_callee: dict[str, list[dict[str, Any]]] = {}
+        for call in target.calls:
+            for resolved_callee in resolve_project_callees(call, index):
+                ranges_by_callee.setdefault(resolved_callee.qualname, []).append(
+                    self._call_range(call)
+                )
+        result: list[dict[str, Any]] = []
+        for qualname in sorted(ranges_by_callee):
+            callee = index.functions.get(qualname)
+            if callee is None:
+                continue
+            entry = self._function_item(callee)
+            entry["fromRanges"] = ranges_by_callee[qualname]
+            result.append(entry)
+        return result
+
+    def _handle_code_lens(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if not self._code_lens_enabled:
+            return []
+        doc = params.get("textDocument")
+        if not isinstance(doc, dict) or not isinstance(doc.get("uri"), str):
+            return []
+        path = uri_to_path(doc["uri"])
+        if path is None or path.suffix != ".py":
+            return []
+        resolved = path.resolve()
+        if not self._is_within_root(resolved):
+            return []
+        index = self._ensure_index()
+        mod = self._find_module_for_resolved(index, resolved)
+        if mod is None:
+            return []
+        blocking_ids = {"AV001", "AV002", "AV022", "AV024"}
+        diags = analyze_index(index, self._config, target_rel_paths={mod.rel_posix})
+        counts: dict[str, int] = {}
+        for diag in diags:
+            if diag.rule_id not in blocking_ids or diag.enclosing_qualname not in {
+                fn.qualname for fn in mod.functions
+            }:
+                continue
+            counts[diag.enclosing_qualname] = counts.get(diag.enclosing_qualname, 0) + 1
+        lenses: list[dict[str, Any]] = []
+        for fn in mod.functions:
+            count = counts.get(fn.qualname)
+            if not count or not fn.is_async:
+                continue
+            lenses.append(
+                {
+                    "range": {
+                        "start": {"line": max(fn.line - 1, 0), "character": 0},
+                        "end": {"line": max(fn.line - 1, 0), "character": 0},
+                    },
+                    "command": {
+                        "title": f"asyncvet: {count} blocking finding(s) — show graph",
+                        "command": "asyncvet.showBlockingGraph",
+                        "arguments": [doc["uri"]],
+                    },
+                }
+            )
+        return lenses
+
     def _handle_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
         req_id = msg.get("id")
@@ -714,10 +891,14 @@ class AsyncVetLspServer:
             if root_path is not None and root_path.exists():
                 self._root = root_path.resolve()
             init_opts = params.get("initializationOptions")
+            self._code_lens_enabled = False
             if isinstance(init_opts, dict):
                 ih_opts = init_opts.get("inlayHints")
                 if isinstance(ih_opts, dict) and ih_opts.get("offloaded") is False:
                     self._inlay_offloaded = False
+                cl_opts = init_opts.get("codeLens")
+                if isinstance(cl_opts, dict) and cl_opts.get("enabled") is True:
+                    self._code_lens_enabled = True
             self._load_workspace_config()
             self._index = None
             self._raw_diags_by_uri.clear()
@@ -732,6 +913,8 @@ class AsyncVetLspServer:
                         },
                         "hoverProvider": True,
                         "inlayHintProvider": True,
+                        "callHierarchyProvider": True,
+                        "codeLensProvider": {"resolveProvider": False},
                         "executeCommandProvider": {
                             "commands": ["asyncvet.blockingGraph"],
                         },
@@ -749,6 +932,26 @@ class AsyncVetLspServer:
         if method == "textDocument/inlayHint":
             if has_id:
                 self._send_response(req_id, self._handle_inlay_hint(params))
+            return
+
+        if method == "textDocument/prepareCallHierarchy":
+            if has_id:
+                self._send_response(req_id, self._handle_prepare_call_hierarchy(params))
+            return
+
+        if method == "callHierarchy/incomingCalls":
+            if has_id:
+                self._send_response(req_id, self._handle_incoming_calls(params))
+            return
+
+        if method == "callHierarchy/outgoingCalls":
+            if has_id:
+                self._send_response(req_id, self._handle_outgoing_calls(params))
+            return
+
+        if method == "textDocument/codeLens":
+            if has_id:
+                self._send_response(req_id, self._handle_code_lens(params))
             return
 
         if method == "workspace/executeCommand":

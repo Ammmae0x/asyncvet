@@ -20,8 +20,7 @@
 Please **do not** open a public GitHub issue for suspected security vulnerabilities.
 
 Instead, report vulnerabilities via:
-- GitHub Security Advisories (**Security -> Advisories -> Report a vulnerability**) on `Ammmae0x/asyncvet`, or
-- Email: `a.mmar067a.mmar067@gmail.com` with subject `[SECURITY] asyncvet: <brief summary>`.
+- GitHub Security Advisories (**Security -> Advisories -> Report a vulnerability**) on `Ammmae0x/asyncvet`.
 
 Please include:
 - Affected version and Python version

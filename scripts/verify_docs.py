@@ -23,6 +23,9 @@ REQUIRED_FILES: tuple[str, ...] = (
     "src/asyncvet/cache.py",
     "src/asyncvet/cfg.py",
     "src/asyncvet/concurrency_rules.py",
+    "src/asyncvet/lock_and_fanout_rules.py",
+    "src/asyncvet/audit.py",
+    "src/asyncvet/suppressions.py",
     "src/asyncvet/dataflow.py",
     "src/asyncvet/fix_recipes.py",
     "src/asyncvet/fixer.py",
@@ -62,6 +65,9 @@ REQUIRED_FILES: tuple[str, ...] = (
     "docs/rules/AV020.md",
     "docs/rules/AV021.md",
     "docs/rules/AV022.md",
+    "docs/rules/AV023.md",
+    "docs/rules/AV024.md",
+    "docs/rules/AV025.md",
     "docs/REAL_WORLD_VALIDATION.md",
     "docs/RELEASING.md",
     "docs/GOOD_FIRST_ISSUES.md",
@@ -113,6 +119,8 @@ def main() -> int:
         "init",
         "doctor",
         "stats",
+        "audit",
+        "suppressions",
     ):
         if subcmd not in api_ref:
             errors.append(f"CLI subcommand '{subcmd}' missing from docs/API_REFERENCE.md")

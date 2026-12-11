@@ -115,3 +115,11 @@ If `compare` exits with code `2`, verify both inputs are valid UTF-8 JSON files 
 ## Production Event-Loop Lag Monitoring (`AsyncVetASGIMiddleware`)
 
 `AsyncVetASGIMiddleware` measures actual event-loop scheduling lag (never penalizing pure async `await` wall time or `asyncio.to_thread` work). To avoid telemetry overhead on health probes, pass `exclude_paths=("/healthz", "/metrics")`. See [docs/ASGI_MIDDLEWARE.md](ASGI_MIDDLEWARE.md) for FastAPI, Starlette, Litestar, and raw ASGI integration details.
+
+## Architecture Audit and Suppression Gates
+
+`asyncvet audit --min-score 85` exits `1` when the readiness score is below the threshold. The score is normalized by async function count, so a small project with one deadlock can drop several grades. Use `--format json` in CI to store the score as an artifact, and `--format html` to publish an offline executive scorecard.
+
+`asyncvet suppressions --fail-on-unused` fails on stale `# asyncvet: ignore[...]` comments. `--fail-on-unexplained` fails when a suppression has no `-- reason` or `: reason` suffix. `--max-suppressions N` is a ratchet: lower it after each cleanup so the count can only go down.
+
+If `AV023` or `AV024` reports a site you believe is safe, confirm that the semaphore or limiter is visible in the same function, the awaited coroutine, or the enclosing class, and that every lock acquisition follows one global order. Suppress with a rationale, for example `# asyncvet: ignore[AV024] -- lock order enforced by LockManager`.

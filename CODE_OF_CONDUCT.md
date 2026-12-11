@@ -34,7 +34,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer at `a.mmar067a.mmar067@gmail.com` or via GitHub private reporting. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer (`@Ammmae0x`) via GitHub private reporting on `Ammmae0x/asyncvet`. All complaints will be reviewed and investigated promptly and fairly.
 
 ## Attribution
 

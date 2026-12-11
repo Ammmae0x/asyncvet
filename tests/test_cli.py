@@ -75,8 +75,8 @@ def test_cli_doctor_text_json_and_invalid_config(
     payload = json.loads(capsys.readouterr().out)
     assert payload["asyncvet_version"] == __version__
     assert payload["config_valid"] is True
-    assert payload["rules"]["total"] == 21
-    assert payload["rules"]["enabled"] == 20
+    assert payload["rules"]["total"] == 24
+    assert payload["rules"]["enabled"] == 23
     assert isinstance(payload["pytest11_plugin"], dict)
     assert "hints" in payload
 

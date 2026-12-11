@@ -95,6 +95,9 @@ export class AsyncVetLspManager implements vscode.Disposable {
         inlayHints: {
           offloaded: settings.inlayHintsOffloaded,
         },
+        codeLens: {
+          enabled: settings.codeLensEnabled,
+        },
       },
       errorHandler: this.createBoundedErrorHandler(),
     };

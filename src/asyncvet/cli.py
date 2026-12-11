@@ -18,6 +18,7 @@ from typing import Any
 
 from asyncvet import __version__
 from asyncvet.analyzer import analyze_paths
+from asyncvet.audit import build_audit_report, format_audit
 from asyncvet.baseline import (
     BaselineError,
     filter_by_baseline_detailed,
@@ -72,6 +73,7 @@ from asyncvet.report_diff import (
 )
 from asyncvet.rules import RULES, get_rule
 from asyncvet.stats import compute_project_stats, format_stats_json, format_stats_text
+from asyncvet.suppressions import collect_suppressions, format_suppressions
 
 
 def _positive_interval(raw: str) -> float:
@@ -573,6 +575,110 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable incremental JSON cache and force fresh AST parsing.",
     )
     stats_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
+    )
+
+    # audit
+    audit_p = subparsers.add_parser(
+        "audit",
+        help="Async architecture scorecard, refactor ROI, and module risk ranking.",
+    )
+    audit_p.add_argument(
+        "paths",
+        nargs="*",
+        default=None,
+        help="Files or directories to scan (default: config `include` or current directory).",
+    )
+    audit_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to asyncvet.toml or pyproject.toml.",
+    )
+    audit_p.add_argument(
+        "--format",
+        choices=("text", "json", "markdown", "html"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    audit_p.add_argument("--json", action="store_true", help="Output JSON.")
+    audit_p.add_argument("--markdown", action="store_true", help="Output Markdown.")
+    audit_p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write the scorecard to a file instead of stdout.",
+    )
+    audit_p.add_argument(
+        "--min-score",
+        type=int,
+        default=None,
+        help="Exit non-zero when the readiness score is below this value.",
+    )
+    audit_p.add_argument(
+        "--top",
+        type=int,
+        default=5,
+        help="Maximum number of refactor recommendations (default: 5).",
+    )
+    audit_p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental JSON cache and force fresh AST parsing.",
+    )
+    audit_p.add_argument(
+        "-j",
+        "--jobs",
+        type=str,
+        default=None,
+        help="Worker count for parallel cold indexing: positive int or 'auto' (default: 1).",
+    )
+
+    # suppressions
+    sup_p = subparsers.add_parser(
+        "suppressions",
+        help="Audit inline suppression debt and enforce CI ratchet gates.",
+    )
+    sup_p.add_argument(
+        "paths",
+        nargs="*",
+        default=None,
+        help="Files or directories to scan (default: config `include` or current directory).",
+    )
+    sup_p.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to asyncvet.toml or pyproject.toml.",
+    )
+    sup_p.add_argument("--json", action="store_true", help="Output JSON.")
+    sup_p.add_argument("--markdown", action="store_true", help="Output Markdown.")
+    sup_p.add_argument(
+        "--fail-on-unused",
+        action="store_true",
+        help="Exit non-zero when a stale suppression exists.",
+    )
+    sup_p.add_argument(
+        "--fail-on-unexplained",
+        action="store_true",
+        help="Exit non-zero when a suppression has no inline rationale.",
+    )
+    sup_p.add_argument(
+        "--max-suppressions",
+        type=int,
+        default=None,
+        help="Exit non-zero when the total suppression count exceeds this value.",
+    )
+    sup_p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental JSON cache and force fresh AST parsing.",
+    )
+    sup_p.add_argument(
         "-j",
         "--jobs",
         type=str,
@@ -1346,6 +1452,83 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    if args.top < 1:
+        raise ConfigError("--top must be a positive integer.")
+    if args.min_score is not None and not 0 <= args.min_score <= 100:
+        raise ConfigError("--min-score must be between 0 and 100.")
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
+        return 2
+    targets, config = resolved
+    config = _merge_cli_overrides(config, args, default_use_cache=True)
+
+    if len(targets) == 1:
+        first = targets[0].resolve()
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    report = analyze_paths(targets, config=config, root=project_root, jobs=config.jobs)
+    audit = build_audit_report(
+        targets,
+        config=config,
+        root=project_root,
+        top_n=args.top,
+        report=report,
+    )
+    fmt = "json" if args.json else "markdown" if args.markdown else args.format
+    rendered = format_audit(audit, fmt)
+    if args.output is not None:
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    else:
+        print(rendered)
+
+    if args.min_score is not None and audit.score < args.min_score:
+        print(
+            f"error: readiness score {audit.score} is below --min-score {args.min_score}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _cmd_suppressions(args: argparse.Namespace) -> int:
+    if args.max_suppressions is not None and args.max_suppressions < 0:
+        raise ConfigError("--max-suppressions must be zero or positive.")
+    resolved = _resolve_targets_and_config(args.paths, args.config)
+    if resolved is None:
+        return 2
+    targets, config = resolved
+    config = _merge_cli_overrides(config, args, default_use_cache=True)
+
+    if len(targets) == 1:
+        first = targets[0].resolve()
+        project_root = first.parent if first.is_file() else first
+    else:
+        project_root = Path.cwd().resolve()
+
+    report = analyze_paths(targets, config=config, root=project_root, jobs=config.jobs)
+    audit = collect_suppressions(targets, config=config, root=project_root, report=report)
+    fmt = "json" if args.json else "markdown" if args.markdown else "text"
+    print(format_suppressions(audit, fmt))
+
+    failed = False
+    if args.fail_on_unused and audit.unused:
+        print(f"error: {audit.unused} unused suppression(s) found", file=sys.stderr)
+        failed = True
+    if args.fail_on_unexplained and audit.unexplained:
+        print(f"error: {audit.unexplained} unexplained suppression(s) found", file=sys.stderr)
+        failed = True
+    if args.max_suppressions is not None and audit.total > args.max_suppressions:
+        print(
+            f"error: {audit.total} suppressions exceed --max-suppressions {args.max_suppressions}",
+            file=sys.stderr,
+        )
+        failed = True
+    return 1 if failed else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning POSIX exit code."""
     parser = _build_parser()
@@ -1375,6 +1558,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_compare(args)
         if args.command == "stats":
             return _cmd_stats(args)
+        if args.command == "audit":
+            return _cmd_audit(args)
+        if args.command == "suppressions":
+            return _cmd_suppressions(args)
     except (ConfigError, BaselineError, CompareError, GitDiffError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
