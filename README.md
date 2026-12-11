@@ -268,7 +268,7 @@ Add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/Ammmae0x/asyncvet
-    rev: v0.6.0
+    rev: v0.7.0
     hooks:
       - id: asyncvet
 ```
@@ -276,7 +276,7 @@ repos:
 ### GitHub Actions
 
 ```yaml
-- uses: Ammmae0x/asyncvet@v0.6.0
+- uses: Ammmae0x/asyncvet@v0.7.0
   with:
     paths: src
     format: sarif
