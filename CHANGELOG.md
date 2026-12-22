@@ -159,9 +159,3 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Deterministic SHA-256 baseline workflow (`asyncvet baseline`, `--baseline`) for incremental adoption.
 - Output formatters for terminal text (with `cp1252`-safe ASCII fallback), JSON, GitHub Actions annotations, and SARIF 2.1.0 with multi-hop `codeFlows`.
 - Runtime event-loop guard (`asyncvet.loop_guard`, `AsyncLoopGuard`) and zero-config `pytest11` plugin (`pytest --asyncvet`, `@pytest.mark.asyncvet`, `@pytest.mark.no_asyncvet`, `asyncvet_guard` fixture) catching blocking I/O, event-loop lag, and leaked `asyncio.Task` objects.
-- Reusable GitHub Action (`action.yml`) and pre-commit hook definitions (`.pre-commit-hooks.yaml`).
-## [Unreleased]
-
-### Changed
-
-- **Grouped CodeQL Dependabot updates ([#58](https://github.com/Ammmae0x/asyncvet/issues/58))**: Added a `codeql-action` 
