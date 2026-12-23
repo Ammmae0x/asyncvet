@@ -167,6 +167,49 @@ def test_audit_and_stats_agree_on_suppression_matrix(tmp_path: Path) -> None:
         assert audit_count == expected, filename
 
 
+def test_audit_and_stats_report_no_suppressions_for_an_empty_project(tmp_path: Path) -> None:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.stats import compute_project_stats
+
+    empty = tmp_path / "empty_project"
+    empty.mkdir()
+    report = analyze_paths([empty], root=empty)
+    assert not report.diagnostics
+    assert compute_project_stats(report).suppression_count == 0
+    assert build_audit_report([empty], root=empty, report=report).suppressions == 0
+
+
+def test_audit_and_stats_suppression_counts_match_between_cold_and_warm_cache(
+    tmp_path: Path,
+) -> None:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.stats import compute_project_stats
+
+    code = (
+        "from internal_sdk import query\n"
+        "import time\n"
+        "\n"
+        "async def run():\n"
+        "    query()  # asyncvet: ignore[CORP001]\n"
+        "    time.sleep(0)  # noqa: AV001\n"
+        "    time.sleep(0)  # asyncvet: ignore\n"
+    )
+    src = tmp_path / "cached.py"
+    src.write_text(code, encoding="utf-8")
+    config = AsyncVetConfig(
+        custom_rules=(_QUERY_RULE,), use_cache=True, cache_dir=str(tmp_path / ".cache")
+    )
+    cold = analyze_paths([src], config=config, root=tmp_path)
+    warm = analyze_paths([src], config=config, root=tmp_path)
+    assert any(mod.from_cache for mod in warm._index.modules.values())
+    cold_stats = compute_project_stats(cold).suppression_count
+    warm_stats = compute_project_stats(warm).suppression_count
+    cold_audit = build_audit_report([src], root=tmp_path, config=config, report=cold).suppressions
+    warm_audit = build_audit_report([src], root=tmp_path, config=config, report=warm).suppressions
+    assert cold_stats == warm_stats == 3
+    assert cold_audit == warm_audit == cold_stats
+
+
 def test_audit_and_stats_suppression_counts_match_across_reports(tmp_path: Path) -> None:
     from asyncvet.analyzer import analyze_paths
     from asyncvet.stats import compute_project_stats
