@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import sys
 from collections import deque
 from dataclasses import dataclass
@@ -99,25 +98,47 @@ def build_blocking_graph(
 
     def _record_chain(fn_path: tuple[FunctionInfo, ...], sink_name: str) -> None:
         nonlocal truncated
-        if len(edge_set) >= max_edges:
+        if max_edges <= 0:
             truncated = True
             return
-        node_keys = [_ensure_fn_node(f) for f in fn_path]
-        node_keys.append(_ensure_sink_node(sink_name))
-        label_chain = tuple([*(f.qualname for f in fn_path), sink_name])
-        if label_chain not in seen_chains:
-            seen_chains.add(label_chain)
-            chains.append(label_chain)
-        for src_key, dst_key in itertools.pairwise(node_keys):
+        partial_labels = [fn_path[0].qualname]
+        src_key = _ensure_fn_node(fn_path[0])
+        for dst_fn in fn_path[1:]:
+            dst_key = f"fn:{dst_fn.qualname}"
+            ek = (src_key, dst_key, "")
+            if ek in edge_set:
+                src_key = dst_key
+                continue
             if len(edge_set) >= max_edges:
                 truncated = True
                 break
-            ek = (src_key, dst_key, "")
-            if ek not in edge_set:
-                edge_set[ek] = GraphEdge(
-                    source=nodes_by_key[src_key].id,
-                    target=nodes_by_key[dst_key].id,
-                )
+            dst_key = _ensure_fn_node(dst_fn)
+            edge_set[ek] = GraphEdge(
+                source=nodes_by_key[src_key].id,
+                target=nodes_by_key[dst_key].id,
+            )
+            src_key = dst_key
+            partial_labels.append(dst_fn.qualname)
+            label_chain = tuple(partial_labels)
+            if label_chain not in seen_chains:
+                seen_chains.add(label_chain)
+                chains.append(label_chain)
+        else:
+            if len(edge_set) >= max_edges:
+                truncated = True
+            else:
+                dst_key = _ensure_sink_node(sink_name)
+                ek = (src_key, dst_key, "")
+                if ek not in edge_set:
+                    edge_set[ek] = GraphEdge(
+                        source=nodes_by_key[src_key].id,
+                        target=nodes_by_key[dst_key].id,
+                    )
+                    partial_labels.append(sink_name)
+                    label_chain = tuple(partial_labels)
+                    if label_chain not in seen_chains:
+                        seen_chains.add(label_chain)
+                        chains.append(label_chain)
 
     for async_fn in sorted(
         index.functions.values(), key=lambda f: (f.rel_posix, f.line, f.qualname)
@@ -221,36 +242,43 @@ def build_full_graph(
             )
         return nodes_by_key[key]
 
+    admitted_keys: set[tuple[str, str, str]] = set()
+
     for caller in sorted(index.functions.values(), key=lambda f: (f.rel_posix, f.line, f.qualname)):
         if truncated:
             break
         for call in caller.calls:
-            if len(edge_set) >= max_edges:
-                truncated = True
-                break
-            targets: list[GraphNode] = []
+            targets: list[tuple[str, FunctionInfo | str]] = []
             for callee in resolve_project_callees(call, index):
-                targets.append(_ensure_fn(callee))
+                targets.append((f"fn:{callee.qualname}", callee))
             loop_name = is_nested_loop_call(call, index)
             if loop_name is not None:
-                targets.append(_ensure_sink(loop_name))
+                targets.append((f"sink:{loop_name}", loop_name))
             else:
                 blk = resolve_blocking_signature(call, extra_blocking, safe_calls)
                 if blk is not None:
-                    targets.append(_ensure_sink(blk[0]))
+                    targets.append((f"sink:{blk[0]}", blk[0]))
 
             if not targets:
                 continue
-            src_node = _ensure_fn(caller)
             edge_lbl = "to_thread" if call.is_offloaded else ""
-            for dst_node in targets:
-                if len(edge_set) >= max_edges:
+            src_key = f"fn:{caller.qualname}"
+            for dst_key, dst in targets:
+                key = (src_key, dst_key, edge_lbl)
+                if key in admitted_keys:
+                    continue
+                if max_edges <= 0 or len(edge_set) >= max_edges:
                     truncated = True
                     break
-                ek = (src_node.id, dst_node.id, edge_lbl)
-                if ek not in edge_set:
-                    edge_set[ek] = GraphEdge(source=src_node.id, target=dst_node.id, label=edge_lbl)
-                    chains.append((src_node.label, dst_node.label))
+                src_node = _ensure_fn(caller)
+                dst_node = _ensure_sink(dst) if isinstance(dst, str) else _ensure_fn(dst)
+                edge_set[(src_node.id, dst_node.id, edge_lbl)] = GraphEdge(
+                    source=src_node.id,
+                    target=dst_node.id,
+                    label=edge_lbl,
+                )
+                admitted_keys.add(key)
+                chains.append((src_node.label, dst_node.label))
 
     return CallGraphData(
         nodes=tuple(nodes_by_key.values()),
@@ -341,5 +369,7 @@ def render_graph_dot(graph: CallGraphData) -> str:
             lines.append(f'  {edge.source} -> {edge.target} [label="{lbl}"];')
         else:
             lines.append(f"  {edge.source} -> {edge.target};")
+    if graph.truncated:
+        lines.append("  // Output truncated to maximum edge limit")
     lines.append("}")
     return "\n".join(lines)
