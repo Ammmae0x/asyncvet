@@ -260,3 +260,16 @@ def test_tracer_rejects_closed_loop_before_starting_sampler() -> None:
         assert tracer._thread is None
     finally:
         tracer.stop()
+
+
+@pytest.mark.asyncio
+async def test_trace_loop_healthy_wait_does_not_get_false_stall_at_long_interval() -> None:
+    async with trace_loop(threshold_ms=10.0, sample_interval_ms=100.0) as tracer:
+        await asyncio.sleep(0.35)
+    assert tracer.report.stalls == ()
+
+
+def test_tracer_uses_deadline_cadence_without_changing_reported_interval() -> None:
+    tracer = EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
+    assert tracer.effective_sample_interval_ms == 5.0
+    assert tracer.report.sample_interval_ms == 100.0
