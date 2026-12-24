@@ -101,48 +101,56 @@ def build_blocking_graph(
         if max_edges <= 0:
             truncated = True
             return
-        partial_labels = [fn_path[0].qualname]
-        src_key = _ensure_fn_node(fn_path[0])
+
+        # Only create nodes after admitting their connecting edge. Keep
+        # shared edges in the chain even when they do not consume budget.
+        src_fn = fn_path[0]
+        src_key = f"fn:{src_fn.qualname}"
+        partial_labels = [src_fn.qualname]
         for dst_fn in fn_path[1:]:
             dst_key = f"fn:{dst_fn.qualname}"
             ek = (src_key, dst_key, "")
-            if ek in edge_set:
-                src_key = dst_key
-                continue
-            if len(edge_set) >= max_edges:
-                truncated = True
-                break
-            dst_key = _ensure_fn_node(dst_fn)
-            edge_set[ek] = GraphEdge(
-                source=nodes_by_key[src_key].id,
-                target=nodes_by_key[dst_key].id,
-            )
-            src_key = dst_key
+            if ek not in edge_set:
+                if len(edge_set) >= max_edges:
+                    truncated = True
+                    break
+                _ensure_fn_node(src_fn)
+                _ensure_fn_node(dst_fn)
+                edge_set[ek] = GraphEdge(
+                    source=nodes_by_key[src_key].id,
+                    target=nodes_by_key[dst_key].id,
+                )
+            src_fn, src_key = dst_fn, dst_key
             partial_labels.append(dst_fn.qualname)
+        else:
+            dst_key = f"sink:{sink_name}"
+            ek = (src_key, dst_key, "")
+            if ek in edge_set:
+                partial_labels.append(sink_name)
+            elif len(edge_set) >= max_edges:
+                truncated = True
+            else:
+                _ensure_fn_node(src_fn)
+                _ensure_sink_node(sink_name)
+                edge_set[ek] = GraphEdge(
+                    source=nodes_by_key[src_key].id,
+                    target=nodes_by_key[dst_key].id,
+                )
+                partial_labels.append(sink_name)
+
+        # Emit a full admitted chain, or its connected prefix if truncated.
+        # Do not emit one redundant prefix per edge of an untruncated chain.
+        if len(partial_labels) > 1:
             label_chain = tuple(partial_labels)
             if label_chain not in seen_chains:
                 seen_chains.add(label_chain)
                 chains.append(label_chain)
-        else:
-            if len(edge_set) >= max_edges:
-                truncated = True
-            else:
-                dst_key = _ensure_sink_node(sink_name)
-                ek = (src_key, dst_key, "")
-                if ek not in edge_set:
-                    edge_set[ek] = GraphEdge(
-                        source=nodes_by_key[src_key].id,
-                        target=nodes_by_key[dst_key].id,
-                    )
-                    partial_labels.append(sink_name)
-                    label_chain = tuple(partial_labels)
-                    if label_chain not in seen_chains:
-                        seen_chains.add(label_chain)
-                        chains.append(label_chain)
 
     for async_fn in sorted(
         index.functions.values(), key=lambda f: (f.rel_posix, f.line, f.qualname)
     ):
+        if truncated:
+            break
         if not async_fn.is_async:
             continue
         mod = index.modules.get(async_fn.module_name)
@@ -291,6 +299,8 @@ def build_full_graph(
 def render_graph_ascii(graph: CallGraphData, *, ascii_only: bool | None = None) -> str:
     """Render *graph* as a concise terminal tree of call chains."""
     if not graph.edges and not graph.chains:
+        if graph.truncated:
+            return "... (graph output truncated to edge limit)"
         return "No blocking call chains found."
     use_unicode = (not ascii_only) if ascii_only is not None else _supports_utf8()
     arrow = " -> " if not use_unicode else " ──▶ "
