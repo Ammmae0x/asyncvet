@@ -194,3 +194,28 @@ def test_pytest_plugin_summary_measures_lag_only_when_enabled(
     default = pytester.runpytest()
     default.assert_outcomes(passed=2, failed=1)
     assert "asyncvet summary" not in default.stdout.str()
+
+
+def test_pytest_plugin_marker_forwards_leak_cleanup_timeout_ms(
+    pytester: pytest.Pytester,
+) -> None:
+    pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function")
+    pytester.makepyfile(
+        test_leak_timeout="""
+        import asyncio
+        import pytest
+
+        @pytest.mark.asyncvet(leak_cleanup_timeout_ms=25.0)
+        @pytest.mark.asyncio
+        async def test_valid_timeout() -> None:
+            await asyncio.sleep(0)
+
+        @pytest.mark.asyncvet(leak_cleanup_timeout_ms=-1.0)
+        @pytest.mark.asyncio
+        async def test_invalid_timeout() -> None:
+            await asyncio.sleep(0)
+        """
+    )
+    result = pytester.runpytest()
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(["*ValueError*leak_cleanup_timeout_ms*"])

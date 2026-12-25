@@ -662,3 +662,320 @@ async def test_failed_custom_loop_activation_preserves_existing_guard(
             time.sleep(0.001)
     assert guard_mod._PATCH_REFCOUNT == 0
     assert time.sleep is original_sleep
+
+
+def test_leak_cleanup_timeout_validation() -> None:
+    from asyncvet.guard import LoopGuardConfig
+
+    for bad_value in (-1.0, -0.001, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="leak_cleanup_timeout_ms"):
+            LoopGuardConfig(leak_cleanup_timeout_ms=bad_value)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="leak_cleanup_timeout_ms"):
+            loop_guard(leak_cleanup_timeout_ms=bad_value)  # type: ignore[arg-type]
+
+    for bad_lag in (-1.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="max_lag_ms"):
+            LoopGuardConfig(max_lag_ms=bad_lag)  # type: ignore[arg-type]
+
+    assert loop_guard(leak_cleanup_timeout_ms=0).config.leak_cleanup_timeout_ms == 0
+    assert loop_guard(leak_cleanup_timeout_ms=25.0).config.leak_cleanup_timeout_ms == 25.0
+
+
+async def _stubborn_cancel_suppressor(
+    got_cancel: asyncio.Event,
+    release: asyncio.Event,
+) -> None:
+    while not release.is_set():
+        try:
+            await release.wait()
+        except asyncio.CancelledError:  # asyncvet: ignore[AV007] -- uncooperative leak test
+            got_cancel.set()
+
+
+@pytest.mark.parametrize("mode", ["raise", "record"])
+async def test_stubborn_leaked_task_exits_within_bounded_grace(mode: str) -> None:
+    original_sleep = time.sleep
+    original_open = builtins.open
+    got_cancel = asyncio.Event()
+    release = asyncio.Event()
+    stubborn_task: asyncio.Task[None] | None = None
+
+    guard = loop_guard(mode=mode, leak_cleanup_timeout_ms=30.0)  # type: ignore[arg-type]
+
+    async def guarded() -> None:
+        nonlocal stubborn_task
+        async with guard:
+            stubborn_task = asyncio.create_task(
+                _stubborn_cancel_suppressor(got_cancel, release),
+                name="stubborn-task",
+            )
+            await asyncio.sleep(0)
+
+    try:
+        if mode == "raise":
+            with pytest.raises(TaskLeakError, match="stubborn-task") as exc_info:
+                await asyncio.wait_for(guarded(), timeout=1.0)
+            assert "unresolved" in str(exc_info.value)
+        else:
+            await asyncio.wait_for(guarded(), timeout=1.0)
+
+        assert got_cancel.is_set()
+        assert stubborn_task is not None
+        assert not stubborn_task.done()
+        assert guard.unresolved_leaked_tasks == (stubborn_task,)
+        assert len(guard.violations) == 1
+        assert guard.violations[0].kind == "task-leak"
+        assert "stubborn-task" in guard.violations[0].message
+        assert "unresolved" in guard.violations[0].message
+        assert guard_mod._PATCH_REFCOUNT == 0
+        assert time.sleep is original_sleep
+        assert builtins.open is original_open
+    finally:
+        release.set()
+        if stubborn_task is not None:
+            await asyncio.gather(stubborn_task, return_exceptions=True)
+
+
+async def test_stubborn_leaked_task_default_grace_does_not_hang() -> None:
+    got_cancel = asyncio.Event()
+    release = asyncio.Event()
+    stubborn_task: asyncio.Task[None] | None = None
+
+    async def guarded() -> None:
+        nonlocal stubborn_task
+        async with loop_guard():
+            stubborn_task = asyncio.create_task(
+                _stubborn_cancel_suppressor(got_cancel, release),
+                name="default-stubborn",
+            )
+            await asyncio.sleep(0)
+
+    try:
+        with pytest.raises(TaskLeakError, match="default-stubborn"):
+            await asyncio.wait_for(guarded(), timeout=1.5)
+        assert got_cancel.is_set()
+        assert stubborn_task is not None and not stubborn_task.done()
+        assert guard_mod._PATCH_REFCOUNT == 0
+    finally:
+        release.set()
+        if stubborn_task is not None:
+            await asyncio.gather(stubborn_task, return_exceptions=True)
+
+
+async def test_mixed_cooperative_and_stubborn_leaked_tasks_distinguished() -> None:
+    got_cancel = asyncio.Event()
+    release = asyncio.Event()
+    coop_cleanup_done = asyncio.Event()
+    tasks: dict[str, asyncio.Task[None]] = {}
+
+    async def coop_sleep() -> None:
+        await asyncio.sleep(10)
+
+    async def coop_cleanup() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            coop_cleanup_done.set()
+            raise
+
+    async def coop_error() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup-boom") from None
+
+    guard = loop_guard(mode="raise", leak_cleanup_timeout_ms=50.0)
+    try:
+        with pytest.raises(TaskLeakError) as exc_info:
+            async with guard:
+                tasks["sleep"] = asyncio.create_task(coop_sleep(), name="coop-sleep")
+                tasks["cleanup"] = asyncio.create_task(coop_cleanup(), name="coop-cleanup")
+                tasks["error"] = asyncio.create_task(coop_error(), name="coop-error")
+                tasks["stubborn"] = asyncio.create_task(
+                    _stubborn_cancel_suppressor(got_cancel, release),
+                    name="stubborn-gate",
+                )
+                await asyncio.sleep(0)
+
+        msg = str(exc_info.value)
+        assert got_cancel.is_set()
+        assert coop_cleanup_done.is_set()
+        assert tasks["sleep"].cancelled()
+        assert tasks["cleanup"].cancelled()
+        assert tasks["error"].done() and not tasks["error"].cancelled()
+        assert not tasks["stubborn"].done()
+        assert guard.unresolved_leaked_tasks == (tasks["stubborn"],)
+        assert "coop-cleanup" in msg
+        assert "coop-error" in msg
+        assert "coop-sleep" in msg
+        assert "stubborn-gate" in msg
+        assert "cancelled and reaped" in msg
+        assert "unresolved" in msg
+        assert guard_mod._PATCH_REFCOUNT == 0
+    finally:
+        release.set()
+        if "stubborn" in tasks:
+            await asyncio.gather(tasks["stubborn"], return_exceptions=True)
+
+
+async def test_cooperative_leaked_task_reaped_before_reporting() -> None:
+    cleaned_up = asyncio.Event()
+    leaked_task: asyncio.Task[None] | None = None
+
+    async def cooperative() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned_up.set()
+
+    guard = loop_guard(mode="raise")
+    with pytest.raises(TaskLeakError, match="coop-task") as exc_info:
+        async with guard:
+            leaked_task = asyncio.create_task(cooperative(), name="coop-task")
+            await asyncio.sleep(0)
+
+    assert cleaned_up.is_set()
+    assert leaked_task is not None and leaked_task.done()
+    assert guard.unresolved_leaked_tasks == ()
+    assert "unresolved" not in str(exc_info.value)
+    assert "cancelled and reaped" in str(exc_info.value)
+    assert guard_mod._PATCH_REFCOUNT == 0
+
+
+async def test_outer_caller_cancellation_during_leak_grace_restores_hooks() -> None:
+    original_sleep = time.sleep
+    original_open = builtins.open
+    got_cancel = asyncio.Event()
+    release = asyncio.Event()
+    stubborn_task: asyncio.Task[None] | None = None
+
+    guard = loop_guard(mode="raise", max_lag_ms=200.0, leak_cleanup_timeout_ms=5000.0)
+
+    async def owner_coro() -> None:
+        nonlocal stubborn_task
+        async with guard:
+            stubborn_task = asyncio.create_task(
+                _stubborn_cancel_suppressor(got_cancel, release),
+                name="stubborn-cancel",
+            )
+            await asyncio.sleep(0)
+
+    owner = asyncio.create_task(owner_coro())
+    try:
+        await asyncio.wait_for(got_cancel.wait(), timeout=1.0)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, timeout=1.0)
+
+        assert guard_mod._PATCH_REFCOUNT == 0
+        assert time.sleep is original_sleep
+        assert builtins.open is original_open
+        assert guard._watchdog_task is not None and guard._watchdog_task.done()
+        assert guard._watchdog_task not in guard_mod._WATCHDOG_TASKS
+        assert stubborn_task is not None
+        assert guard.unresolved_leaked_tasks == (stubborn_task,)
+        assert len(guard.violations) == 1
+        assert guard.violations[0].kind == "task-leak"
+        assert "stubborn-cancel" in guard.violations[0].message
+        assert "interrupted" in guard.violations[0].message
+    finally:
+        release.set()
+        if stubborn_task is not None:
+            await asyncio.gather(stubborn_task, return_exceptions=True)
+
+
+async def test_overlapping_and_nested_guards_with_stubborn_leak_preserve_isolation() -> None:
+    # 1. Overlapping concurrent guards: guard A's stubborn leak must not cancel guard B's
+    #    watchdog or legitimate task, and guard B must keep its hooks active.
+    b_ready = asyncio.Event()
+    a_done = asyncio.Event()
+    got_cancel_a = asyncio.Event()
+    release_a = asyncio.Event()
+    stubborn_a_task: asyncio.Task[None] | None = None
+
+    async def legit_b() -> None:
+        await a_done.wait()
+
+    guard_a = loop_guard(mode="raise", leak_cleanup_timeout_ms=30.0)
+    guard_b = loop_guard(mode="raise", max_lag_ms=200.0, check_task_leaks=True)
+
+    async def runner_a() -> None:
+        nonlocal stubborn_a_task
+        await b_ready.wait()
+        with pytest.raises(TaskLeakError, match="stubborn-a") as exc_info:
+            async with guard_a:
+                stubborn_a_task = asyncio.create_task(
+                    _stubborn_cancel_suppressor(got_cancel_a, release_a),
+                    name="stubborn-a",
+                )
+                await asyncio.sleep(0)
+        assert "legit-b" not in str(exc_info.value)
+        assert "asyncvet-lag-watchdog" not in str(exc_info.value)
+        a_done.set()
+
+    async def runner_b() -> None:
+        async with guard_b:
+            t = asyncio.create_task(legit_b(), name="legit-b")
+            b_ready.set()
+            await a_done.wait()
+            assert not t.cancelled()
+            assert guard_b._watchdog_task is not None and not guard_b._watchdog_task.done()
+            with pytest.raises(BlockingCallError):
+                time.sleep(0.001)
+            await t
+
+    try:
+        await asyncio.wait_for(asyncio.gather(runner_a(), runner_b()), timeout=2.0)
+        assert got_cancel_a.is_set()
+        assert [v.kind for v in guard_b.violations] == ["blocking-io"]
+        assert guard_b.unresolved_leaked_tasks == ()
+        assert guard_mod._PATCH_REFCOUNT == 0
+    finally:
+        release_a.set()
+        if stubborn_a_task is not None:
+            await asyncio.gather(stubborn_a_task, return_exceptions=True)
+
+    # 2. Nested guards: inner stubborn leak must not cancel outer's legitimate task,
+    #    and both inner and outer exit within bounded grace.
+    inner_got_cancel = asyncio.Event()
+    inner_release = asyncio.Event()
+    outer_allow_finish = asyncio.Event()
+    inner_stubborn_task: asyncio.Task[None] | None = None
+    retained_tasks: set[asyncio.Task[None]] = set()
+
+    async def outer_legit() -> None:
+        await outer_allow_finish.wait()
+
+    outer = loop_guard(mode="record", leak_cleanup_timeout_ms=30.0)
+    inner = loop_guard(mode="record", leak_cleanup_timeout_ms=30.0)
+    try:
+        async with outer:
+            outer_task = asyncio.create_task(outer_legit(), name="outer-legit")
+            async with inner:
+                inner_stubborn_task = asyncio.create_task(
+                    _stubborn_cancel_suppressor(inner_got_cancel, inner_release),
+                    name="inner-stubborn",
+                )
+                retained_tasks.add(inner_stubborn_task)
+                inner_stubborn_task.add_done_callback(retained_tasks.discard)
+                await asyncio.sleep(0)
+            assert inner_got_cancel.is_set()
+            assert not outer_task.cancelled()
+            assert inner_stubborn_task is not None
+            assert inner.unresolved_leaked_tasks == (inner_stubborn_task,)
+            assert len(inner.violations) == 1
+            assert "outer-legit" not in inner.violations[0].message
+            outer_allow_finish.set()
+            await outer_task
+
+        assert inner_stubborn_task is not None
+        assert outer.unresolved_leaked_tasks == (inner_stubborn_task,)
+        assert len(outer.violations) == 1
+        assert "inner-stubborn" in outer.violations[0].message
+        assert guard_mod._PATCH_REFCOUNT == 0
+    finally:
+        inner_release.set()
+        if inner_stubborn_task is not None:
+            await asyncio.gather(inner_stubborn_task, return_exceptions=True)
