@@ -193,7 +193,8 @@ for diag in report.diagnostics:
 
 ### Runtime Guard API (`asyncvet.guard`)
 
-- `loop_guard(block_io=True, allow_open=False, check_task_leaks=True, max_lag_ms=None, allow_paths=(), mode="raise") -> AsyncLoopGuard`
+- `loop_guard(block_io=True, allow_open=False, check_task_leaks=True, max_lag_ms=None, allow_paths=(), mode="raise", leak_cleanup_timeout_ms=250.0) -> AsyncLoopGuard`
+  - `leak_cleanup_timeout_ms` (finite non-negative `float`, default `250.0` ms) bounds how long `__aexit__` waits for cancelled leaked tasks to finish before restoring hooks and reporting the leak. Cooperative tasks are cancelled and reaped before reporting; tasks that suppress `CancelledError` or do not finish within the grace window are reported by name as unresolved and recorded on `guard.unresolved_leaked_tasks`. Because Python cannot forcibly terminate an arbitrary running coroutine safely, unresolved tasks remain alive on the event loop until they finish on their own, and subsequent `asyncio.run()` shutdown may still block if they never cooperate.
 - Exceptions:
   - `AsyncVetRuntimeError` (subclass of `AssertionError`)
   - `BlockingCallError`

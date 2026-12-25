@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import io
+import math
 import socket
 import sqlite3
 import subprocess
@@ -33,6 +34,41 @@ class TaskLeakError(AsyncVetRuntimeError):
     """Raised when background tasks spawned inside a guarded scope remain pending on exit."""
 
 
+DEFAULT_LEAK_CLEANUP_TIMEOUT_MS: float = 250.0
+
+
+def _validate_non_negative_ms(name: str, value: float) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a finite non-negative number.")
+
+
+def _format_task_leak_message(
+    *,
+    leaked: list[asyncio.Task[Any]],
+    reaped: list[asyncio.Task[Any]],
+    unresolved: list[asyncio.Task[Any]],
+    timeout_ms: float,
+    interrupted: bool,
+) -> str:
+    prefix = f"Detected {len(leaked)} leaked pending task(s) on scope exit"
+    reaped_names = ", ".join(task.get_name() for task in reaped)
+    unresolved_names = ", ".join(task.get_name() for task in unresolved)
+    if not unresolved:
+        return f"{prefix} (cancelled and reaped): {reaped_names}"
+    reason = "cleanup was interrupted" if interrupted else f"{timeout_ms:g}ms cleanup grace expired"
+    if not reaped:
+        return f"{prefix} (unresolved after {reason}): {unresolved_names}"
+    return (
+        f"{prefix} (cancelled and reaped: {reaped_names}; "
+        f"unresolved after {reason}: {unresolved_names})"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LoopGuardConfig:
     """Configuration for `AsyncLoopGuard` / `loop_guard(...)`."""
@@ -43,6 +79,12 @@ class LoopGuardConfig:
     max_lag_ms: float | None = None
     allow_paths: tuple[str, ...] = ()
     mode: Literal["raise", "record"] = "raise"
+    leak_cleanup_timeout_ms: float = DEFAULT_LEAK_CLEANUP_TIMEOUT_MS
+
+    def __post_init__(self) -> None:
+        if self.max_lag_ms is not None:
+            _validate_non_negative_ms("max_lag_ms", self.max_lag_ms)
+        _validate_non_negative_ms("leak_cleanup_timeout_ms", self.leak_cleanup_timeout_ms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,11 +389,10 @@ class AsyncLoopGuard:
     """Context manager / async context manager verifying event-loop health at runtime."""
 
     def __init__(self, config: LoopGuardConfig | None = None) -> None:
-        if config is not None and config.max_lag_ms is not None and config.max_lag_ms < 0:
-            raise ValueError("max_lag_ms must be non-negative.")
         self.config = config or LoopGuardConfig()
         self.violations: list[GuardViolation] = []
         self.peak_lag_ms: float = 0.0
+        self.unresolved_leaked_tasks: tuple[asyncio.Task[Any], ...] = ()
         self._active = False
         self._thread_id: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -456,6 +497,7 @@ class AsyncLoopGuard:
         self._deactivate_sync()
 
     async def __aenter__(self) -> AsyncLoopGuard:
+        self.unresolved_leaked_tasks = ()
         self._activate_sync()
         try:
             assert self._loop is not None
@@ -527,20 +569,50 @@ class AsyncLoopGuard:
                             candidates.add(task)
                     elif use_fallback:
                         candidates.add(task)
-                leaked = [
-                    task
-                    for task in candidates
-                    if task is not self._watchdog_task and task not in watchdogs and not task.done()
-                ]
+                leaked = sorted(
+                    (
+                        task
+                        for task in candidates
+                        if task is not self._watchdog_task
+                        and task not in watchdogs
+                        and not task.done()
+                    ),
+                    key=lambda task: (task.get_name(), id(task)),
+                )
                 if leaked:
-                    names = ", ".join(task.get_name() for task in leaked)
                     for task in leaked:
                         task.cancel()
-                    await asyncio.gather(*leaked, return_exceptions=True)  # asyncvet: ignore[AV006]
-                    msg = f"Detected {len(leaked)} leaked pending task(s) on scope exit: {names}"
-                    self.violations.append(GuardViolation(kind="task-leak", message=msg))
-                    if self.config.mode == "raise":
-                        leak_error = TaskLeakError(msg)
+                    timeout_s = float(self.config.leak_cleanup_timeout_ms) / 1000.0
+                    interrupted = False
+                    try:
+                        # Use asyncio.wait instead of wait_for(gather(...)) so an
+                        # uncooperative task that suppresses CancelledError cannot
+                        # stall exit in an unbounded cancellation handshake.
+                        await asyncio.wait(leaked, timeout=timeout_s)
+                    except BaseException:
+                        interrupted = True
+                        raise
+                    finally:
+                        reaped: list[asyncio.Task[Any]] = []
+                        unresolved: list[asyncio.Task[Any]] = []
+                        for task in leaked:
+                            if task.done():
+                                reaped.append(task)
+                                if not task.cancelled():
+                                    task.exception()
+                            else:
+                                unresolved.append(task)
+                        self.unresolved_leaked_tasks = tuple(unresolved)
+                        msg = _format_task_leak_message(
+                            leaked=leaked,
+                            reaped=reaped,
+                            unresolved=unresolved,
+                            timeout_ms=float(self.config.leak_cleanup_timeout_ms),
+                            interrupted=interrupted,
+                        )
+                        self.violations.append(GuardViolation(kind="task-leak", message=msg))
+                        if not interrupted and self.config.mode == "raise":
+                            leak_error = TaskLeakError(msg)
         finally:
             # Cancellation can interrupt the final sampling sleep before the
             # normal watchdog shutdown runs. Stop it on every exit path.
@@ -577,6 +649,7 @@ def loop_guard(
     max_lag_ms: float | None = None,
     allow_paths: tuple[str, ...] = (),
     mode: Literal["raise", "record"] = "raise",
+    leak_cleanup_timeout_ms: float = DEFAULT_LEAK_CLEANUP_TIMEOUT_MS,
 ) -> AsyncLoopGuard:
     """Create a configured `AsyncLoopGuard` context manager."""
     return AsyncLoopGuard(
@@ -587,5 +660,6 @@ def loop_guard(
             max_lag_ms=max_lag_ms,
             allow_paths=allow_paths,
             mode=mode,
+            leak_cleanup_timeout_ms=leak_cleanup_timeout_ms,
         )
     )

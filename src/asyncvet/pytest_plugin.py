@@ -77,8 +77,8 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError("--asyncvet-max-lag-ms must be non-negative.")
     config.addinivalue_line(
         "markers",
-        "asyncvet(block_io=True, allow_open=False, check_task_leaks=True, max_lag_ms=None): "
-        "Enable asyncvet runtime guard for this async test.",
+        "asyncvet(block_io=True, allow_open=False, check_task_leaks=True, max_lag_ms=None, "
+        "leak_cleanup_timeout_ms=250.0): Enable asyncvet runtime guard for this async test.",
     )
     config.addinivalue_line(
         "markers",
@@ -106,7 +106,13 @@ def _resolve_guard_kwargs(item: pytest.Item) -> dict[str, Any] | None:
         "max_lag_ms": global_lag,
     }
     if marker is not None:
-        for key in ("block_io", "allow_open", "check_task_leaks", "max_lag_ms"):
+        for key in (
+            "block_io",
+            "allow_open",
+            "check_task_leaks",
+            "max_lag_ms",
+            "leak_cleanup_timeout_ms",
+        ):
             if key in marker.kwargs:
                 kwargs[key] = marker.kwargs[key]
     return kwargs
