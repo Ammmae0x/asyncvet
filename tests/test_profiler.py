@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from asyncvet import EventLoopTracer, TraceReport, trace_loop
+from asyncvet.profiler import StallEvent
 
 
 @pytest.mark.asyncio
@@ -473,3 +475,214 @@ def test_tracer_uses_deadline_cadence_without_changing_reported_interval() -> No
     tracer = EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
     assert tracer.effective_sample_interval_ms == 5.0
     assert tracer.report.sample_interval_ms == 100.0
+
+
+def test_worker_thread_stall_exports_sampled_thread_identity() -> None:
+    result: dict[str, object] = {}
+
+    def blocking_sleep() -> None:
+        time.sleep(0.09)
+
+    def worker() -> None:
+        async def work() -> None:
+            async with trace_loop(threshold_ms=15.0, sample_interval_ms=3.0) as tracer:
+                blocking_sleep()
+            result["report"] = tracer.report
+            result["tid"] = threading.get_ident()
+
+        asyncio.run(work())
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    report = result["report"]
+    assert isinstance(report, TraceReport)
+    worker_tid = result["tid"]
+    assert isinstance(worker_tid, int)
+    assert worker_tid != threading.get_ident()
+    assert len(report.stalls) >= 1
+    stall = report.stalls[0]
+    assert stall.pid == os.getpid()
+    assert stall.tid == worker_tid
+    assert stall.session_id == 1
+
+    events = report.to_chrome_trace()["traceEvents"]
+    metadata = {(ev["name"], ev["pid"], ev["tid"]) for ev in events if ev.get("ph") == "M"}
+    assert ("process_name", os.getpid(), 0) in metadata
+    assert ("thread_name", os.getpid(), worker_tid) in metadata
+    stall_events = [ev for ev in events if ev.get("ph") == "X"]
+    assert stall_events
+    assert all(ev["pid"] == os.getpid() for ev in stall_events)
+    assert all(ev["tid"] == worker_tid for ev in stall_events)
+    assert stall_events[0]["args"]["process_id"] == os.getpid()
+    assert stall_events[0]["args"]["python_thread_id"] == worker_tid
+    assert stall_events[0]["args"]["session_id"] == 1
+
+    encoded = json.loads(json.dumps(report.to_dict()))
+    assert encoded["stalls"][0]["pid"] == os.getpid()
+    assert encoded["stalls"][0]["tid"] == worker_tid
+    assert encoded["stalls"][0]["session_id"] == 1
+
+
+def test_cli_trace_reports_target_subprocess_identity(tmp_path: Path) -> None:
+    pid_file = tmp_path / "target.pid"
+    script = tmp_path / "slow_identity_app.py"
+    script.write_text(
+        f"""
+import asyncio
+import os
+import time
+from pathlib import Path
+
+Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+
+def stall_here() -> None:
+    time.sleep(0.12)
+
+async def main() -> None:
+    stall_here()
+
+asyncio.run(main())
+""",
+        encoding="utf-8",
+    )
+    chrome_out = tmp_path / "perfetto-identity.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "asyncvet",
+            "trace",
+            "--threshold-ms",
+            "35",
+            "--sample-interval-ms",
+            "5",
+            "--trace-out",
+            str(chrome_out),
+            "--json",
+            "--",
+            str(script),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["stall_count"] >= 1
+    target_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert target_pid != os.getpid()
+    assert payload["stalls"][0]["pid"] == target_pid
+    assert payload["stalls"][0]["session_id"] == 1
+    trace_payload = json.loads(chrome_out.read_text(encoding="utf-8"))
+    stall_events = [ev for ev in trace_payload["traceEvents"] if ev.get("ph") == "X"]
+    assert stall_events
+    assert all(ev["pid"] == target_pid for ev in stall_events)
+    metadata = {
+        (ev["name"], ev["pid"]) for ev in trace_payload["traceEvents"] if ev.get("ph") == "M"
+    }
+    assert ("process_name", target_pid) in metadata
+
+
+def test_sequential_sessions_on_distinct_threads_keep_event_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asyncvet import profiler
+
+    class ManualSamplerThread:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+    real_thread = threading.Thread
+    monkeypatch.setattr(profiler.threading, "Thread", ManualSamplerThread)
+    clock = [1_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: clock[0])
+    frame = "fixture.py:1 in task"
+    monkeypatch.setattr(profiler, "_capture_loop_frames", lambda _thread_id: (frame, (frame,)))
+    tracer = profiler.EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
+    thread_ids: list[int] = []
+
+    def run_session(gap_ns: int, *, reset: bool) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            thread_ids.append(threading.get_ident())
+            clock[0] += gap_ns
+            tracer.start(loop, reset=reset)
+            clock[0] += 20_000_000
+            _sample_once(tracer, monkeypatch, clock[0])
+            monkeypatch.setattr(time, "monotonic_ns", lambda: clock[0])
+            clock[0] += 30_000_000
+            tracer.stop()
+        finally:
+            loop.close()
+
+    first = real_thread(target=run_session, args=(0,), kwargs={"reset": True})
+    first.start()
+    first.join()
+    second = real_thread(target=run_session, args=(1_000_000_000,), kwargs={"reset": False})
+    second.start()
+    second.join()
+    report = tracer.report
+    assert len(report.stalls) == 2
+    assert thread_ids[0] != thread_ids[1]
+    assert report.stalls[0].tid == thread_ids[0]
+    assert report.stalls[1].tid == thread_ids[1]
+    assert report.stalls[0].pid == os.getpid()
+    assert report.stalls[1].pid == os.getpid()
+    assert report.stalls[0].session_id == 1
+    assert report.stalls[1].session_id == 2
+    assert report.stalls[0].start_offset_ms < report.stalls[1].start_offset_ms
+
+    stall_events = [ev for ev in report.to_chrome_trace()["traceEvents"] if ev.get("ph") == "X"]
+    assert [ev["tid"] for ev in stall_events] == thread_ids
+    assert [ev["args"]["session_id"] for ev in stall_events] == [1, 2]
+
+
+def test_legacy_stall_without_identity_uses_documented_exporter_fallback() -> None:
+    stall = StallEvent(
+        start_offset_ms=5.0,
+        duration_ms=25.0,
+        top_frame="fixture.py:1 in task",
+        frames=("fixture.py:1 in task",),
+        task_count=1,
+    )
+    report = TraceReport(
+        threshold_ms=50.0,
+        sample_interval_ms=10.0,
+        elapsed_ms=100.0,
+        stalls=(stall,),
+        hotspots=(),
+        task_count_start=1,
+        task_count_end=1,
+        task_count_delta=0,
+    )
+    assert report.to_dict()["stalls"][0]["pid"] is None
+    assert report.to_dict()["stalls"][0]["tid"] is None
+    assert report.to_dict()["stalls"][0]["session_id"] is None
+
+    exported: dict[str, object] = {}
+
+    def export_from_other_thread() -> None:
+        exported["events"] = report.to_chrome_trace()["traceEvents"]
+        exported["tid"] = threading.get_ident()
+
+    thread = threading.Thread(target=export_from_other_thread)
+    thread.start()
+    thread.join()
+    events = exported["events"]
+    assert isinstance(events, list)
+    stall_events = [ev for ev in events if ev.get("ph") == "X"]
+    assert stall_events
+    event = stall_events[0]
+    assert event["pid"] == os.getpid()
+    assert event["tid"] == exported["tid"]
+    assert "session_id" not in event["args"]
+    assert "process_id" not in event["args"]
+    assert "python_thread_id" not in event["args"]
+    assert not [ev for ev in events if ev.get("ph") == "M"]

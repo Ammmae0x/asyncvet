@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Preserve sampled process, Python thread, and session identity on stall events and Chrome/Perfetto trace events, so worker-thread and `asyncvet trace` subprocess stalls are attributed to the loop that stalled (#70).
+
 ### Changed
 
 - Grouped CodeQL Dependabot updates (#58).

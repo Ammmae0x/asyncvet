@@ -67,7 +67,7 @@ Use `asyncvet trace` to catch runtime stalls that only appear under production-l
 asyncvet trace --threshold-ms 25 --trace-out stall-trace.json -- your_app.py
 ```
 
-Open `stall-trace.json` in Chrome (`chrome://tracing`) or Perfetto (`https://ui.perfetto.dev`) to inspect exact stall windows, stack frames, and task-count deltas without installing any extra Python dependencies.
+Open `stall-trace.json` in Chrome (`chrome://tracing`) or Perfetto (`https://ui.perfetto.dev`) to inspect exact stall windows, stack frames, and task-count deltas without installing any extra Python dependencies. Trace events carry the process id and Python thread identifier of the session that sampled the stall (for example the target subprocess under `asyncvet trace`, not the supervising CLI), so stalls from worker threads or resumed sessions stay attributed to the loop that actually stalled. Thread identifiers are Python `threading.get_ident()` values, not OS-native thread ids.
 
 ## Handling `AV017` (`unclosed-async-resource`)
 

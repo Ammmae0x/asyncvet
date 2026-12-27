@@ -1408,6 +1408,12 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def _optional_trace_identity(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     import tempfile
 
@@ -1477,6 +1483,9 @@ def _cmd_trace(args: argparse.Namespace) -> int:
                 top_frame=str(s["top_frame"]),
                 frames=tuple(str(f) for f in s["frames"]),
                 task_count=int(s["task_count"]),
+                pid=_optional_trace_identity(s.get("pid")),
+                tid=_optional_trace_identity(s.get("tid")),
+                session_id=_optional_trace_identity(s.get("session_id")),
             )
             for s in payload.get("stalls", ())
         )
