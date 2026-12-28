@@ -26,6 +26,9 @@ class StallEvent:
     top_frame: str
     frames: tuple[str, ...]
     task_count: int
+    pid: int | None = None
+    tid: int | None = None
+    session_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +86,9 @@ class TraceReport:
                     "top_frame": s.top_frame,
                     "frames": list(s.frames),
                     "task_count": s.task_count,
+                    "pid": s.pid,
+                    "tid": s.tid,
+                    "session_id": s.session_id,
                 }
                 for s in self.stalls
             ],
@@ -90,10 +96,55 @@ class TraceReport:
 
     def to_chrome_trace(self) -> dict[str, Any]:
         """Export recorded stalls as Chrome DevTools / Perfetto Trace Event Format JSON."""
-        pid = os.getpid()
-        tid = threading.get_ident()
+        fallback_pid = os.getpid()
+        fallback_tid = threading.get_ident()
         events: list[dict[str, Any]] = []
+        process_ids: list[int] = []
+        thread_ids: list[tuple[int, int]] = []
+        for stall in self.stalls:
+            if stall.pid is not None and stall.pid not in process_ids:
+                process_ids.append(stall.pid)
+            if (
+                stall.pid is not None
+                and stall.tid is not None
+                and (stall.pid, stall.tid) not in thread_ids
+            ):
+                thread_ids.append((stall.pid, stall.tid))
+        for process_id in process_ids:
+            events.append(
+                {
+                    "name": "process_name",
+                    "ph": "M",
+                    "pid": process_id,
+                    "tid": 0,
+                    "args": {"name": f"asyncvet traced process {process_id}"},
+                }
+            )
+        for process_id, thread_id in thread_ids:
+            events.append(
+                {
+                    "name": "thread_name",
+                    "ph": "M",
+                    "pid": process_id,
+                    "tid": thread_id,
+                    "args": {"name": f"python-thread {thread_id}"},
+                }
+            )
         for idx, stall in enumerate(self.stalls):
+            pid = stall.pid if stall.pid is not None else fallback_pid
+            tid = stall.tid if stall.tid is not None else fallback_tid
+            args: dict[str, Any] = {
+                "stall_index": idx,
+                "duration_ms": round(stall.duration_ms, 2),
+                "task_count": stall.task_count,
+                "stack": list(stall.frames),
+            }
+            if stall.pid is not None:
+                args["process_id"] = stall.pid
+            if stall.tid is not None:
+                args["python_thread_id"] = stall.tid
+            if stall.session_id is not None:
+                args["session_id"] = stall.session_id
             events.append(
                 {
                     "name": f"EventLoopStall: {stall.top_frame}",
@@ -103,12 +154,7 @@ class TraceReport:
                     "tid": tid,
                     "ts": max(0, int(stall.start_offset_ms * 1000.0)),
                     "dur": max(1, int(stall.duration_ms * 1000.0)),
-                    "args": {
-                        "stall_index": idx,
-                        "duration_ms": round(stall.duration_ms, 2),
-                        "task_count": stall.task_count,
-                        "stack": list(stall.frames),
-                    },
+                    "args": args,
                 }
             )
         return {
@@ -288,6 +334,13 @@ class EventLoopTracer:
         self._episode_top: str = ""
         self._episode_frames: tuple[str, ...] = ()
         self._episode_tasks: int = 0
+        self._episode_pid: int | None = None
+        self._episode_tid: int | None = None
+        self._episode_session_id: int | None = None
+        self._session_counter = 0
+        self._session_id: int | None = None
+        self._session_pid: int | None = None
+        self._session_tid: int | None = None
 
     @property
     def report(self) -> TraceReport:
@@ -317,6 +370,9 @@ class EventLoopTracer:
             elif (now - deadline) / 1_000_000.0 >= self.threshold_ms:
                 self._episode_hb_ns = deadline
                 self._episode_tasks = self._last_task_count
+                self._episode_pid = self._session_pid
+                self._episode_tid = self._session_tid
+                self._episode_session_id = self._session_id
                 self._flush_episode_locked(now)
             self._last_hb_ns = now
             self._last_task_count = task_count
@@ -347,6 +403,9 @@ class EventLoopTracer:
                     top_frame=self._episode_top or "<unknown>",
                     frames=self._episode_frames,
                     task_count=self._episode_tasks,
+                    pid=self._episode_pid,
+                    tid=self._episode_tid,
+                    session_id=self._episode_session_id,
                 )
             )
         self._episode_hb_ns = None
@@ -354,6 +413,9 @@ class EventLoopTracer:
         self._episode_top = ""
         self._episode_frames = ()
         self._episode_tasks = 0
+        self._episode_pid = None
+        self._episode_tid = None
+        self._episode_session_id = None
 
     def _sampler_loop(self) -> None:
         interval_s = self.effective_sample_interval_ms / 1000.0
@@ -386,6 +448,9 @@ class EventLoopTracer:
                         self._episode_frames = frames
                         self._episode_peak_ms = overdue_ms
                         self._episode_tasks = task_count
+                        self._episode_pid = self._session_pid
+                        self._episode_tid = self._session_tid
+                        self._episode_session_id = self._session_id
                     else:
                         if overdue_ms > self._episode_peak_ms:
                             self._episode_peak_ms = overdue_ms
@@ -401,6 +466,10 @@ class EventLoopTracer:
             raise RuntimeError("Cannot start EventLoopTracer on a closed event loop.")
         self._loop = loop
         self._loop_thread_id = threading.get_ident()
+        self._session_counter += 1
+        self._session_id = self._session_counter
+        self._session_pid = os.getpid()
+        self._session_tid = self._loop_thread_id
         now = time.monotonic_ns()
         self._session_start_ns = now
         self._last_hb_ns = now
