@@ -630,7 +630,10 @@ def test_sequential_sessions_on_distinct_threads_keep_event_identity(
     second.join()
     report = tracer.report
     assert len(report.stalls) == 2
-    assert thread_ids[0] != thread_ids[1]
+    # CPython on Linux reuses a finished thread's OS identifier for the next
+    # thread, so two sequential threads can legitimately report the same
+    # `threading.get_ident()`. The per-session identity is the `session_id`;
+    # each stall must still carry the identifier recorded for its own session.
     assert report.stalls[0].tid == thread_ids[0]
     assert report.stalls[1].tid == thread_ids[1]
     assert report.stalls[0].pid == os.getpid()
