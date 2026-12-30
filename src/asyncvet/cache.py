@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
-CACHE_SCHEMA_VERSION = "2.11"
+CACHE_SCHEMA_VERSION = "2.12"
 _RACY_TIMESTAMP_GUARD_NS = 2_000_000_000
 
 

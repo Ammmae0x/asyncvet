@@ -85,7 +85,7 @@ def test_v1_rule_metadata_and_registry() -> None:
 
 
 def test_cache_schema_bumped_for_v1() -> None:
-    assert CACHE_SCHEMA_VERSION == "2.11"
+    assert CACHE_SCHEMA_VERSION == "2.12"
 
 
 def test_v1_lazy_hints_and_module_scan(tmp_path: Path) -> None:
@@ -362,6 +362,194 @@ async def good_dcl_recheck(key: str) -> None:
         "sample.bad_list_race",
         "sample.bad_global_counter",
     }
+
+
+def test_av030_requires_proven_shared_mutex_not_lock_like_names(tmp_path: Path) -> None:
+    code = """
+import asyncio
+from asyncio import BoundedSemaphore as BS, Lock as AsyncMutex, Semaphore as S
+from contextlib import nullcontext
+
+cache: dict[str, int] = {}
+ONE = 1
+cache_sem = asyncio.Semaphore(4)
+unknown_cap = S(get_limit())
+shared_lock = asyncio.Lock()
+shared_alias = shared_lock
+totally_unrelated_name = AsyncMutex()
+cap_one_sem = asyncio.Semaphore(1)
+cap_one_const_sem = S(ONE)
+cap_one_default_sem = asyncio.Semaphore()
+cap_one_bounded = BS(1)
+fake_lock = nullcontext()
+
+def get_limit() -> int:
+    return 2
+
+async def fetch(key: str) -> int:
+    await asyncio.sleep(0)
+    return len(key)
+
+async def bad_sem_gt_one(key: str) -> None:
+    async with cache_sem:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_unknown_sem(key: str) -> None:
+    async with unknown_cap:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_local_lock(key: str) -> None:
+    lock = asyncio.Lock()
+    async with lock:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_inline_lock(key: str) -> None:
+    async with asyncio.Lock():
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_fake_lock_name(key: str) -> None:
+    async with fake_lock:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_param_shadow(key: str, shared_lock: asyncio.Lock) -> None:
+    async with shared_lock:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_local_shadow(key: str) -> None:
+    shared_lock = asyncio.Lock()
+    async with shared_lock:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_branch_binding(key: str, flag: bool) -> None:
+    if flag:
+        lk = shared_lock
+    else:
+        lk = asyncio.Lock()
+    async with lk:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_shared_lock(key: str) -> None:
+    async with shared_lock:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_alias(key: str) -> None:
+    lk = shared_alias
+    async with lk:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_misleading_name(key: str) -> None:
+    async with totally_unrelated_name:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_sem_one(key: str) -> None:
+    async with cap_one_sem:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_sem_const_one(key: str) -> None:
+    async with cap_one_const_sem:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_sem_default(key: str) -> None:
+    async with cap_one_default_sem:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_bounded_one(key: str) -> None:
+    async with cap_one_bounded:
+        if key not in cache:
+            cache[key] = await fetch(key)
+"""
+    diags = _eval(tmp_path, code, rule_id="AV030")
+    assert {d.enclosing_qualname for d in diags} == {
+        "sample.bad_sem_gt_one",
+        "sample.bad_unknown_sem",
+        "sample.bad_local_lock",
+        "sample.bad_inline_lock",
+        "sample.bad_fake_lock_name",
+        "sample.bad_param_shadow",
+        "sample.bad_local_shadow",
+        "sample.bad_branch_binding",
+    }
+
+
+def test_av030_class_mutex_and_anyio_trio_locks(tmp_path: Path) -> None:
+    code = """
+import anyio
+import trio
+
+cache: dict[str, int] = {}
+anyio_lock = anyio.Lock()
+trio_limiter_one = trio.CapacityLimiter(1)
+trio_limiter_two = trio.CapacityLimiter(2)
+
+class Service:
+    _lock = anyio.Lock()
+
+    async def good_class_lock(self, key: str) -> None:
+        async with self._lock:
+            if key not in cache:
+                cache[key] = await fetch(key)
+
+async def fetch(key: str) -> int:
+    await anyio.sleep(0)
+    return len(key)
+
+async def good_anyio_lock(key: str) -> None:
+    async with anyio_lock:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def good_trio_limiter_one(key: str) -> None:
+    async with trio_limiter_one:
+        if key not in cache:
+            cache[key] = await fetch(key)
+
+async def bad_trio_limiter_two(key: str) -> None:
+    async with trio_limiter_two:
+        if key not in cache:
+            cache[key] = await fetch(key)
+"""
+    diags = _eval(tmp_path, code, rule_id="AV030")
+    assert {d.enclosing_qualname for d in diags} == {"sample.bad_trio_limiter_two"}
+
+
+def test_av030_cold_warm_cache_parity(tmp_path: Path) -> None:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.config import AsyncVetConfig
+
+    src = tmp_path / "mod.py"
+    src.write_text(
+        "import asyncio\n"
+        "cache = {}\n"
+        "sem = asyncio.Semaphore(2)\n"
+        "async def fetch(k):\n"
+        "    await asyncio.sleep(0)\n"
+        "    return k\n"
+        "async def f(k):\n"
+        "    async with sem:\n"
+        "        if k not in cache:\n"
+        "            cache[k] = await fetch(k)\n",
+        encoding="utf-8",
+    )
+    cfg = AsyncVetConfig(use_cache=True, cache_dir=".test_cache", select=("AV030",))
+    cold = analyze_paths([src], config=cfg, root=tmp_path)
+    warm = analyze_paths([src], config=cfg, root=tmp_path)
+    assert [d.rule_id for d in cold.diagnostics] == ["AV030"]
+    assert [d.rule_id for d in warm.diagnostics] == ["AV030"]
+    assert cold.diagnostics[0].fingerprint == warm.diagnostics[0].fingerprint
 
 
 # ---------------------------------------------------------------------------

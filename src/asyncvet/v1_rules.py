@@ -265,18 +265,34 @@ _MUTATING_METHODS: frozenset[str] = frozenset(
 _READ_CONTAINER_METHODS: frozenset[str] = frozenset(
     {"get", "keys", "values", "items", "copy", "index", "count"}
 )
-_NON_LOCK_CM_BASENAMES: frozenset[str] = frozenset(
+_ASYNC_LOCK_CTORS: frozenset[str] = frozenset(
     {
-        "ClientSession",
-        "AsyncClient",
-        "connect",
-        "create_pool",
-        "TaskGroup",
-        "create_task_group",
-        "open_nursery",
-        "aclosing",
-        "suppress",
-        "AsyncExitStack",
+        "asyncio.Lock",
+        "asyncio.locks.Lock",
+        "anyio.Lock",
+        "anyio._core._synchronization.Lock",
+        "trio.Lock",
+        "trio._sync.Lock",
+    }
+)
+_ASYNC_SEMAPHORE_CTORS: frozenset[str] = frozenset(
+    {
+        "asyncio.Semaphore",
+        "asyncio.BoundedSemaphore",
+        "asyncio.locks.Semaphore",
+        "asyncio.locks.BoundedSemaphore",
+        "anyio.Semaphore",
+        "anyio._core._synchronization.Semaphore",
+        "trio.Semaphore",
+        "trio._sync.Semaphore",
+    }
+)
+_ASYNC_CAPACITY_LIMITER_CTORS: frozenset[str] = frozenset(
+    {
+        "anyio.CapacityLimiter",
+        "anyio._core._synchronization.CapacityLimiter",
+        "trio.CapacityLimiter",
+        "trio._sync.CapacityLimiter",
     }
 )
 
@@ -883,18 +899,334 @@ def _module_has_mutable_globals(mod: ModuleInfo) -> bool:
     return bool(mod.module_var_types)
 
 
-def _is_async_lock_cm(expr: ast.AST, mod: ModuleInfo) -> bool:
-    dotted = expr_to_dotted(expr)
+def _static_int_value(node: ast.AST, int_consts: dict[str, int]) -> int | None:
+    if isinstance(node, ast.Constant):
+        return node.value if type(node.value) is int else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _static_int_value(node.operand, int_consts)
+        if inner is None:
+            return None
+        return inner if isinstance(node.op, ast.UAdd) else -inner
+    if isinstance(node, ast.Name):
+        return int_consts.get(node.id)
+    return None
+
+
+def _resolve_mutex_call(
+    call: ast.Call,
+    mod: ModuleInfo,
+    int_consts: dict[str, int],
+) -> bool:
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return False
+    if any(kw.arg is None for kw in call.keywords):
+        return False
+    raw = expr_to_dotted(call.func)
+    if not raw:
+        return False
+    resolved = _resolve_dotted_in_mod(raw, mod)
+    if resolved in _ASYNC_LOCK_CTORS:
+        return not call.args and not call.keywords
+    if resolved in _ASYNC_SEMAPHORE_CTORS:
+        if not call.args and not call.keywords:
+            return True
+        if len(call.args) > 1:
+            return False
+        cap_node: ast.AST | None = call.args[0] if call.args else None
+        for kw in call.keywords:
+            if kw.arg not in {"value", "initial_value"} or cap_node is not None:
+                return False
+            cap_node = kw.value
+        return cap_node is not None and _static_int_value(cap_node, int_consts) == 1
+    if resolved in _ASYNC_CAPACITY_LIMITER_CTORS:
+        if len(call.args) > 1:
+            return False
+        cap_node = call.args[0] if call.args else None
+        for kw in call.keywords:
+            if kw.arg != "total_tokens" or cap_node is not None:
+                return False
+            cap_node = kw.value
+        return cap_node is not None and _static_int_value(cap_node, int_consts) == 1
+    return False
+
+
+def _resolve_lock_annotation(ann: ast.AST, mod: ModuleInfo) -> bool:
+    dotted = expr_to_dotted(ann)
     if not dotted:
         return False
-    base = dotted.rsplit(".", maxsplit=1)[-1]
-    if base in _NON_LOCK_CM_BASENAMES:
+    return _resolve_dotted_in_mod(dotted, mod) in _ASYNC_LOCK_CTORS
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    stack: list[ast.AST] = [target]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name):
+            names.add(cur.id)
+        elif isinstance(cur, (ast.Tuple, ast.List, ast.Starred)):
+            stack.extend(ast.iter_child_nodes(cur))
+    return names
+
+
+def _collect_module_int_consts(mod: ModuleInfo) -> dict[str, int]:
+    if mod.tree is None:
+        return {}
+    consts: dict[str, int] = {}
+    tainted: set[str] = set()
+
+    def _invalidate_branch(stmts: Sequence[ast.stmt]) -> None:
+        for st in stmts:
+            for sub in ast.walk(st):
+                if isinstance(sub, ast.Assign):
+                    for tgt in sub.targets:
+                        tainted.update(_target_names(tgt))
+                elif isinstance(sub, (ast.AnnAssign, ast.AugAssign)):
+                    tainted.update(_target_names(sub.target))
+
+    for stmt in mod.tree.body:
+        if isinstance(stmt, ast.Assign):
+            val = _static_int_value(stmt.value, consts)
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and val is not None and tgt.id not in tainted:
+                    consts[tgt.id] = val
+                else:
+                    for name in _target_names(tgt):
+                        consts.pop(name, None)
+                        tainted.add(name)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                val = _static_int_value(stmt.value, consts)
+                if (
+                    isinstance(stmt.target, ast.Name)
+                    and val is not None
+                    and stmt.target.id not in tainted
+                ):
+                    consts[stmt.target.id] = val
+                else:
+                    for name in _target_names(stmt.target):
+                        consts.pop(name, None)
+                        tainted.add(name)
+        elif isinstance(stmt, ast.AugAssign):
+            for name in _target_names(stmt.target):
+                consts.pop(name, None)
+                tainted.add(name)
+        elif isinstance(
+            stmt, (ast.If, ast.Try, ast.TryStar, ast.Match, ast.For, ast.AsyncFor, ast.While)
+        ):
+            _invalidate_branch([stmt])
+            for name in list(consts):
+                if name in tainted:
+                    consts.pop(name, None)
+    return consts
+
+
+def _eval_module_mutex_expr(
+    expr: ast.AST,
+    env: dict[str, bool],
+    mod: ModuleInfo,
+    int_consts: dict[str, int],
+) -> bool:
+    if isinstance(expr, ast.Call):
+        return _resolve_mutex_call(expr, mod, int_consts)
+    if isinstance(expr, ast.Name):
+        return env.get(expr.id, False)
+    if isinstance(expr, ast.IfExp):
+        return _eval_module_mutex_expr(expr.body, env, mod, int_consts) and _eval_module_mutex_expr(
+            expr.orelse, env, mod, int_consts
+        )
+    return False
+
+
+def _merge_mutex_envs(envs: Sequence[dict[str, bool]]) -> dict[str, bool]:
+    if not envs:
+        return {}
+    keys: set[str] = set()
+    for e in envs:
+        keys.update(e)
+    return {k: all(e.get(k, False) for e in envs) for k in keys}
+
+
+def _collect_stmt_target_names(stmts: Sequence[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for st in stmts:
+        stack: list[ast.AST] = [st]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, _NESTED_SCOPE_NODES):
+                continue
+            if isinstance(cur, ast.Assign):
+                for tgt in cur.targets:
+                    names.update(_target_names(tgt))
+            elif isinstance(cur, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_target_names(cur.target))
+            elif isinstance(cur, ast.Delete):
+                for tgt in cur.targets:
+                    names.update(_target_names(tgt))
+            elif isinstance(cur, (ast.For, ast.AsyncFor)):
+                names.update(_target_names(cur.target))
+            elif isinstance(cur, (ast.With, ast.AsyncWith)):
+                for item in cur.items:
+                    if item.optional_vars is not None:
+                        names.update(_target_names(item.optional_vars))
+            elif isinstance(cur, ast.ExceptHandler) and cur.name:
+                names.add(cur.name)
+            elif isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+                names.add(cur.target.id)
+            stack.extend(ast.iter_child_nodes(cur))
+    return names
+
+
+def _collect_module_mutex_state(
+    mod: ModuleInfo,
+    int_consts: dict[str, int],
+) -> tuple[set[str], dict[str, set[str]]]:
+    if mod.tree is None:
+        return set(), {}
+
+    def _walk_block(stmts: Sequence[ast.stmt], env: dict[str, bool]) -> dict[str, bool]:
+        cur_env = dict(env)
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign):
+                is_mutex = _eval_module_mutex_expr(stmt.value, cur_env, mod, int_consts)
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        cur_env[tgt.id] = is_mutex
+                    else:
+                        for name in _target_names(tgt):
+                            cur_env[name] = False
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    is_mutex = _eval_module_mutex_expr(stmt.value, cur_env, mod, int_consts)
+                    if isinstance(stmt.target, ast.Name):
+                        cur_env[stmt.target.id] = is_mutex
+                    else:
+                        for name in _target_names(stmt.target):
+                            cur_env[name] = False
+                elif (
+                    isinstance(stmt.target, ast.Name)
+                    and _resolve_lock_annotation(stmt.annotation, mod)
+                    and stmt.target.id not in cur_env
+                ):
+                    # Bare annotation `lock: asyncio.Lock` only qualifies when not reassigned later.
+                    cur_env[stmt.target.id] = True
+            elif isinstance(stmt, ast.AugAssign):
+                for name in _target_names(stmt.target):
+                    cur_env[name] = False
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    for name in _target_names(tgt):
+                        cur_env[name] = False
+            elif isinstance(stmt, ast.If):
+                then_env = _walk_block(stmt.body, cur_env)
+                else_env = _walk_block(stmt.orelse, cur_env) if stmt.orelse else dict(cur_env)
+                cur_env = _merge_mutex_envs([then_env, else_env])
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                branches = [
+                    _walk_block([*stmt.body, *stmt.orelse], cur_env),
+                    *(_walk_block(h.body, cur_env) for h in stmt.handlers),
+                ]
+                merged = _merge_mutex_envs(branches)
+                cur_env = _walk_block(stmt.finalbody, merged) if stmt.finalbody else merged
+            elif isinstance(stmt, ast.Match):
+                has_wildcard = any(
+                    isinstance(case.pattern, ast.MatchAs)
+                    and case.pattern.pattern is None
+                    and case.guard is None
+                    for case in stmt.cases
+                )
+                branches = [_walk_block(case.body, cur_env) for case in stmt.cases]
+                if not has_wildcard:
+                    branches.append(dict(cur_env))
+                cur_env = _merge_mutex_envs(branches)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                for name in _collect_stmt_target_names([stmt]):
+                    cur_env[name] = False
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        for name in _target_names(item.optional_vars):
+                            cur_env[name] = False
+                cur_env = _walk_block(stmt.body, cur_env)
+        return cur_env
+
+    module_env = _walk_block(mod.tree.body, {})
+    module_mutexes = {k for k, v in module_env.items() if v}
+
+    class_mutex_attrs: dict[str, set[str]] = {}
+    for stmt in mod.tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        cls_env = _walk_block(stmt.body, {})
+        attrs = {k for k, v in cls_env.items() if v}
+        # Drop any class attribute reassigned via self/cls/ClassName inside methods.
+        for member in stmt.body:
+            if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in _scope_nodes(member):
+                targets: list[ast.AST] = []
+                if isinstance(node, ast.Assign):
+                    targets.extend(node.targets)
+                elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                    targets.append(node.target)
+                elif isinstance(node, ast.Delete):
+                    targets.extend(node.targets)
+                for tgt in targets:
+                    if (
+                        isinstance(tgt, ast.Attribute)
+                        and isinstance(tgt.value, ast.Name)
+                        and tgt.value.id in {"self", "cls", stmt.name}
+                    ):
+                        attrs.discard(tgt.attr)
+        if attrs:
+            class_mutex_attrs[stmt.name] = attrs
+
+    return module_mutexes, class_mutex_attrs
+
+
+def _find_enclosing_class_name(func_node: ast.AsyncFunctionDef, mod: ModuleInfo) -> str | None:
+    if mod.tree is None:
+        return None
+    target_id = id(func_node)
+    stack: list[tuple[ast.AST, str | None]] = [(mod.tree, None)]
+    while stack:
+        cur, cls_name = stack.pop()
+        if id(cur) == target_id:
+            return cls_name
+        next_cls = cur.name if isinstance(cur, ast.ClassDef) else cls_name
+        for child in ast.iter_child_nodes(cur):
+            stack.append((child, next_cls))
+    return None
+
+
+def _expr_is_shared_mutex(
+    expr: ast.AST,
+    env: dict[str, bool],
+    class_mutex_attrs: dict[str, set[str]],
+    enclosing_class: str | None,
+) -> bool:
+    if isinstance(expr, ast.Name):
+        return env.get(expr.id, False)
+    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        owner = expr.value.id
+        if owner in {"self", "cls"} and enclosing_class is not None:
+            return expr.attr in class_mutex_attrs.get(enclosing_class, set())
+        if owner in class_mutex_attrs:
+            return expr.attr in class_mutex_attrs[owner]
         return False
-    resolved = _resolve_dotted_in_mod(dotted, mod)
-    if resolved.rsplit(".", maxsplit=1)[-1] in _NON_LOCK_CM_BASENAMES:
-        return False
-    lowered = dotted.lower()
-    return any(tok in lowered for tok in ("lock", "mutex", "sem", "limiter", "guard"))
+    if isinstance(expr, ast.IfExp):
+        return _expr_is_shared_mutex(
+            expr.body, env, class_mutex_attrs, enclosing_class
+        ) and _expr_is_shared_mutex(expr.orelse, env, class_mutex_attrs, enclosing_class)
+    return False
+
+
+def _is_async_lock_cm(expr: ast.AST, mod: ModuleInfo) -> bool:
+    """Return True if *expr* refers to a statically proven module-level shared mutex."""
+    int_consts = _collect_module_int_consts(mod)
+    module_mutexes, class_mutex_attrs = _collect_module_mutex_state(mod, int_consts)
+    env = {name: True for name in module_mutexes}
+    return _expr_is_shared_mutex(expr, env, class_mutex_attrs, None)
 
 
 def _local_rebound_names(func_node: ast.AsyncFunctionDef) -> set[str]:
@@ -1029,7 +1361,10 @@ def _expr_global_reads_and_muts(
 
 
 def _protected_lock_nodes(func_node: ast.AsyncFunctionDef, mod: ModuleInfo) -> set[int]:
-    """Return `id(stmt)` for statements inside an `async with <lock>:` block."""
+    """Return `id(stmt)` for statements inside a proven shared-mutex `async with` block."""
+    int_consts = _collect_module_int_consts(mod)
+    module_mutexes, class_mutex_attrs = _collect_module_mutex_state(mod, int_consts)
+    enclosing_class = _find_enclosing_class_name(func_node, mod)
     protected: set[int] = set()
 
     def _mark_subtree(node: ast.AST) -> None:
@@ -1041,17 +1376,144 @@ def _protected_lock_nodes(func_node: ast.AsyncFunctionDef, mod: ModuleInfo) -> s
             protected.add(id(cur))
             stack.extend(ast.iter_child_nodes(cur))
 
-    stack: list[ast.AST] = list(func_node.body)
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, _NESTED_DEF_NODES):
-            continue
-        if isinstance(cur, ast.AsyncWith) and any(
-            _is_async_lock_cm(item.context_expr, mod) for item in cur.items
-        ):
-            _mark_subtree(cur)
-            continue
-        stack.extend(ast.iter_child_nodes(cur))
+    def _invalidate_walrus(expr: ast.AST, env: dict[str, bool]) -> None:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                env[sub.target.id] = False
+
+    def _walk_block(stmts: Sequence[ast.stmt], env: dict[str, bool]) -> dict[str, bool]:
+        cur_env = dict(env)
+        for stmt in stmts:
+            if isinstance(stmt, _NESTED_DEF_NODES):
+                continue
+            if isinstance(stmt, ast.AsyncWith):
+                for item in stmt.items:
+                    _invalidate_walrus(item.context_expr, cur_env)
+                if any(
+                    _expr_is_shared_mutex(
+                        item.context_expr, cur_env, class_mutex_attrs, enclosing_class
+                    )
+                    for item in stmt.items
+                ):
+                    _mark_subtree(stmt)
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            for name in _target_names(item.optional_vars):
+                                cur_env[name] = False
+                    # Rebindings inside the protected block still affect statements after it.
+                    for name in _collect_stmt_target_names(stmt.body):
+                        cur_env[name] = False
+                    continue
+                body_env = dict(cur_env)
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        for name in _target_names(item.optional_vars):
+                            body_env[name] = False
+                cur_env = _walk_block(stmt.body, body_env)
+            elif isinstance(stmt, ast.With):
+                for item in stmt.items:
+                    _invalidate_walrus(item.context_expr, cur_env)
+                    if item.optional_vars is not None:
+                        for name in _target_names(item.optional_vars):
+                            cur_env[name] = False
+                cur_env = _walk_block(stmt.body, cur_env)
+            elif isinstance(stmt, ast.Assign):
+                _invalidate_walrus(stmt.value, cur_env)
+                is_mutex = _expr_is_shared_mutex(
+                    stmt.value, cur_env, class_mutex_attrs, enclosing_class
+                )
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        cur_env[tgt.id] = is_mutex
+                    else:
+                        for name in _target_names(tgt):
+                            cur_env[name] = False
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    _invalidate_walrus(stmt.value, cur_env)
+                    is_mutex = _expr_is_shared_mutex(
+                        stmt.value, cur_env, class_mutex_attrs, enclosing_class
+                    )
+                    if isinstance(stmt.target, ast.Name):
+                        cur_env[stmt.target.id] = is_mutex
+                    else:
+                        for name in _target_names(stmt.target):
+                            cur_env[name] = False
+            elif isinstance(stmt, ast.AugAssign):
+                _invalidate_walrus(stmt.value, cur_env)
+                for name in _target_names(stmt.target):
+                    cur_env[name] = False
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    for name in _target_names(tgt):
+                        cur_env[name] = False
+            elif isinstance(stmt, ast.If):
+                _invalidate_walrus(stmt.test, cur_env)
+                then_env = _walk_block(stmt.body, cur_env)
+                else_env = _walk_block(stmt.orelse, cur_env) if stmt.orelse else dict(cur_env)
+                cur_env = _merge_mutex_envs([then_env, else_env])
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                body_env = _walk_block(stmt.body, cur_env)
+                else_env = _walk_block(stmt.orelse, body_env) if stmt.orelse else body_env
+                handler_envs: list[dict[str, bool]] = []
+                for handler in stmt.handlers:
+                    h_base = dict(cur_env)
+                    if handler.name:
+                        h_base[handler.name] = False
+                    handler_envs.append(_walk_block(handler.body, h_base))
+                merged = _merge_mutex_envs([else_env, *handler_envs])
+                cur_env = _walk_block(stmt.finalbody, merged) if stmt.finalbody else merged
+            elif isinstance(stmt, ast.Match):
+                _invalidate_walrus(stmt.subject, cur_env)
+                has_wildcard = any(
+                    isinstance(case.pattern, ast.MatchAs)
+                    and case.pattern.pattern is None
+                    and case.guard is None
+                    for case in stmt.cases
+                )
+                branches: list[dict[str, bool]] = []
+                for case in stmt.cases:
+                    if case.guard is not None:
+                        _invalidate_walrus(case.guard, cur_env)
+                    branches.append(_walk_block(case.body, cur_env))
+                if not has_wildcard:
+                    branches.append(dict(cur_env))
+                cur_env = _merge_mutex_envs(branches)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _invalidate_walrus(stmt.iter, cur_env)
+                loop_env = dict(cur_env)
+                for name in _collect_stmt_target_names([stmt]):
+                    loop_env[name] = False
+                _walk_block(stmt.body, loop_env)
+                if stmt.orelse:
+                    _walk_block(stmt.orelse, loop_env)
+                cur_env = loop_env
+            elif isinstance(stmt, ast.While):
+                _invalidate_walrus(stmt.test, cur_env)
+                loop_env = dict(cur_env)
+                for name in _collect_stmt_target_names(stmt.body):
+                    loop_env[name] = False
+                _walk_block(stmt.body, loop_env)
+                if stmt.orelse:
+                    _walk_block(stmt.orelse, loop_env)
+                cur_env = loop_env
+            else:
+                _invalidate_walrus(stmt, cur_env)
+        return cur_env
+
+    init_env = {name: True for name in module_mutexes}
+    for arg in (
+        *func_node.args.posonlyargs,
+        *func_node.args.args,
+        *func_node.args.kwonlyargs,
+    ):
+        init_env[arg.arg] = False
+    if func_node.args.vararg is not None:
+        init_env[func_node.args.vararg.arg] = False
+    if func_node.args.kwarg is not None:
+        init_env[func_node.args.kwarg.arg] = False
+
+    _walk_block(func_node.body, init_env)
     return protected
 
 
